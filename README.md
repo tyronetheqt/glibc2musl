@@ -5,14 +5,15 @@ Run glibc-linked Linux programs on an x86-64 musl host.
 > **Status:** 0.1.0, x86-64 Linux only. The runtime launcher is the supported,
 > general-purpose path. The musl shim is **experimental**: it implements a
 > selected subset of the glibc ABI and is not a replacement for the real
-> glibc runtime.
+> glibc runtime. Development after the 0.1.0 tag is summarized under
+> [Development after 0.1.0](#development-after-010).
 
 ## Two ways to run a program
 
 | Mode | Status | Use it for |
 |---|---|---|
 | **Runtime launcher** | Supported | General glibc applications and Type 2 AppImages. Uses real glibc and its loader in a private mount namespace. |
-| **Musl shim** | Experimental | Programs that fit the shim's supported ABI, or for development and ABI testing. Runs on musl's loader with a preloaded compatibility library. |
+| **Musl shim** | Experimental | Programs that fit the shim's supported ABI, including Type 2 AppImages extracted without a glibc runtime, or for development and ABI testing. Runs on musl's loader with a preloaded compatibility library. |
 
 The runtime launcher does not translate glibc into musl. It mounts a real
 Debian-style glibc runtime where the executable and glibc's own loader expect
@@ -30,6 +31,8 @@ Common:
 
 - x86-64 Linux.
 - Type 2 AppImages are detected automatically; no FUSE mount is required.
+- `--shim` AppImage extraction needs either a statically linked embedded
+  runtime that can extract its own payload, or host `unsquashfs`.
 
 Runtime launcher:
 
@@ -136,6 +139,14 @@ signal sent only to the launcher wrapper can therefore defer cleanup until the
 application exits; terminal signals (Ctrl-C) and other process-group signals
 reach the application itself.
 
+In `--shim` mode the AppImage path is native to this project instead: no
+Bubblewrap, glibc runtime or FUSE is used. The launcher validates the Type 2
+runtime and SquashFS payload, extracts to a temporary directory (with the
+embedded runtime when it is statically linked, otherwise `unsquashfs`), and
+starts `AppRun` through the shim when it is a dynamically linked ELF. `AppRun`
+and its libraries must fit the shim's glibc ABI. See
+[Development after 0.1.0](#development-after-010).
+
 The mount namespace keeps the system loader unchanged. The application still
 has access to host files with the invoking user's permissions; this is a
 compatibility mechanism, not a sandbox. Linux can restrict access to
@@ -144,32 +155,104 @@ the host terminal.
 
 ## Build and use the shim (experimental)
 
-Build on x86-64 with a musl-targeted C compiler and GNU Make:
+Build on x86-64 with a musl-targeted C compiler and GNU Make, and run both
+the build and the shim on the musl host:
 
 ```sh
 make -j
 ./scripts/glibc2musl-run --shim ./program arg
 ```
 
-Inside a Debian Distrobox on a musl Gentoo host, use
-`distrobox-host-exec make -j`, and run the loader on the host as well.
+If you keep a Debian development container on a musl Gentoo host for glibc
+tooling, invoke the host toolchain from it (`distrobox-host-exec make -j`)
+and run the shim on the host, not inside the container.
 
 `G2M_MUSL_LOADER` overrides `/lib/ld-musl-x86_64.so.1`. To pass extra loader
 options such as `--library-path`, invoke `build/ld-linux-x86-64.so.2` directly
-with `G2M_LIBDIR="$PWD/build/lib"`.
+with `G2M_LIBDIR="$PWD/build/lib"`:
+
+```sh
+G2M_LIBDIR="$PWD/build/lib" ./build/ld-linux-x86-64.so.2 \
+    --library-path "$PWD/build/lib:/usr/lib" ./program arg
+```
+
+A Type 2 AppImage also runs through the shim without a glibc runtime:
+
+```sh
+./scripts/glibc2musl-run --shim ./application.AppImage
+./scripts/glibc2musl-run --shim ./application.AppImage --appimage-extract
+./scripts/glibc2musl-run --shim ./application.AppImage --appimage-offset
+```
 
 The shim covers selected glibc APIs, including large-file compatibility,
-fortify entry points, `argp`, `obstack`, `fts`, backtraces, and x86-64
-`ucontext`. It cannot reproduce glibc's complete ABI. See
+fortify entry points, `argp`, `obstack`, `fts`, backtraces, POSIX regex
+bridging, and x86-64 `ucontext`. It cannot reproduce glibc's complete ABI. See
 `docs/DESIGN.md` (installed as `DESIGN.md`) and the symbol analysis in
 `docs/RESEARCH-SYMBOLS.md` (installed as `RESEARCH-SYMBOLS.md`).
+
+## Development after 0.1.0
+
+The following working-tree changes are not part of the 0.1.0 release. They are
+narrow, tested additions; the shim remains experimental and incomplete.
+
+- **Native shim AppImages.** `--shim` extracts Type 2 AppImages without
+  Bubblewrap, FUSE or a glibc runtime. A statically linked embedded runtime is
+  used when it can extract the payload; images with a classic dynamically
+  linked runtime need host `unsquashfs`. `AppRun` is routed through the shim
+  when it is dynamically linked, and its glibc ABI must fit the shim.
+- **`libmvec.so.1` companion.** The build and install include a real
+  musl-linked vector math library. It exports only the ten unmasked SSE
+  baseline functions for `exp`, `log`, `sin`, `cos` and `pow` in `float` and
+  `double`; AVX variants, masked forms and `_finite` forms are absent, so
+  unsupported callers fail at load time instead of getting wrong results.
+- **C23 integer parsing.** `__isoc23_strto*` and `__isoc23_wcsto*` accept the
+  `0b`/`0B` prefix for base 0 and 2 with glibc-compatible `endptr`, sign,
+  overflow and `errno` behavior. The C23 `scanf`/`wscanf` entry points still
+  delegate to musl.
+- **POSIX regex bridge.** `regcomp`, `regexec`, `regerror` and `regfree`
+  translate between glibc's `regex_t`/`regmatch_t` layouts and musl's engine
+  through `RTLD_NEXT`. A caller is classified by the ELF object containing
+  its return address: an object whose `DT_NEEDED` lists `libc.so.6` gets a
+  private musl regex and translated match offsets, while musl callers are
+  forwarded unchanged. Debian Bash 5.2.37 `[[ ... =~ ... ]]` matching works
+  with `BASH_REMATCH` and `nocasematch`. GNU `re_*` entry points are not
+  supplied; `REG_STARTEND` over a range containing or extending past a NUL
+  returns `REG_BADPAT`; offsets above `INT_MAX` return `REG_ESPACE`; anchor
+  handling in a narrow start range can fall back to a plain slice; only the
+  x86-64 layouts are supported.
+- **GNU aliases and descriptor wrappers.** Targeted additions include
+  `rawmemchr`, `rpmatch`, `strerrorname_np`, `__mbrlen`, `__strftime_l`, the
+  `arc4random` family, `preadv64v2`/`pwritev64v2`, `close_range`, `closefrom`,
+  and `__sched_cpualloc`/`__sched_cpufree`, plus hardened `fcntl64` argument
+  handling and fortified `__open*_2` checks. `close_range` is a direct
+  syscall wrapper, so kernels without it report `ENOSYS`; `closefrom` uses
+  it, then a `/proc/self/fd` scan, and aborts if it cannot guarantee that
+  every descriptor is closed.
+
+Tested on Gentoo x86-64 with musl 1.2.6:
+
+```sh
+# Real-ESRGAN on Intel Iris Xe: 32x32 input to 64x64 output, using host musl
+# libgomp/Vulkan and this tree's libmvec.
+./scripts/glibc2musl-run --shim ./realesrgan-ncnn-vulkan \
+    -i input.png -o output.png -s 2
+
+# Debian Bash 5.2.37 with musl libtinfo: basic UTF-8 string length and SRANDOM.
+./scripts/glibc2musl-run --shim ./bash -c \
+    'text="héllo"; printf "%s %s\n" "${#text}" "$SRANDOM"'
+```
+
+Bash compatibility is not complete, but `[[ ... =~ ... ]]` regex matching
+with `BASH_REMATCH` and `nocasematch` now works through the regex bridge. The
+loader also re-execs into musl, so `/proc/self/exe` still names musl's loader;
+identity paths are under research and not fixed here.
 
 ## Install
 
 `make install` installs the launcher, setup command, and `glibc2musl` alias
-under `$(PREFIX)/bin`, and the shim and interpreter under `$(LIBDIR)`
-(`/usr/lib/glibc2musl` by default). Use `DESTDIR` to stage a package, or a
-user-writable prefix for a user-local install:
+under `$(PREFIX)/bin`, and the shim, `libmvec.so.1` and interpreter under
+`$(LIBDIR)` (`/usr/lib/glibc2musl` by default). Use `DESTDIR` to stage a
+package, or a user-writable prefix for a user-local install:
 
 ```sh
 make install PREFIX="$HOME/.local"
@@ -177,11 +260,14 @@ make install PREFIX="$HOME/.local"
 
 ## Verify
 
-- `make check` runs native tests, clean/install checks, and the shim tests
+- `make check` runs 4 native selftests, the install/clean checks, the libmvec
+  consumption test, and 19 glibc-linked shim tests (including `regex_posix`)
   when their glibc fixture is available.
 - `make check-native` runs fixture-free unit tests for the shim sources.
 - `make check-shim` runs shim smoke tests built against a glibc development
   sysroot. Override the fixture location with `G2M_GLIBC_SYSROOT`.
+- `make check-mvec` runs glibc-linked libmvec consumption tests when the glibc
+  fixture is available.
 - `make check-runtime` uses a glibc-targeting compiler to test plugin
   loading, versioned symbol lookup and child `exec` with the runtime launcher.
   On a musl host, set `G2M_GLIBC_CC` to a glibc compiler command, for example:
@@ -209,11 +295,14 @@ make install PREFIX="$HOME/.local"
 - **Shim limits:** experimental and incomplete. Structures such as glibc
   `FILE`, POSIX AIO control blocks and loader internals are not interchangeable
   even when names match. Glibc companion DSOs such as `libpthread.so.0` must
-  not be loaded into a musl process.
+  not be loaded into a musl process. `libmvec.so.1` covers only the baseline
+  SSE unmasked vector math ABI, and the C23 `scanf` entry points still use
+  musl's parser.
 - **AppImages:** Type 2 only, and the extracted payload must provide `AppRun`.
-  Type 1 AppImages are unsupported. A signal sent only to the launcher wrapper
-  can defer temporary-directory cleanup; terminal and process-group signals
-  reach the application.
+  Type 1 AppImages are unsupported. In `--shim` mode the payload runs on the
+  shim, so `AppRun` and its libraries must fit the shim ABI. A signal sent only
+  to the launcher wrapper can defer temporary-directory cleanup; terminal and
+  process-group signals reach the application.
 - **Not a sandbox:** programs keep the invoking user's access to host files
   and devices.
 - **Release contents:** `build/` and `vendor/` are local artifacts and are not
