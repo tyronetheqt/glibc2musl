@@ -1,0 +1,466 @@
+/*
+ * Tests for the binary128 ABI wrappers in src/lib/float128_math.c.
+ *
+ * Fixture note: the checked-in fixture corpus does not contain a real
+ * libgfortran.so.5, so the Fortran runtime import cannot be exercised
+ * directly.  This consumer resolves the same entry points by name from
+ * the preloaded shim instead.  The import list covered is:
+ *
+ *   acosf128 acoshf128 asinf128 asinhf128 atan2f128 atanf128 atanhf128
+ *   cabsf128 ccosf128 cexpf128 clogf128 copysignf128 cosf128 coshf128
+ *   csinf128 csqrtf128 erfcf128 expf128 fmaf128 fmodf128 jnf128
+ *   log10f128 logf128 lroundf128 roundf128 sinf128 sinhf128 sqrtf128
+ *   strfromf128 strtof128 tanf128 tanhf128 truncf128 ynf128
+ *
+ * tests/run.sh builds this as a glibc-linked binary.  glibc keeps the
+ * binary128 math entry points in libm, which the common test link line
+ * does not include, so every symbol is resolved with dlsym(RTLD_DEFAULT).
+ * That still exercises the real SysV ABI through function pointers, and
+ * the long double reference functions are resolved the same way from
+ * musl's libc.
+ *
+ * The shim computes in x86 80-bit long double (64-bit significand), so
+ * comparisons use a relative tolerance of 2^-60 instead of binary128's
+ * 2^-112.  jnf128/ynf128 are backed by double and use 2^-50.
+ */
+#define _GNU_SOURCE
+#include <complex.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef _Float128 f128;
+typedef _Complex _Float128 cf128;
+
+#define TOL_QUAD ((f128)0x1p-60L)
+#define TOL_DOUBLE ((f128)0x1p-50L)
+
+static int checks;
+static int failures;
+
+#define CHECK(cond, what) \
+	do { \
+		checks++; \
+		if (!(cond)) { \
+			failures++; \
+			printf("FAIL %s (%s:%d)\n", what, __FILE__, __LINE__); \
+		} \
+	} while (0)
+
+static void *need(const char *name)
+{
+	void *p = dlsym(RTLD_DEFAULT, name);
+
+	checks++;
+	if (!p) {
+		failures++;
+		printf("FAIL resolve %s: %s\n", name, dlerror());
+	}
+	return p;
+}
+
+static f128 qabs(f128 x)
+{
+	return x < 0 ? -x : x;
+}
+
+static int near_rel(f128 got, f128 want, f128 tol)
+{
+	f128 mag;
+
+	if (__builtin_isnan(want))
+		return __builtin_isnan(got);
+	if (__builtin_isinf(want))
+		return got == want;
+	mag = qabs(want);
+	if (mag < 1)
+		mag = 1;
+	return qabs(got - want) <= tol * mag;
+}
+
+/* ---- real unary wrappers -------------------------------------------- */
+
+struct unary_case {
+	const char *name;
+	const char *ref;
+	f128 x;
+};
+
+static const struct unary_case unary_cases[] = {
+	{ "acosf128", "acosl", (f128)0.5L },
+	{ "acoshf128", "acoshl", (f128)1.5L },
+	{ "asinf128", "asinl", (f128)0.5L },
+	{ "asinhf128", "asinhl", (f128)0.5L },
+	{ "atanf128", "atanl", (f128)1.5L },
+	{ "atanhf128", "atanhl", (f128)0.5L },
+	{ "cosf128", "cosl", (f128)0.5L },
+	{ "coshf128", "coshl", (f128)0.5L },
+	{ "erfcf128", "erfcl", (f128)0.5L },
+	{ "expf128", "expl", (f128)0.75L },
+	{ "log10f128", "log10l", (f128)2.5L },
+	{ "logf128", "logl", (f128)0.5L },
+	{ "roundf128", "roundl", (f128)2.5L },
+	{ "roundf128", "roundl", (f128)-2.5L },
+	{ "sinf128", "sinl", (f128)0.5L },
+	{ "sinhf128", "sinhl", (f128)0.5L },
+	{ "sqrtf128", "sqrtl", (f128)2.0L },
+	{ "tanf128", "tanl", (f128)0.5L },
+	{ "tanhf128", "tanhl", (f128)0.5L },
+	{ "truncf128", "truncl", (f128)-2.5L },
+};
+
+static void test_unary(void)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof unary_cases / sizeof unary_cases[0]; i++) {
+		const struct unary_case *c = &unary_cases[i];
+		f128 (*fn)(f128) = (f128 (*)(f128))need(c->name);
+		long double (*ref)(long double) =
+			(long double (*)(long double))need(c->ref);
+
+		if (!fn || !ref)
+			continue;
+		CHECK(near_rel(fn(c->x), (f128)ref((long double)c->x),
+			       TOL_QUAD),
+		      c->name);
+	}
+}
+
+/* ---- real binary and ternary wrappers -------------------------------- */
+
+static void test_binary(void)
+{
+	f128 (*atan2f128)(f128, f128) =
+		(f128 (*)(f128, f128))need("atan2f128");
+	f128 (*fmodf128)(f128, f128) =
+		(f128 (*)(f128, f128))need("fmodf128");
+	f128 (*fmaf128)(f128, f128, f128) =
+		(f128 (*)(f128, f128, f128))need("fmaf128");
+	long double (*atan2l)(long double, long double) =
+		(long double (*)(long double, long double))need("atan2l");
+	long double (*fmodl)(long double, long double) =
+		(long double (*)(long double, long double))need("fmodl");
+	long double (*fmal)(long double, long double, long double) =
+		(long double (*)(long double, long double,
+				 long double))need("fmal");
+
+	if (atan2f128 && atan2l)
+		CHECK(near_rel(atan2f128((f128)1.5L, (f128)0.5L),
+			       (f128)atan2l(1.5L, 0.5L), TOL_QUAD),
+		      "atan2f128");
+	if (fmodf128 && fmodl)
+		CHECK(near_rel(fmodf128((f128)5.5L, (f128)2.0L),
+			       (f128)fmodl(5.5L, 2.0L), TOL_QUAD),
+		      "fmodf128");
+	if (fmaf128 && fmal)
+		CHECK(near_rel(fmaf128((f128)1.5L, (f128)2.5L, (f128)0.25L),
+			       (f128)fmal(1.5L, 2.5L, 0.25L), TOL_QUAD),
+		      "fmaf128");
+}
+
+/* ---- complex wrappers ----------------------------------------------- */
+
+struct complex_case {
+	const char *name;
+	const char *ref;
+	long double re;
+	long double im;
+};
+
+static const struct complex_case complex_cases[] = {
+	{ "ccosf128", "ccosl", 0.5L, 0.25L },
+	{ "cexpf128", "cexpl", 0.5L, 0.25L },
+	{ "clogf128", "clogl", 1.5L, 0.5L },
+	{ "csinf128", "csinl", 0.5L, 0.25L },
+	{ "csqrtf128", "csqrtl", 1.5L, 0.5L },
+};
+
+static void test_complex(void)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof complex_cases / sizeof complex_cases[0]; i++) {
+		const struct complex_case *c = &complex_cases[i];
+		cf128 (*fn)(cf128) = (cf128 (*)(cf128))need(c->name);
+		_Complex long double (*ref)(_Complex long double) =
+			(_Complex long double (*)(_Complex long double))
+			need(c->ref);
+		cf128 z, got;
+		_Complex long double rz, want;
+
+		if (!fn || !ref)
+			continue;
+		z = __builtin_complex((f128)c->re, (f128)c->im);
+		rz = __builtin_complex(c->re, c->im);
+		got = fn(z);
+		want = ref(rz);
+		CHECK(near_rel(__real__ got, (f128)__real__ want, TOL_QUAD),
+		      c->name);
+		CHECK(near_rel(__imag__ got, (f128)__imag__ want, TOL_QUAD),
+		      c->name);
+	}
+}
+
+static void test_cabs(void)
+{
+	f128 (*cabsf128)(cf128) = (f128 (*)(cf128))need("cabsf128");
+	long double (*cabsl)(_Complex long double) =
+		(long double (*)(_Complex long double))need("cabsl");
+	cf128 z;
+	_Complex long double rz;
+
+	if (!cabsf128 || !cabsl)
+		return;
+	z = __builtin_complex((f128)1.5L, (f128)0.5L);
+	rz = __builtin_complex(1.5L, 0.5L);
+	CHECK(near_rel(cabsf128(z), (f128)cabsl(rz), TOL_QUAD), "cabsf128");
+}
+
+/* ---- rounding to long ----------------------------------------------- */
+
+static void test_lround(void)
+{
+	long (*lroundf128)(f128) = (long (*)(f128))need("lroundf128");
+
+	if (!lroundf128)
+		return;
+	CHECK(lroundf128((f128)2.5L) == 3, "lroundf128(2.5)");
+	CHECK(lroundf128((f128)-2.5L) == -3, "lroundf128(-2.5)");
+	CHECK(lroundf128((f128)0.4L) == 0, "lroundf128(0.4)");
+}
+
+/* ---- Bessel wrappers (double-backed) --------------------------------- */
+
+static void test_bessel(void)
+{
+	f128 (*jnf128)(int, f128) = (f128 (*)(int, f128))need("jnf128");
+	f128 (*ynf128)(int, f128) = (f128 (*)(int, f128))need("ynf128");
+	double (*jn)(int, double) = (double (*)(int, double))need("jn");
+	double (*yn)(int, double) = (double (*)(int, double))need("yn");
+
+	if (jnf128 && jn)
+		CHECK(near_rel(jnf128(2, (f128)1.5L),
+			       (f128)jn(2, 1.5), TOL_DOUBLE),
+		      "jnf128");
+	if (ynf128 && yn)
+		CHECK(near_rel(ynf128(2, (f128)1.5L),
+			       (f128)yn(2, 1.5), TOL_DOUBLE),
+		      "ynf128");
+}
+
+/* ---- special values ------------------------------------------------- */
+
+static f128 make_inf(int negative)
+{
+	union {
+		f128 f;
+		struct {
+			uint64_t lo, hi;
+		} w;
+	} u = { .w = { 0, negative ? 0xffff000000000000ULL
+				  : 0x7fff000000000000ULL } };
+
+	return u.f;
+}
+
+static f128 make_nan(int negative)
+{
+	union {
+		f128 f;
+		struct {
+			uint64_t lo, hi;
+		} w;
+	} u = { .w = { 0, negative ? 0xffff800000000000ULL
+				  : 0x7fff800000000000ULL } };
+
+	return u.f;
+}
+
+static void test_special(void)
+{
+	f128 (*expf128)(f128) = (f128 (*)(f128))need("expf128");
+	f128 (*sqrtf128)(f128) = (f128 (*)(f128))need("sqrtf128");
+	f128 (*sinf128)(f128) = (f128 (*)(f128))need("sinf128");
+	f128 (*logf128)(f128) = (f128 (*)(f128))need("logf128");
+	f128 (*fmodf128)(f128, f128) =
+		(f128 (*)(f128, f128))need("fmodf128");
+	f128 (*copysignf128)(f128, f128) =
+		(f128 (*)(f128, f128))need("copysignf128");
+	f128 inf = make_inf(0);
+	f128 ninf = make_inf(1);
+	f128 nan = make_nan(0);
+	f128 r;
+
+	if (expf128) {
+		CHECK(expf128(inf) == inf, "expf128(+inf)");
+		CHECK(expf128(ninf) == 0, "expf128(-inf)");
+		CHECK(__builtin_isnan(expf128(nan)), "expf128(NaN)");
+	}
+	if (sqrtf128) {
+		CHECK(sqrtf128(inf) == inf, "sqrtf128(+inf)");
+		CHECK(__builtin_isnan(sqrtf128((f128)-1.0L)),
+		      "sqrtf128(-1)");
+	}
+	if (sinf128)
+		CHECK(__builtin_isnan(sinf128(inf)), "sinf128(+inf)");
+	if (logf128) {
+		CHECK(logf128(0) == ninf, "logf128(0)");
+		CHECK(logf128(inf) == inf, "logf128(+inf)");
+	}
+	if (fmodf128)
+		CHECK(fmodf128((f128)1.0L, inf) == (f128)1.0L,
+		      "fmodf128(1, inf)");
+	if (copysignf128) {
+		CHECK(copysignf128((f128)3.5L, (f128)-0.0L) ==
+		      (f128)-3.5L, "copysignf128(3.5, -0)");
+		CHECK(copysignf128((f128)-3.5L, (f128)0.0L) ==
+		      (f128)3.5L, "copysignf128(-3.5, +0)");
+		r = copysignf128(nan, (f128)-1.0L);
+		CHECK(__builtin_isnan(r) && __builtin_signbit(r),
+		      "copysignf128(NaN, -1) sign");
+		r = copysignf128(make_nan(1), (f128)1.0L);
+		CHECK(__builtin_isnan(r) && !__builtin_signbit(r),
+		      "copysignf128(-NaN, 1) sign");
+	}
+}
+
+/* ---- precision limit ------------------------------------------------ */
+
+static void test_precision_limit(void)
+{
+	f128 (*sqrtf128)(f128) = (f128 (*)(f128))need("sqrtf128");
+	f128 one = (f128)1.0L;
+	f128 tiny = (f128)0x1p-100L;
+	f128 x = one + tiny;
+
+	CHECK(x != one, "binary128 holds 1+2^-100");
+	if (!sqrtf128)
+		return;
+	/* 1+2^-100 rounds to 1.0L, so the long-double sqrt is exactly 1. */
+	CHECK(sqrtf128(x) == one,
+	      "sqrtf128 rounds 1+2^-100 to 1 (64-bit significand)");
+}
+
+/* ---- strtof128 ------------------------------------------------------ */
+
+static void test_strto(void)
+{
+	f128 (*strtof128)(const char *, char **) =
+		(f128 (*)(const char *, char **))need("strtof128");
+	char *end;
+	f128 v;
+
+	if (!strtof128)
+		return;
+
+	end = (char *)"unset";
+	errno = 0;
+	v = strtof128("1.5", &end);
+	CHECK(v == (f128)1.5L && end && *end == '\0' && errno == 0,
+	      "strtof128 decimal");
+
+	errno = 0;
+	v = strtof128("  0x1.8p+2xyz", &end);
+	CHECK(v == (f128)6.0L && end && strcmp(end, "xyz") == 0 &&
+	      errno == 0, "strtof128 hex/endptr");
+
+	v = strtof128("inf", NULL);
+	CHECK(__builtin_isinf(v) && v > 0, "strtof128 inf");
+	v = strtof128("-inf", NULL);
+	CHECK(__builtin_isinf(v) && v < 0, "strtof128 -inf");
+	v = strtof128("nan", NULL);
+	CHECK(__builtin_isnan(v), "strtof128 nan");
+
+	/* 1 + 1e-34 is far below the long double ulp at 1. */
+	errno = 0;
+	v = strtof128("1.0000000000000000000000000000000001", NULL);
+	CHECK(v == (f128)1.0L,
+	      "strtof128 rounds to 64-bit long double precision");
+
+	errno = 0;
+	v = strtof128("1e5000", &end);
+	CHECK(__builtin_isinf(v) && v > 0 && errno == ERANGE,
+	      "strtof128 overflow ERANGE");
+
+	errno = 0;
+	v = strtof128("1e-5000", &end);
+	CHECK(v == 0 && errno == ERANGE, "strtof128 underflow ERANGE");
+
+	end = (char *)"unset";
+	v = strtof128("", &end);
+	CHECK(v == 0 && end && *end == '\0', "strtof128 empty");
+}
+
+/* ---- strfromf128 ---------------------------------------------------- */
+
+static void test_strfrom(void)
+{
+	int (*strfromf128)(char *, size_t, const char *, f128) =
+		(int (*)(char *, size_t, const char *, f128))
+		need("strfromf128");
+	f128 (*strtof128)(const char *, char **) =
+		(f128 (*)(const char *, char **))need("strtof128");
+	char buf[128], small[8];
+	int n;
+
+	if (!strfromf128)
+		return;
+
+	n = strfromf128(buf, sizeof buf, "%.25e", (f128)0.1L);
+	CHECK(n > 0 && (size_t)n < sizeof buf, "strfromf128 length");
+	CHECK(strtof128 && strtof128(buf, NULL) == (f128)0.1L,
+	      "strfrom/strto decimal round-trip");
+
+	n = strfromf128(buf, sizeof buf, "%a",
+			(f128)0x1.921fb54442d18p+1L);
+	CHECK(n > 0, "strfromf128 hex length");
+	CHECK(strtof128 &&
+	      strtof128(buf, NULL) == (f128)0x1.921fb54442d18p+1L,
+	      "strfrom/strto hex round-trip");
+
+	memset(small, 'X', sizeof small);
+	n = strfromf128(small, sizeof small, "%.10f", (f128)1.5L);
+	CHECK(n == 12, "strfromf128 would-be length");
+	CHECK(small[sizeof small - 1] == '\0' &&
+	      strlen(small) == sizeof small - 1,
+	      "strfromf128 NUL termination");
+	CHECK(strncmp(small, "1.50000", 7) == 0,
+	      "strfromf128 truncated prefix");
+
+	n = strfromf128(NULL, 0, "%.10f", (f128)1.5L);
+	CHECK(n == 12, "strfromf128 size 0");
+
+	errno = 0;
+	n = strfromf128(buf, sizeof buf, "%d", (f128)1.0L);
+	CHECK(n < 0 && errno == EINVAL, "strfromf128 rejects %d");
+	errno = 0;
+	n = strfromf128(buf, sizeof buf, "%f trailing", (f128)1.0L);
+	CHECK(n < 0 && errno == EINVAL, "strfromf128 rejects trailing junk");
+	errno = 0;
+	n = strfromf128(buf, sizeof buf, "%.999999999999999999999f",
+			(f128)1.0L);
+	CHECK(n < 0 && errno == EINVAL,
+	      "strfromf128 rejects precision overflow");
+}
+
+int main(void)
+{
+	test_unary();
+	test_binary();
+	test_complex();
+	test_cabs();
+	test_lround();
+	test_bessel();
+	test_special();
+	test_precision_limit();
+	test_strto();
+	test_strfrom();
+
+	printf("float128_math: %d checks, %d failures\n", checks, failures);
+	return failures != 0;
+}

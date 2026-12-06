@@ -140,12 +140,16 @@ application exits; terminal signals (Ctrl-C) and other process-group signals
 reach the application itself.
 
 In `--shim` mode the AppImage path is native to this project instead: no
-Bubblewrap, glibc runtime or FUSE is used. The launcher validates the Type 2
-runtime and SquashFS payload, extracts to a temporary directory (with the
-embedded runtime when it is statically linked, otherwise `unsquashfs`), and
-starts `AppRun` through the shim when it is a dynamically linked ELF. `AppRun`
-and its libraries must fit the shim's glibc ABI. See
-[Development after 0.1.0](#development-after-010).
+glibc runtime or FUSE is used. The launcher validates the Type 2 runtime and
+SquashFS payload, extracts to a temporary directory (with the embedded runtime
+when it is statically linked, otherwise `unsquashfs`), and starts `AppRun`.
+When `AppRun` requests GNU's loader, it is started through the shim. If
+Bubblewrap is available, the launcher also puts the shim directory first on
+the library path, preloads the shim, and binds musl over the interpreter path,
+so the kernel loads the program directly through musl and child execs keep
+the same interpreter. Without Bubblewrap, child execs may fall back to the
+system interpreter. `AppRun` and its libraries must fit the shim's glibc ABI.
+See [Development after 0.1.0](#development-after-010).
 
 The mount namespace keeps the system loader unchanged. The application still
 has access to host files with the invoking user's permissions; this is a
@@ -193,18 +197,48 @@ bridging, and x86-64 `ucontext`. It cannot reproduce glibc's complete ABI. See
 ## Development after 0.1.0
 
 The following working-tree changes are not part of the 0.1.0 release. They are
-narrow, tested additions; the shim remains experimental and incomplete.
+narrow, tested additions; the shim remains experimental and incomplete. The
+native shim is organized into focused modules under `src/lib` (`fd_compat`,
+`glibc_extras`, `gnu_util`, `gnu_misc2`, `float128_math`, `linux_compat`,
+`regex_compat`) plus `src/libmvec/libmvec.c` for the vector math companion.
 
-- **Native shim AppImages.** `--shim` extracts Type 2 AppImages without
-  Bubblewrap, FUSE or a glibc runtime. A statically linked embedded runtime is
-  used when it can extract the payload; images with a classic dynamically
-  linked runtime need host `unsquashfs`. `AppRun` is routed through the shim
-  when it is dynamically linked, and its glibc ABI must fit the shim.
+- **Native shim AppImages.** `--shim` extracts Type 2 AppImages without a
+  glibc runtime or FUSE. A statically linked embedded runtime is used when it
+  can extract the payload; images with a classic dynamically linked runtime
+  need host `unsquashfs`. When `AppRun` (or the `AppRun.wrapped` it execs)
+  requests GNU's loader, it is started through the shim. With Bubblewrap the
+  launcher puts the shim directory first on the library path, preloads the
+  shim, and binds musl over the GNU interpreter path, so the kernel loads the
+  program through musl directly: `/proc/self/exe` keeps the program's identity
+  and child execs stay on musl. Without Bubblewrap the launcher warns that
+  child execs may use the system interpreter. The glibc ABI still has to fit
+  the shim.
 - **`libmvec.so.1` companion.** The build and install include a real
   musl-linked vector math library. It exports only the ten unmasked SSE
   baseline functions for `exp`, `log`, `sin`, `cos` and `pow` in `float` and
   `double`; AVX variants, masked forms and `_finite` forms are absent, so
   unsupported callers fail at load time instead of getting wrong results.
+  Each lane dispatches to musl's scalar function, so this is ABI
+  compatibility rather than a full vector math implementation;
+  `make check-mvec` checks lane order and results.
+- **`_Float128` math bridge.** The binary128 entry points imported by glibc
+  ABI consumers such as `libgfortran.so.5` are wrappers, not a quad-precision
+  math library. Each call converts to x86 80-bit `long double`, calls musl's
+  long-double routine and converts back, so delivered accuracy is at most
+  long-double precision (a 64-bit significand), not correctly rounded
+  binary128. `jnf128`/`ynf128` are weaker and use double precision;
+  `copysignf128` is exact. `strtof128`/`strfromf128` round-trip only values
+  representable in long double, and NaN payloads or signaling state are not
+  preserved.
+- **Linux-specific ABI additions.** The new mount API (`open_tree`,
+  `move_mount`, `mount_setattr`), `epoll_pwait2`, CPU-set allocation and the
+  glibc cancellation-cleanup bridge are supplied.
+  `pthread_attr_setaffinity_np` returns `ENOTSUP` for a non-empty CPU set
+  because musl's `pthread_attr_t` has no CPU-set fields; clearing the set is
+  accepted. The 16-byte `__atomic_*_16` entry points are lock-based, not
+  lock-free. `epoll_pwait2` falls back to `epoll_pwait` only when the timeout
+  converts exactly to milliseconds. The cleanup bridge is not
+  async-signal-safe and relies on glibc's x86-64 buffer layout.
 - **C23 integer parsing.** `__isoc23_strto*` and `__isoc23_wcsto*` accept the
   `0b`/`0B` prefix for base 0 and 2 with glibc-compatible `endptr`, sign,
   overflow and `errno` behavior. The C23 `scanf`/`wscanf` entry points still
@@ -224,7 +258,10 @@ narrow, tested additions; the shim remains experimental and incomplete.
   `rawmemchr`, `rpmatch`, `strerrorname_np`, `__mbrlen`, `__strftime_l`, the
   `arc4random` family, `preadv64v2`/`pwritev64v2`, `close_range`, `closefrom`,
   and `__sched_cpualloc`/`__sched_cpufree`, plus hardened `fcntl64` argument
-  handling and fortified `__open*_2` checks. `close_range` is a direct
+  handling and fortified `__open*_2` checks. The same group covers the
+  `strto*_l` integer wrappers (classic and C23), `gnu_dev_*` device macros,
+  `jnl`/`ynl`, the `error` family, `getprotobyname_r`, `parse_printf_format`,
+  the `random_r` state API and pre-C99 classifiers. `close_range` is a direct
   syscall wrapper, so kernels without it report `ENOSYS`; `closefrom` uses
   it, then a `/proc/self/fd` scan, and aborts if it cannot guarantee that
   every descriptor is closed.
@@ -243,9 +280,19 @@ Tested on Gentoo x86-64 with musl 1.2.6:
 ```
 
 Bash compatibility is not complete, but `[[ ... =~ ... ]]` regex matching
-with `BASH_REMATCH` and `nocasematch` now works through the regex bridge. The
-loader also re-execs into musl, so `/proc/self/exe` still names musl's loader;
-identity paths are under research and not fixed here.
+with `BASH_REMATCH` and `nocasematch` now works through the regex bridge.
+Type 2 AppImages can also run through `--shim` when their payload fits the
+shim ABI. Limusic 1.5.0 opened its window
+under the native interpreter and shim on the Bubblewrap identity path, but it
+segfaults on shutdown/SIGTERM, and its bundled `libgomp` uses initial-exec TLS
+that can exceed the static TLS surplus. These runs are individual
+observations, not a compatibility claim.
+
+In the plain shim path the loader re-execs into musl, so `/proc/self/exe`
+names musl's loader. For glibc AppRun payloads, the AppImage path with
+Bubblewrap avoids that re-exec by making musl the actual interpreter, so the
+program keeps its identity and child execs stay on musl; other identity paths
+remain under research.
 
 ## Install
 
@@ -261,7 +308,7 @@ make install PREFIX="$HOME/.local"
 ## Verify
 
 - `make check` runs 4 native selftests, the install/clean checks, the libmvec
-  consumption test, and 19 glibc-linked shim tests (including `regex_posix`)
+  consumption test, and 22 glibc-linked shim tests (including `regex_posix`)
   when their glibc fixture is available.
 - `make check-native` runs fixture-free unit tests for the shim sources.
 - `make check-shim` runs shim smoke tests built against a glibc development

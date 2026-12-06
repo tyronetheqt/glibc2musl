@@ -67,13 +67,16 @@ measure end-to-end app compatibility.
 
 These descriptions cover the working tree after the 0.1.0 tag, not the
 release scope above. They are narrow ABI additions; the shim is still
-experimental.
+experimental. The native shim is assembled from focused modules under
+`src/lib` (`fd_compat`, `glibc_extras`, `gnu_util`, `gnu_misc2`,
+`float128_math`, `linux_compat`, `regex_compat`) plus `src/libmvec/libmvec.c`;
+the sections below describe behavior, not a promise of glibc compatibility.
 
 ### Native shim AppImages
 
 Runtime mode delegates AppImage extraction to the embedded runtime inside a
-Bubblewrap namespace. Shim mode has neither Bubblewrap nor a glibc runtime,
-so `scripts/glibc2musl-run` performs the extraction itself:
+Bubblewrap namespace. Shim mode has no glibc runtime, so
+`scripts/glibc2musl-run` performs the extraction itself:
 
 - It recognizes a Type 2 image from the ELF `EI_PAD` magic and validates the
   x86-64 runtime, its ELF section and program headers, the payload offset and
@@ -84,13 +87,23 @@ so `scripts/glibc2musl-run` performs the extraction itself:
   names are validated before `unsquashfs` runs so they cannot escape the
   destination.
 - It sets `APPIMAGE`, `APPDIR`, `ARGV0` and `OWD`, then executes `AppRun`.
-  A dynamically linked `AppRun` is started through the shim; scripts and
-  static executables run directly.
+  An `AppRun` that requests GNU's loader is started through the shim;
+  scripts, static executables and other interpreters run directly.
+- When `AppRun` (or an `AppRun.wrapped` that a shell `AppRun` execs) requests
+  GNU's `ld-linux-x86-64.so.2`, it is started through the shim. If Bubblewrap
+  is available, the launcher runs it in a namespace with the shim directory
+  first on `LD_LIBRARY_PATH`, `libglibc2musl.so.1` preloaded, and musl bound
+  over the resolved interpreter path: the kernel then loads the program
+  through musl itself, so there is no re-exec, `/proc/self/exe` keeps the
+  program's identity, and child execs use the same interpreter. Without
+  Bubblewrap the launcher warns that child execs may use the system
+  interpreter.
 
-This path does not mount the image with FUSE, does not enter a Bubblewrap
-namespace, and does not load a glibc runtime. It is not a general AppImage
-compatibility guarantee: `AppRun` and every library it loads must fit the
-shim ABI, and Type 1 images are rejected.
+This path does not mount the image with FUSE and does not load a glibc
+runtime. Bubblewrap is used only for the interpreter/identity binding above
+when it is available. It is not a general AppImage compatibility guarantee:
+`AppRun` and every library it loads must fit the shim ABI, and Type 1 images
+are rejected.
 
 ### libmvec companion
 
@@ -105,7 +118,55 @@ and `_finite` entry points are intentionally omitted: a caller that needs one
 fails at load time instead of silently getting a wrong result. `make
 check-mvec` builds a glibc-linked consumer against the real glibc libmvec and
 checks that the musl-linked companion satisfies its versioned imports, that
-lane order is correct, and that results match musl's scalar math.
+lane order is correct, and that results match musl's scalar math. It is an ABI
+compatibility layer, not glibc's vector math: each lane calls musl's scalar
+function and only the ten baseline symbols exist.
+
+### `_Float128` math bridge
+
+`src/lib/float128_math.c` supplies binary128 entry points that glibc ABI
+consumers such as `libgfortran.so.5` import. It is an ABI bridge, not a
+quad-precision math library. `_Float128` is IEEE binary128 with a 113-bit
+significand, while musl's x86-64 `long double` is the x87 80-bit format with a
+64-bit significand. Every wrapper converts its argument to long double, calls
+the musl long-double routine, and converts the result back (exact, since long
+double is a subset of binary128). Delivered accuracy is therefore at most
+long-double precision, usually a few ulps at a 64-bit significand, not
+correctly rounded binary128. Complex wrappers convert both components.
+
+`jnf128`/`ynf128` are weaker still: musl has no `jnl`/`ynl`, so they use the
+double-precision functions. `copysignf128` copies the binary128 sign bit and is
+exact. `strfromf128`/`strtof128` go through long double, so at most 21
+significant decimal digits are meaningful; decimal input at the top of the
+exponent range can round to infinity, and input below 2^-16445 underflows to
+zero, where a true binary128 parser would still produce a subnormal. NaN
+payloads and signaling state are not preserved. Rounding modes and exceptions
+are those of the long-double operations and conversions.
+
+### Linux-specific ABI additions
+
+`src/lib/linux_compat.c` adds Linux interfaces that musl 1.2.6 does not
+export. `open_tree`, `move_mount` and `mount_setattr` are syscall wrappers with
+glibc's zero-extension of unsigned flags and size arguments. `epoll_pwait2`
+passes a 64-bit timespec; on kernels before 5.11 it falls back to
+`epoll_pwait` only when the timeout converts exactly to milliseconds, and
+otherwise reports `ENOSYS` rather than changing the sleep.
+
+`pthread_attr_setaffinity_np` returns `ENOTSUP` for a non-empty CPU set:
+musl's 56-byte `pthread_attr_t` has no CPU-set pointer or size and
+`pthread_create` never consults one, so claiming the affinity would be applied
+would be false. Clearing the set (NULL/0) is accepted because "no affinity" is
+the only state a musl attribute can represent.
+
+The `__atomic_load_16`, `__atomic_store_16`, `__atomic_exchange_16` and
+`__atomic_compare_exchange_16` entry points are the
+libatomic ABI that GCC emits for 16-byte atomics. They use a striped futex lock
+rather than `cmpxchg16b`, so they are lock-based, not lock-free, and remain
+consistent for aligned and unaligned objects. The
+`__pthread_register_cancel`/`__pthread_unregister_cancel` pair bridges glibc's
+cancellation cleanup buffers onto musl's per-thread cleanup list; it allocates
+per registration, so it is not async-signal-safe, and it relies on glibc's
+x86-64 buffer layout.
 
 ### C23 integer parsing
 
@@ -172,7 +233,16 @@ On Gentoo x86-64 with musl 1.2.6:
   `libtinfo`, and `[[ ... =~ ... ]]` matching with `BASH_REMATCH` and
   `nocasematch` works through the regex bridge. Bash is not fully compatible
   through the shim.
+- Limusic 1.5.0 (Type 2 AppImage) opened its window through the native
+  interpreter and shim on the Bubblewrap identity path. It segfaulted on
+  shutdown/SIGTERM, and its bundled `libgomp` uses initial-exec TLS that can
+  exceed the static TLS surplus available to a dynamically loaded library.
 
-`/proc/self/exe` remains the loader's known identity limit because the loader
-re-execs into musl. Future identity paths are under research; no fix is
+These are individual observations, not a compatibility claim.
+
+In the plain shim path, `/proc/self/exe` remains the loader's known identity
+limit because the loader re-execs into musl. For glibc AppRun payloads, the
+AppImage path with Bubblewrap binds musl over the interpreter instead, so the
+kernel loads the program directly and identity is preserved for it and its
+child execs. Other identity paths are under research; no general fix is
 claimed here.

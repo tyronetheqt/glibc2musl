@@ -24,12 +24,13 @@ build/default-runtime, then the per-user runtime, then build/runtime-libs.
 --setup installs the per-user runtime with Debian APT; --desktop adds common
 GUI libraries. --shim uses the musl-backed compatibility library instead.
 
-With --shim, a Type 2 AppImage is extracted without Bubblewrap or a glibc
-runtime. A statically linked embedded runtime extracts it when possible;
-otherwise unsquashfs is used. AppRun is routed through the shim only when it
-requests GNU's ld-linux-x86-64.so.2; scripts, static executables, native musl
-binaries, and other interpreters run with their own loader. The payload must
-be compatible with the shim.
+With --shim, a Type 2 AppImage is extracted without a glibc runtime. A
+statically linked embedded runtime extracts it when possible; otherwise
+unsquashfs is used. When AppRun (or a glibc ELF child it execs) requests GNU's
+ld-linux-x86-64.so.2, Bubblewrap points that path at musl and preloads the
+shim; without Bubblewrap child execs may use the system interpreter. Scripts,
+static executables, native musl binaries, and other interpreters run with
+their own loader. The payload must be compatible with the shim.
 
 Libraries the runtime does not provide may fall back to host libraries.
 A musl host library is not compatible with a glibc program.
@@ -163,6 +164,13 @@ elf_program_interp() {
 	return 0
 }
 
+# True when the x86-64 ELF PROGRAM requests GNU's ld-linux-x86-64.so.2.
+elf_uses_gnu_loader() {
+	elf_program_interp "$1" 2>/dev/null || return 1
+	[ "$g2m_elf_interp" = yes ] || return 1
+	[ "${g2m_elf_interp_path##*/}" = ld-linux-x86-64.so.2 ]
+}
+
 # Validate the AppImage ELF runtime and set g2m_offset and g2m_interp.
 # The offset is the value the AppImage runtime reports: the end of the ELF
 # section table or of the last section, whichever is later.
@@ -247,6 +255,47 @@ set_shim_loader() {
 	fi
 	[ -x "$interp" ] || die 'shim interpreter not found; build it with make'
 	export G2M_LIBDIR="$shim_dir"
+}
+
+# Execute a program with musl as its actual ELF interpreter inside
+# Bubblewrap.  The kernel then loads glibc programs directly through musl
+# (rather than re-execing through the loader stub), so /proc/self/exe keeps
+# the program's identity and child execs stay on the same interpreter.
+# The shim is preloaded and the shim directory leads the library path;
+# the caller's LD_LIBRARY_PATH follows it.
+shim_bwrap() {
+	g2m_musl=${G2M_MUSL_LOADER:-/lib/ld-musl-x86_64.so.1}
+	g2m_musl=$(realpath -e -- "$g2m_musl") ||
+		die "musl interpreter not found: ${G2M_MUSL_LOADER:-/lib/ld-musl-x86_64.so.1}"
+	case $shim_dir in
+		*[[:space:]:]*) die "shim directory contains a library-list separator: $shim_dir" ;;
+	esac
+	g2m_preload=$shim_dir/libglibc2musl.so.1
+	[ -r "$g2m_preload" ] || die "cannot read $g2m_preload"
+	g2m_path=$shim_dir
+	if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+		g2m_path=$g2m_path:$LD_LIBRARY_PATH
+	fi
+	if [ -n "${LD_PRELOAD:-}" ]; then
+		g2m_preload=$g2m_preload:$LD_PRELOAD
+	fi
+	set -- --setenv LD_PRELOAD "$g2m_preload" \
+		--setenv LD_LIBRARY_PATH "$g2m_path" -- "$@"
+	# Point every alias of the host's GNU interpreter at musl.  Resolving
+	# the symlink chain means /lib and /lib64 both reach the override.
+	if [ -e /lib64/ld-linux-x86-64.so.2 ]; then
+		g2m_target=$(realpath -e -- /lib64/ld-linux-x86-64.so.2) ||
+			die 'cannot resolve /lib64/ld-linux-x86-64.so.2'
+		if [ "$g2m_target" != "$g2m_musl" ]; then
+			set -- --ro-bind "$g2m_musl" "$g2m_target" "$@"
+		fi
+	elif [ -d /lib64 ] && [ ! -L /lib64 ]; then
+		set -- --tmpfs /lib64 \
+			--symlink "$g2m_musl" /lib64/ld-linux-x86-64.so.2 "$@"
+	else
+		die 'cannot override /lib64/ld-linux-x86-64.so.2 with musl'
+	fi
+	exec bwrap --bind / / --dev-bind /dev /dev "$@"
 }
 
 prepare_work() {
@@ -359,9 +408,28 @@ shim_appimage() {
 	export APPIMAGE="$image" APPDIR="$appdir" ARGV0="$original_argv0" OWD="$PWD"
 	# Only GNU's x86-64 loader is translated through the shim.  Native musl
 	# and any other interpreter keep their own loader and must not receive
-	# the GNU preload ABI.
-	if elf_program_interp "$apprun" 2>/dev/null &&
-		[ "${g2m_elf_interp_path##*/}" = ld-linux-x86-64.so.2 ]; then
+	# the GNU preload ABI.  A shell AppRun can still exec a glibc ELF child
+	# (linuxdeploy's AppRun.wrapped), so detect that case as well.
+	apprun_glibc=false
+	apprun_is_elf=false
+	if elf_uses_gnu_loader "$apprun"; then
+		apprun_glibc=true
+		apprun_is_elf=true
+	elif ! elf_program_interp "$apprun" 2>/dev/null &&
+		[ -f "$appdir/AppRun.wrapped" ] &&
+		elf_uses_gnu_loader "$appdir/AppRun.wrapped"; then
+		apprun_glibc=true
+	fi
+	if "$apprun_glibc" && command -v bwrap >/dev/null 2>&1; then
+		# Keep the bwrap exec in a subshell so the EXIT trap still
+		# removes the extracted payload afterwards.
+		(shim_bwrap "$apprun" "$@")
+		exit
+	fi
+	if "$apprun_glibc"; then
+		printf 'glibc2musl-run: warning: bubblewrap (bwrap) is not available; child execs may use the system interpreter\n' >&2
+	fi
+	if "$apprun_is_elf"; then
 		("$interp" -- "$apprun" "$@")
 	else
 		("$apprun" "$@")
@@ -401,7 +469,14 @@ if "$shim"; then
 	[ -n "$candidate" ] && [ -x "$candidate" ] || die "program not found: $1"
 	set_shim_loader
 	shift
-	exec "$interp" -- "$candidate" "$@"
+	# The shim directory must lead the search path so companion shims
+	# (libresolv.so.2, libmvec.so.1) resolve for the program and for
+	# libraries it loads.  The caller's path keeps its order after it.
+	shim_path=$shim_dir
+	if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+		shim_path=$shim_path:$LD_LIBRARY_PATH
+	fi
+	exec "$interp" --library-path "$shim_path" -- "$candidate" "$@"
 fi
 
 runtime=${runtime:-${G2M_RUNTIME:-}}
