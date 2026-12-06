@@ -1,0 +1,227 @@
+#!/bin/sh
+set -eu
+
+version=0.1.0
+
+die() {
+	printf 'glibc2musl-run: %s\n' "$*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<'EOF'
+Usage: glibc2musl-run [--runtime LIBDIR] [--appimage] [--] PROGRAM [ARG ...]
+       glibc2musl-run --shim [--] PROGRAM [ARG ...]
+       glibc2musl-run --setup [--desktop] [--runtime LIBDIR]
+       glibc2musl-run --version
+
+PROGRAM can be a path, a command on PATH, or an AppImage in the current
+directory. Type 2 AppImages are extracted and run without FUSE.
+--appimage explicitly selects that mode.
+
+The launcher uses --runtime, then G2M_RUNTIME, then the checkout's
+build/default-runtime, then the per-user runtime, then build/runtime-libs.
+--setup installs the per-user runtime with Debian APT; --desktop adds common
+GUI libraries. --shim uses the musl-backed compatibility library instead.
+
+Libraries the runtime does not provide are taken from the host. A musl host
+library is not compatible with a glibc program.
+EOF
+}
+
+self=$0
+case $self in
+	*/*) ;;
+	*)
+		self=$(command -v -- "$self" || :)
+		if [ -z "$self" ] && [ -f "$0" ]; then
+			self=./$0
+		fi
+		[ -n "$self" ] || die "cannot locate $0"
+		;;
+esac
+script_path=$(realpath -e -- "$self") || die "cannot resolve script path: $self"
+script_dir=$(dirname -- "$script_path")
+case ${1-} in
+	--setup)
+		shift
+		[ -x "$script_dir/glibc2musl-setup" ] ||
+			die 'glibc2musl-setup not found next to the launcher'
+		exec "$script_dir/glibc2musl-setup" "$@"
+		;;
+esac
+
+runtime=
+appimage=false
+shim=false
+while [ "$#" -gt 0 ]; do
+	case $1 in
+		--runtime)
+			[ "$#" -ge 2 ] && [ -n "$2" ] || die '--runtime requires a directory'
+			runtime=$2
+			shift 2
+			;;
+		--appimage) appimage=true; shift ;;
+		--shim) shim=true; shift ;;
+		--version) printf 'glibc2musl-run %s\n' "$version"; exit 0 ;;
+		--help|-h) usage; exit 0 ;;
+		--) shift; break ;;
+		-*) die "unknown option: $1" ;;
+		*) break ;;
+	esac
+done
+[ "$#" -gt 0 ] || die 'no program specified (see --help)'
+[ "$(uname -m)" = x86_64 ] || die 'the launcher currently supports x86-64 only'
+
+checkout_build=
+if [ "${script_dir##*/}" = scripts ]; then
+	checkout_build=$script_dir/../build
+fi
+
+case $1 in
+	*/*) candidate=$1 ;;
+	*)
+		candidate=$(command -v -- "$1" || :)
+		# A bare AppImage filename in the current directory is also accepted.
+		if ! "$shim" && [ -z "$candidate" ] && [ -f "./$1" ]; then
+			candidate=./$1
+		fi
+		;;
+esac
+is_type2=false
+if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -r "$candidate" ]; then
+	case $(od -An -tx1 -N11 <"$candidate" | tr -d '[:space:]') in
+		7f454c46????????414902) is_type2=true ;;
+	esac
+fi
+
+loader=ld-linux-x86-64.so.2
+if "$shim"; then
+	[ -z "$runtime" ] || die '--shim cannot be combined with --runtime'
+	if "$appimage" || "$is_type2"; then
+		die 'AppImages require runtime mode; leave out --shim'
+	fi
+	[ -n "$candidate" ] && [ -x "$candidate" ] || die "program not found: $1"
+	if [ -n "$checkout_build" ] && [ -x "$checkout_build/$loader" ]; then
+		interp=$checkout_build/$loader
+		shim_dir=${G2M_LIBDIR:-$checkout_build/lib}
+	else
+		shim_dir=${G2M_LIBDIR:-$script_dir/../lib/glibc2musl}
+		interp=$shim_dir/$loader
+	fi
+	[ -x "$interp" ] || die 'shim interpreter not found; build it with make'
+	export G2M_LIBDIR="$shim_dir"
+	shift
+	exec "$interp" -- "$candidate" "$@"
+fi
+
+runtime=${runtime:-${G2M_RUNTIME:-}}
+if [ -z "$runtime" ]; then
+	if [ -n "${XDG_DATA_HOME:-}" ]; then
+		user_runtime=$XDG_DATA_HOME/glibc2musl/runtime
+	elif [ -n "${HOME:-}" ]; then
+		user_runtime=$HOME/.local/share/glibc2musl/runtime
+	else
+		user_runtime=
+	fi
+	if [ -n "$checkout_build" ] && [ -f "$checkout_build/default-runtime/libc.so.6" ]; then
+		runtime=$checkout_build/default-runtime
+	elif [ -n "$user_runtime" ] && [ -f "$user_runtime/libc.so.6" ]; then
+		runtime=$user_runtime
+	elif [ -n "$checkout_build" ] && [ -f "$checkout_build/runtime-libs/libc.so.6" ]; then
+		runtime=$checkout_build/runtime-libs
+	else
+		die 'no runtime found; run glibc2musl-run --setup on Debian or pass --runtime LIBDIR'
+	fi
+fi
+
+command -v bwrap >/dev/null 2>&1 || die 'bubblewrap (bwrap) is required'
+resolved=$(realpath -e -- "$runtime") || die "runtime directory not found: $runtime"
+runtime=$resolved
+[ -f "$runtime/libc.so.6" ] && [ -x "$runtime/$loader" ] ||
+	die "expected libc.so.6 and an executable $loader in $runtime"
+libdir=/usr/lib/x86_64-linux-gnu
+interp=/lib64/$loader
+
+# Preserve the normal ELF exec path, including execs performed by the app.
+# On Gentoo /lib64's interpreter is a symlink; bind its resolved target.
+in_runtime() {
+	if [ -e "$interp" ]; then
+		target=$(realpath -e -- "$interp") || die "cannot resolve $interp"
+		case $target in
+			"$libdir/$loader") ;;
+			*) set -- --ro-bind "$runtime/$loader" "$target" "$@" ;;
+		esac
+	elif [ -d /lib64 ] && [ ! -L /lib64 ]; then
+		set -- --tmpfs /lib64 --symlink "$libdir/$loader" "$interp" "$@"
+	else
+		die 'the runtime launcher requires an existing /lib64 directory'
+	fi
+	set -- --ro-bind "$runtime" "$libdir" "$@"
+	if [ ! -d "$libdir" ]; then
+		# The mount point is created in a private overlay, never on disk.
+		set -- --overlay-src /usr/lib --tmp-overlay /usr/lib "$@"
+	fi
+	# Host Vulkan manifests can point to musl drivers, which glibc cannot load.
+	if [ -d "$runtime/vulkan/icd.d" ] && [ -z "${VK_DRIVER_FILES:-}${VK_ICD_FILENAMES:-}" ]; then
+		set -- --setenv VK_DRIVER_FILES "$libdir/vulkan/icd.d" "$@"
+	fi
+	# A regular bind adds nodev; rebind /dev so applications can open devices.
+	exec bwrap --bind / / --dev-bind /dev /dev "$@"
+}
+
+# Warn when a glibc program needs a library the runtime lacks but the host
+# may supply. On a musl host that library is incompatible with glibc.
+warn_host_libraries() {
+	program=$1
+	[ -f "$program" ] || return 0
+	command -v readelf >/dev/null 2>&1 || return 0
+	program_interp=$(readelf -lW -- "$program" 2>/dev/null |
+		sed -n 's/.*\[Requesting program interpreter: \(.*\)\]/\1/p' | head -n 1)
+	case $program_interp in
+		*/ld-linux-x86-64.so.2) ;;
+		*) return 0 ;;
+	esac
+	for library in $(readelf -dW -- "$program" 2>/dev/null |
+			sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+		[ -e "$runtime/$library" ] && continue
+		for dir in /lib /usr/lib /lib64 /usr/lib64; do
+			if [ -e "$dir/$library" ]; then
+				printf 'glibc2musl-run: warning: %s is not in the runtime; %s/%s may be loaded instead\n' \
+					"$library" "$dir" "$library" >&2
+				break
+			fi
+		done
+	done
+}
+
+original_argv0=$1
+if ! "$appimage" && ! "$is_type2"; then
+	warn_host_libraries "$candidate"
+	in_runtime -- "$@"
+fi
+[ -n "$candidate" ] && [ -f "$candidate" ] || die "AppImage not found: $1"
+"$is_type2" || die "expected a Type 2 AppImage: $1"
+image=$(realpath -e -- "$candidate") || die "AppImage not found: $1"
+shift
+if ! "$appimage"; then
+	# Metadata and extraction options are for the embedded runtime itself.
+	case ${1-} in
+		--appimage-*) in_runtime -- "$image" "$@" ;;
+	esac
+fi
+tmpdir=${TMPDIR:-/tmp}
+tmpdir=$(realpath -e -- "$tmpdir") || die "temporary directory not found: ${TMPDIR:-/tmp}"
+[ -d "$tmpdir" ] || die "temporary directory is not a directory: $tmpdir"
+[ -w "$tmpdir" ] || die "temporary directory is not writable: $tmpdir"
+work=$(mktemp -d "$tmpdir/glibc2musl.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+# Let the embedded runtime decode its own SquashFS compression format.
+(cd "$work" && in_runtime -- "$image" --appimage-extract) >"$work/extract.log" ||
+	{ cat "$work/extract.log" >&2; die "AppImage extraction failed: $image"; }
+export APPIMAGE="$image" APPDIR="$work/squashfs-root" ARGV0="$original_argv0" OWD="$PWD"
+[ -x "$APPDIR/AppRun" ] || die 'extracted AppRun is missing or not executable'
+(in_runtime -- "$APPDIR/AppRun" "$@")
