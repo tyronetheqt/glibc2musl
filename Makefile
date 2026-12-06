@@ -32,14 +32,19 @@ SHIM       := $(BUILD)/lib/libglibc2musl.so.1
 EXTRA_SHIMS := libresolv.so.2
 EXTRA_LIBS  := $(addprefix $(BUILD)/lib/,$(EXTRA_SHIMS))
 
+# libmvec companion: a real musl-linked library implementing the baseline
+# SSE vector math ABI, not an empty library-name shim.
+LIBM_SRC := src/libmvec/libmvec.c
+LIBM     := $(BUILD)/lib/libmvec.so.1
+
 # Installed with the docs when the licensing agent supplies one of these.
 THIRD_PARTY_NOTICES := $(wildcard NOTICE NOTICE.md NOTICE.txt \
 	THIRD_PARTY_NOTICES THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES.txt)
 
 .PHONY: all clean check check-native check-shim check-runtime check-install \
-	check-clean install help validate-build validate-toolchain
+	check-clean check-mvec install help validate-build validate-toolchain
 
-all: $(LOADER) $(SHIM) $(EXTRA_LIBS)
+all: $(LOADER) $(SHIM) $(EXTRA_LIBS) $(LIBM)
 
 # BUILD must not alias the source tree, a source directory, a glibc runtime,
 # or an ancestor of the checkout.  The helper resolves symlinks and "..".
@@ -69,10 +74,16 @@ $(EXTRA_LIBS): src/shims/empty.c $(SHIM) Makefile
 		-Wl,-soname,$(notdir $@) -o $@ $< \
 		-Wl,--no-as-needed $(SHIM) -Wl,-rpath,'$$ORIGIN'
 
+$(LIBM): $(LIBM_SRC) $(wildcard include/*.h) Makefile | validate-build validate-toolchain
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -fPIC -shared \
+		-Wl,-soname,libmvec.so.1 -Wl,-z,defs \
+		-o $@ $(LIBM_SRC) $(LDFLAGS)
+
 # Release entry points.  `check` runs everything that can run with the
 # available fixtures; the explicit check-* targets report missing fixtures
 # instead of silently passing.
-check: all check-native check-clean check-install
+check: all check-native check-clean check-install check-mvec
 	@status=0; \
 	BUILD="$(abspath $(BUILD))" CC="$(CC)" CFLAGS="$(CFLAGS)" \
 		tests/run.sh || status=$$?; \
@@ -91,6 +102,17 @@ check-shim: all
 
 check-clean:
 	@MAKE="$(MAKE)" tests/clean.sh
+
+check-mvec: all
+	@status=0; \
+	BUILD="$(abspath $(BUILD))" CC="$(CC)" CFLAGS="$(CFLAGS)" \
+	G2M_GLIBC_SYSROOT="$(G2M_GLIBC_SYSROOT)" \
+		tests/libmvec/run.sh || status=$$?; \
+	case $$status in \
+		0) ;; \
+		77) echo "make check-mvec: skipped (glibc test fixture not available)";; \
+		*) exit $$status;; \
+	esac
 
 check-install: all
 	@BUILD="$(abspath $(BUILD))" CC="$(CC)" MAKE="$(MAKE)" tests/install.sh
@@ -114,7 +136,7 @@ install: all
 	esac
 	install -d "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PREFIX)/bin" \
 		"$(DESTDIR)$(DOCDIR)"
-	install -m0755 '$(LOADER)' '$(SHIM)' "$(DESTDIR)$(LIBDIR)/"
+	install -m0755 '$(LOADER)' '$(SHIM)' '$(LIBM)' "$(DESTDIR)$(LIBDIR)/"
 	@for s in $(EXTRA_SHIMS); do \
 		install -m0755 '$(BUILD)/lib/'"$$s" "$(DESTDIR)$(LIBDIR)/"; \
 	done
@@ -134,9 +156,9 @@ install: all
 # rejects aliases of the source tree or of an existing glibc runtime; the
 # marker check below keeps test output from being removed blindly.
 clean: | validate-build
-	@for f in '$(LOADER)' '$(SHIM)'; do rm -f -- "$$f"; done
+	@for f in '$(LOADER)' '$(SHIM)' '$(LIBM)'; do rm -f -- "$$f"; done
 	@for s in $(EXTRA_SHIMS); do rm -f -- '$(BUILD)/lib/'"$$s"; done
-	@for d in '$(BUILD)/tests' '$(BUILD)/tests-native'; do \
+	@for d in '$(BUILD)/tests' '$(BUILD)/tests-native' '$(BUILD)/tests-mvec'; do \
 		if [ -f "$$d/.g2m-test-output" ]; then \
 			rm -rf -- "$$d"; \
 		elif [ -e "$$d" ]; then \
@@ -153,6 +175,7 @@ help:
 		'  check           build and run native, clean, install and shim checks' \
 		'  check-native    run fixture-free unit tests for the shim sources' \
 		'  check-shim      run glibc-linked shim tests (needs G2M_GLIBC_SYSROOT)' \
+		'  check-mvec      run glibc-linked libmvec consumption tests (needs G2M_GLIBC_SYSROOT)' \
 		'  check-runtime   run runtime launcher integration tests (needs bwrap + runtime)' \
 		'  check-install   stage an install under DESTDIR and verify the payload' \
 		'  check-clean     verify clean preserves unrelated files under BUILD' \

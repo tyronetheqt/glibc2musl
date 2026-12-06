@@ -42,6 +42,7 @@ for f in \
 	"$stage/usr/lib/glibc2musl/ld-linux-x86-64.so.2" \
 	"$stage/usr/lib/glibc2musl/libglibc2musl.so.1" \
 	"$stage/usr/lib/glibc2musl/libresolv.so.2" \
+	"$stage/usr/lib/glibc2musl/libmvec.so.1" \
 	"$stage/usr/share/doc/glibc2musl-0.1.0/README.md" \
 	"$stage/usr/share/doc/glibc2musl-0.1.0/LICENSE"
 do
@@ -52,7 +53,8 @@ for f in \
 	"$stage/usr/bin/glibc2musl-setup" \
 	"$stage/usr/lib/glibc2musl/ld-linux-x86-64.so.2" \
 	"$stage/usr/lib/glibc2musl/libglibc2musl.so.1" \
-	"$stage/usr/lib/glibc2musl/libresolv.so.2"
+	"$stage/usr/lib/glibc2musl/libresolv.so.2" \
+	"$stage/usr/lib/glibc2musl/libmvec.so.1"
 do
 	[ -x "$f" ] || fail "staged file is not executable: $f"
 done

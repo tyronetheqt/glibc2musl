@@ -24,6 +24,13 @@ build/default-runtime, then the per-user runtime, then build/runtime-libs.
 --setup installs the per-user runtime with Debian APT; --desktop adds common
 GUI libraries. --shim uses the musl-backed compatibility library instead.
 
+With --shim, a Type 2 AppImage is extracted without Bubblewrap or a glibc
+runtime. A statically linked embedded runtime extracts it when possible;
+otherwise unsquashfs is used. AppRun is routed through the shim only when it
+requests GNU's ld-linux-x86-64.so.2; scripts, static executables, native musl
+binaries, and other interpreters run with their own loader. The payload must
+be compatible with the shim.
+
 Libraries the runtime does not provide may fall back to host libraries.
 A musl host library is not compatible with a glibc program.
 EOF
@@ -78,30 +85,159 @@ if [ "${script_dir##*/}" = scripts ]; then
 	checkout_build=$script_dir/../build
 fi
 
-case $1 in
-	*/*) candidate=$1 ;;
-	*)
-		candidate=$(command -v -- "$1" || :)
-		# A bare AppImage filename in the current directory is also accepted.
-		if ! "$shim" && [ -z "$candidate" ] && [ -f "./$1" ]; then
-			candidate=./$1
-		fi
-		;;
-esac
-is_type2=false
-if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -r "$candidate" ]; then
-	case $(od -An -tx1 -N11 <"$candidate" | tr -d '[:space:]') in
-		7f454c46????????414902) is_type2=true ;;
-	esac
-fi
+# --- shim AppImage helpers ------------------------------------------------
 
-loader=ld-linux-x86-64.so.2
-if "$shim"; then
-	[ -z "$runtime" ] || die '--shim cannot be combined with --runtime'
-	if "$appimage" || "$is_type2"; then
-		die 'AppImages require runtime mode; leave out --shim'
-	fi
-	[ -n "$candidate" ] && [ -x "$candidate" ] || die "program not found: $1"
+# Print the AppImage type (1 or 2) from the ELF EI_PAD bytes, or nothing.
+appimage_magic() {
+	[ -f "$1" ] && [ -r "$1" ] || return 1
+	case $(od -An -tx1 -N11 <"$1" 2>/dev/null | tr -d '[:space:]') in
+		7f454c46????????414901) printf '1\n' ;;
+		7f454c46????????414902) printf '2\n' ;;
+		*) return 1 ;;
+	esac
+}
+
+is_type2_file() {
+	[ "$(appimage_magic "$1")" = 2 ]
+}
+
+# Print an unsigned little-endian integer of COUNT bytes at OFFSET.
+elf_value() {
+	g2m_count=$3
+	g2m_hex=$(od -An -tx1 -j "$2" -N "$g2m_count" <"$1" 2>/dev/null) || return 1
+	g2m_value=0
+	g2m_shift=0
+	for g2m_byte in $g2m_hex; do
+		g2m_value=$((g2m_value + (0x$g2m_byte << g2m_shift)))
+		g2m_shift=$((g2m_shift + 8))
+	done
+	[ "$g2m_shift" -eq $((g2m_count * 8)) ] || return 1
+	# Shell arithmetic is signed; a 64-bit unsigned value with the top bit
+	# set is not a usable file offset or length.
+	[ "$g2m_value" -ge 0 ] || return 1
+	printf '%s\n' "$g2m_value"
+}
+
+# Check for a 64-bit little-endian x86-64 ELF header.
+elf_x86_64() {
+	[ "$(od -An -tx1 -N6 <"$1" 2>/dev/null | tr -d '[:space:]')" = 7f454c460201 ] || return 1
+	[ "$(elf_value "$1" 18 2)" = 62 ] || return 1
+}
+
+# Set g2m_elf_interp to yes/no and g2m_elf_interp_path for an x86-64 ELF.
+# Returns 1 if malformed.
+elf_program_interp() {
+	elf_x86_64 "$1" || return 1
+	g2m_size=$(wc -c <"$1" 2>/dev/null | tr -d '[:space:]')
+	[ -n "$g2m_size" ] && [ "$g2m_size" -gt 0 ] || return 1
+	g2m_phoff=$(elf_value "$1" 32 8) || return 1
+	g2m_phentsize=$(elf_value "$1" 54 2) || return 1
+	g2m_phnum=$(elf_value "$1" 56 2) || return 1
+	[ "$g2m_phentsize" -ge 56 ] || return 1
+	[ "$g2m_phnum" -gt 0 ] && [ "$g2m_phnum" -le 4096 ] || return 1
+	# Bound the table before multiplying/adding: phnum * phentsize must
+	# fit in the space left after phoff.
+	[ "$g2m_phoff" -le "$g2m_size" ] || return 1
+	[ "$g2m_phnum" -le $(( (g2m_size - g2m_phoff) / g2m_phentsize )) ] || return 1
+	g2m_elf_interp=no
+	g2m_elf_interp_path=
+	g2m_i=0
+	while [ "$g2m_i" -lt "$g2m_phnum" ]; do
+		g2m_ph=$((g2m_phoff + g2m_i * g2m_phentsize))
+		g2m_type=$(elf_value "$1" "$g2m_ph" 4) || return 1
+		if [ "$g2m_type" = 3 ]; then
+			g2m_elf_interp=yes
+			g2m_interp_off=$(elf_value "$1" $((g2m_ph + 8)) 8) || return 1
+			g2m_interp_size=$(elf_value "$1" $((g2m_ph + 32)) 8) || return 1
+			[ "$g2m_interp_size" -gt 0 ] && [ "$g2m_interp_size" -le 4096 ] ||
+				return 1
+			[ "$g2m_interp_off" -le "$g2m_size" ] || return 1
+			[ "$g2m_interp_size" -le $((g2m_size - g2m_interp_off)) ] ||
+				return 1
+			g2m_elf_interp_path=$(dd if="$1" bs=1 skip="$g2m_interp_off" \
+				count="$g2m_interp_size" 2>/dev/null | tr -d '\000')
+			break
+		fi
+		g2m_i=$((g2m_i + 1))
+	done
+	return 0
+}
+
+# Validate the AppImage ELF runtime and set g2m_offset and g2m_interp.
+# The offset is the value the AppImage runtime reports: the end of the ELF
+# section table or of the last section, whichever is later.
+elf_appimage_info() {
+	elf_x86_64 "$1" || return 1
+	g2m_size=$(wc -c <"$1" 2>/dev/null | tr -d '[:space:]')
+	[ -n "$g2m_size" ] && [ "$g2m_size" -gt 0 ] || return 1
+
+	g2m_shoff=$(elf_value "$1" 40 8) || return 1
+	g2m_shentsize=$(elf_value "$1" 58 2) || return 1
+	g2m_shnum=$(elf_value "$1" 60 2) || return 1
+	[ "$g2m_shnum" -gt 0 ] || return 1
+	[ "$g2m_shentsize" -ge 64 ] || return 1
+	# Bound the section table before multiplying/adding.
+	[ "$g2m_shoff" -le "$g2m_size" ] || return 1
+	[ "$g2m_shnum" -le $(( (g2m_size - g2m_shoff) / g2m_shentsize )) ] ||
+		return 1
+	g2m_offset=$((g2m_shoff + g2m_shentsize * g2m_shnum))
+	g2m_last=$((g2m_shoff + g2m_shentsize * (g2m_shnum - 1)))
+	g2m_last_off=$(elf_value "$1" $((g2m_last + 24)) 8) || return 1
+	g2m_last_size=$(elf_value "$1" $((g2m_last + 32)) 8) || return 1
+	[ "$g2m_last_off" -le "$g2m_size" ] || return 1
+	[ "$g2m_last_size" -le $((g2m_size - g2m_last_off)) ] || return 1
+	g2m_last_end=$((g2m_last_off + g2m_last_size))
+	[ "$g2m_last_end" -le "$g2m_offset" ] || g2m_offset=$g2m_last_end
+	[ "$g2m_offset" -gt 0 ] || return 1
+	[ "$g2m_offset" -lt "$g2m_size" ] || return 1
+
+	# The payload follows the runtime's loadable segments.
+	elf_program_interp "$1" || return 1
+	g2m_interp=$g2m_elf_interp
+	g2m_load_end=0
+	g2m_i=0
+	while [ "$g2m_i" -lt "$g2m_phnum" ]; do
+		g2m_ph=$((g2m_phoff + g2m_i * g2m_phentsize))
+		g2m_type=$(elf_value "$1" "$g2m_ph" 4) || return 1
+		if [ "$g2m_type" = 1 ]; then
+			g2m_seg_off=$(elf_value "$1" $((g2m_ph + 8)) 8) || return 1
+			g2m_seg_filesz=$(elf_value "$1" $((g2m_ph + 32)) 8) || return 1
+			[ "$g2m_seg_off" -le "$g2m_size" ] || return 1
+			[ "$g2m_seg_filesz" -le $((g2m_size - g2m_seg_off)) ] ||
+				return 1
+			g2m_seg_end=$((g2m_seg_off + g2m_seg_filesz))
+			[ "$g2m_seg_end" -le "$g2m_load_end" ] || g2m_load_end=$g2m_seg_end
+		fi
+		g2m_i=$((g2m_i + 1))
+	done
+	[ "$g2m_offset" -ge "$g2m_load_end" ] || return 1
+	return 0
+}
+
+# Check the SquashFS superblock at g2m_offset before trusting that offset
+# for unsquashfs.  The embedded runtime can extract formats we cannot check.
+squashfs_payload_ok() {
+	# The superblock fields read below must all fit after the offset.
+	[ "$g2m_size" -ge 96 ] || return 1
+	[ "$g2m_offset" -le $((g2m_size - 96)) ] || return 1
+	[ "$(od -An -tx1 -j "$g2m_offset" -N4 <"$1" | tr -d '[:space:]')" = 68737173 ] || return 1
+	case $(elf_value "$1" $((g2m_offset + 12)) 4) in
+		4096|8192|16384|32768|65536|131072|262144|524288|1048576) ;;
+		*) return 1 ;;
+	esac
+	[ "$(elf_value "$1" $((g2m_offset + 28)) 2)" = 4 ] || return 1
+	g2m_bytes_used=$(elf_value "$1" $((g2m_offset + 40)) 8) || return 1
+	[ "$g2m_bytes_used" -gt 0 ] || return 1
+	[ "$g2m_bytes_used" -le $((g2m_size - g2m_offset)) ] || return 1
+	return 0
+}
+
+# Search only the ELF runtime part, not the embedded payload.
+runtime_has_option() { # IMAGE OFFSET OPTION
+	head -c "$2" <"$1" 2>/dev/null | grep -a -q -F -e "$3"
+}
+
+set_shim_loader() {
 	if [ -n "$checkout_build" ] && [ -x "$checkout_build/$loader" ]; then
 		interp=$checkout_build/$loader
 		shim_dir=${G2M_LIBDIR:-$checkout_build/lib}
@@ -111,6 +247,159 @@ if "$shim"; then
 	fi
 	[ -x "$interp" ] || die 'shim interpreter not found; build it with make'
 	export G2M_LIBDIR="$shim_dir"
+}
+
+prepare_work() {
+	tmpdir=${TMPDIR:-/tmp}
+	tmpdir=$(realpath -e -- "$tmpdir") || die "temporary directory not found: ${TMPDIR:-/tmp}"
+	[ -d "$tmpdir" ] || die "temporary directory is not a directory: $tmpdir"
+	[ -w "$tmpdir" ] || die "temporary directory is not writable: $tmpdir"
+	work=$(mktemp -d "$tmpdir/glibc2musl.XXXXXXXX")
+	trap 'rm -rf -- "$work"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	trap 'exit 129' HUP
+}
+
+# Extract the SquashFS payload of IMAGE at OFFSET into DEST.  Payload names
+# are validated before extraction so they cannot escape DEST.
+extract_squashfs() { # IMAGE OFFSET DEST LOG
+	unsquashfs -ls -o "$2" "$1" >"$work/payload.list" 2>"$4" || return 1
+	while IFS= read -r g2m_entry; do
+		case $g2m_entry in
+			squashfs-root|squashfs-root/*) ;;
+			*)
+				printf 'unsafe path in AppImage payload: %s\n' "$g2m_entry" >>"$4"
+				return 1
+				;;
+		esac
+		case /$g2m_entry/ in
+			*/../*)
+				printf 'unsafe path in AppImage payload: %s\n' "$g2m_entry" >>"$4"
+				return 1
+				;;
+		esac
+	done <"$work/payload.list"
+	if [ -e "$3" ] || [ -L "$3" ]; then
+		printf 'refusing to extract into existing %s\n' "$3" >>"$4"
+		return 1
+	fi
+	unsquashfs -q -n -o "$2" -d "$3" "$1" >>"$4" 2>&1
+}
+
+# Run a Type 2 AppImage through the shim without bwrap or a glibc runtime.
+shim_appimage() {
+	image=$(realpath -e -- "$1") || die "AppImage not found: $1"
+	shift
+	elf_appimage_info "$image" || die "not a valid Type 2 AppImage: $image"
+
+	if ! "$appimage"; then
+		case ${1-} in
+			--appimage-extract-and-run)
+				shift
+				;;
+			--appimage-offset)
+				printf '%s\n' "$g2m_offset"
+				exit 0
+				;;
+			--appimage-extract)
+				shift
+				if [ "$g2m_interp" = no ] && [ -x "$image" ] &&
+					runtime_has_option "$image" "$g2m_offset" --appimage-extract; then
+					exec "$image" --appimage-extract "$@"
+				fi
+				[ "$#" -eq 0 ] ||
+					die 'extract patterns are not supported in --shim mode for this runtime'
+				command -v unsquashfs >/dev/null 2>&1 ||
+					die 'unsquashfs is required to extract this AppImage in --shim mode'
+				squashfs_payload_ok "$image" ||
+					die "not a valid Type 2 AppImage payload: $image"
+				prepare_work
+				extract_squashfs "$image" "$g2m_offset" squashfs-root "$work/extract.log" ||
+					{ cat "$work/extract.log" >&2; die "AppImage extraction failed: $image"; }
+				exit 0
+				;;
+			--appimage-*)
+				if [ "$g2m_interp" = no ] && [ -x "$image" ] &&
+					runtime_has_option "$image" "$g2m_offset" "$1"; then
+					exec "$image" "$@"
+				fi
+				die "unsupported AppImage option in --shim mode: $1"
+				;;
+		esac
+	fi
+
+	set_shim_loader
+	prepare_work
+	appdir=$work/squashfs-root
+	extracted=false
+	if [ "$g2m_interp" = no ] && [ -x "$image" ] &&
+		runtime_has_option "$image" "$g2m_offset" --appimage-extract; then
+		# TARGET_APPIMAGE would make the runtime extract a different file.
+		if (cd "$work" && unset TARGET_APPIMAGE && "$image" --appimage-extract) >"$work/extract.log" 2>&1 &&
+			[ -d "$appdir" ]; then
+			extracted=true
+		else
+			rm -rf -- "$appdir"
+			printf 'glibc2musl-run: warning: embedded runtime extraction failed; trying unsquashfs\n' >&2
+		fi
+	fi
+	if [ "$extracted" != true ]; then
+		command -v unsquashfs >/dev/null 2>&1 ||
+			die 'unsquashfs is required to extract this AppImage in --shim mode'
+		squashfs_payload_ok "$image" ||
+			die "not a valid Type 2 AppImage payload: $image"
+		extract_squashfs "$image" "$g2m_offset" "$appdir" "$work/extract.log" ||
+			{ cat "$work/extract.log" >&2; die "AppImage extraction failed: $image"; }
+	fi
+
+	apprun=$appdir/AppRun
+	[ -f "$apprun" ] || die 'extracted AppRun is missing or not a regular file'
+	[ -x "$apprun" ] || die 'extracted AppRun is not executable'
+	export APPIMAGE="$image" APPDIR="$appdir" ARGV0="$original_argv0" OWD="$PWD"
+	# Only GNU's x86-64 loader is translated through the shim.  Native musl
+	# and any other interpreter keep their own loader and must not receive
+	# the GNU preload ABI.
+	if elf_program_interp "$apprun" 2>/dev/null &&
+		[ "${g2m_elf_interp_path##*/}" = ld-linux-x86-64.so.2 ]; then
+		("$interp" -- "$apprun" "$@")
+	else
+		("$apprun" "$@")
+	fi
+}
+
+case $1 in
+	*/*) candidate=$1 ;;
+	*)
+		candidate=$(command -v -- "$1" || :)
+		# A bare AppImage filename in the current directory is also accepted.
+		if [ -z "$candidate" ] && [ -f "./$1" ]; then
+			if ! "$shim" || "$appimage" || is_type2_file "./$1"; then
+				candidate=./$1
+			fi
+		fi
+		;;
+esac
+is_type2=false
+if is_type2_file "$candidate"; then
+	is_type2=true
+fi
+
+loader=ld-linux-x86-64.so.2
+if "$shim"; then
+	[ -z "$runtime" ] || die '--shim cannot be combined with --runtime'
+	if "$appimage" || "$is_type2"; then
+		[ -n "$candidate" ] && [ -f "$candidate" ] || die "AppImage not found: $1"
+		"$is_type2" || die "expected a Type 2 AppImage: $1"
+		original_argv0=$1
+		shift
+		shim_appimage "$candidate" "$@"
+		exit
+	fi
+	[ "$(appimage_magic "$candidate")" != 1 ] ||
+		die 'Type 1 AppImages are not supported'
+	[ -n "$candidate" ] && [ -x "$candidate" ] || die "program not found: $1"
+	set_shim_loader
 	shift
 	exec "$interp" -- "$candidate" "$@"
 fi

@@ -1,23 +1,338 @@
 #define _GNU_SOURCE
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
 
 extern long __isoc23_strtol(const char *, char **, int);
 extern unsigned long __isoc23_strtoul(const char *, char **, int);
-extern int __isoc23_sscanf(const char *, const char *, ...);
+extern long long __isoc23_strtoll(const char *, char **, int);
+extern unsigned long long __isoc23_strtoull(const char *, char **, int);
+extern intmax_t __isoc23_strtoimax(const char *, char **, int);
+extern uintmax_t __isoc23_strtoumax(const char *, char **, int);
+extern long __isoc23_wcstol(const wchar_t *, wchar_t **, int);
+extern unsigned long __isoc23_wcstoul(const wchar_t *, wchar_t **, int);
+extern long long __isoc23_wcstoll(const wchar_t *, wchar_t **, int);
+extern unsigned long long __isoc23_wcstoull(const wchar_t *, wchar_t **, int);
+extern intmax_t __isoc23_wcstoimax(const wchar_t *, wchar_t **, int);
+extern uintmax_t __isoc23_wcstoumax(const wchar_t *, wchar_t **, int);
+
+/* endptr was not written by the call. */
+#define END_UNTOUCHED (-999L)
+#define SENTINEL ((char *)1)
+#define WSENTINEL ((wchar_t *)1)
+
+static int failures;
+
+static void check(const char *label, unsigned long long got,
+		  unsigned long long want, long end_got, long end_want,
+		  int err_got, int err_want)
+{
+	if (got == want && end_got == end_want && err_got == err_want)
+		return;
+	printf("FAIL %s: got value=%llu end=%ld errno=%d, "
+	       "want value=%llu end=%ld errno=%d\n",
+	       label, got, end_got, err_got, want, end_want, err_want);
+	failures++;
+}
+
+#define DEFINE_NARROW_TEST(fn, type) \
+static void t_##fn(const char *s, int base, type want, long endwant, \
+		   int errwant) \
+{ \
+	char *e = SENTINEL; \
+	type v; \
+	errno = 0; \
+	v = __isoc23_##fn(s, &e, base); \
+	check(#fn, (unsigned long long)v, (unsigned long long)want, \
+	      e == SENTINEL ? END_UNTOUCHED : (long)(e - s), endwant, \
+	      errno, errwant); \
+}
+
+#define DEFINE_WIDE_TEST(fn, type) \
+static void t_##fn(const wchar_t *s, int base, type want, long endwant, \
+		   int errwant) \
+{ \
+	wchar_t *e = WSENTINEL; \
+	type v; \
+	errno = 0; \
+	v = __isoc23_##fn(s, &e, base); \
+	check(#fn, (unsigned long long)v, (unsigned long long)want, \
+	      e == WSENTINEL ? END_UNTOUCHED : (long)(e - s), endwant, \
+	      errno, errwant); \
+}
+
+DEFINE_NARROW_TEST(strtol, long)
+DEFINE_NARROW_TEST(strtoul, unsigned long)
+DEFINE_NARROW_TEST(strtoll, long long)
+DEFINE_NARROW_TEST(strtoull, unsigned long long)
+DEFINE_NARROW_TEST(strtoimax, intmax_t)
+DEFINE_NARROW_TEST(strtoumax, uintmax_t)
+DEFINE_WIDE_TEST(wcstol, long)
+DEFINE_WIDE_TEST(wcstoul, unsigned long)
+DEFINE_WIDE_TEST(wcstoll, long long)
+DEFINE_WIDE_TEST(wcstoull, unsigned long long)
+DEFINE_WIDE_TEST(wcstoimax, intmax_t)
+DEFINE_WIDE_TEST(wcstoumax, uintmax_t)
+
+/* "[-]0b" followed by NDIGITS digits: a leading 1, then FILL. */
+static char *make_bin(char *buf, int neg, int ndigits, char fill)
+{
+	char *p = buf;
+	int i;
+
+	if (neg)
+		*p++ = '-';
+	*p++ = '0';
+	*p++ = 'b';
+	*p++ = '1';
+	for (i = 1; i < ndigits; i++)
+		*p++ = fill;
+	*p = '\0';
+	return buf;
+}
+
+static wchar_t *make_wbin(wchar_t *buf, int neg, int ndigits, wchar_t fill)
+{
+	wchar_t *p = buf;
+	int i;
+
+	if (neg)
+		*p++ = L'-';
+	*p++ = L'0';
+	*p++ = L'b';
+	*p++ = L'1';
+	for (i = 1; i < ndigits; i++)
+		*p++ = fill;
+	*p = 0;
+	return buf;
+}
+
+static void test_prefix_and_delegation(void)
+{
+	const char *s;
+
+	s = "0b101";
+	t_strtol(s, 0, 5, 5, 0);
+	t_strtoul(s, 0, 5, 5, 0);
+	t_strtoll(s, 0, 5, 5, 0);
+	t_strtoull(s, 0, 5, 5, 0);
+	t_strtoimax(s, 0, 5, 5, 0);
+	t_strtoumax(s, 0, 5, 5, 0);
+
+	s = "0B111";
+	t_strtol(s, 0, 7, 5, 0);
+	t_strtoul(s, 0, 7, 5, 0);
+
+	s = "-0b10";
+	t_strtol(s, 2, -2, 5, 0);
+	t_strtoll(s, 2, -2, 5, 0);
+
+	s = "+0b11";
+	t_strtol(s, 0, 3, 5, 0);
+	t_strtoul(s, 0, 3, 5, 0);
+
+	s = "  0b11xyz";
+	t_strtol(s, 0, 3, 6, 0);
+	t_strtoul(s, 0, 3, 6, 0);
+
+	s = "0b0";
+	t_strtol(s, 0, 0, 3, 0);
+	t_strtoul(s, 2, 0, 3, 0);
+
+	/* Prefix without a binary digit: no conversion, endptr at 'b'. */
+	s = "0b";
+	t_strtol(s, 0, 0, 1, 0);
+	t_strtoul(s, 2, 0, 1, 0);
+	s = "0b2";
+	t_strtol(s, 0, 0, 1, 0);
+	t_strtoul(s, 2, 0, 1, 0);
+
+	/* The prefix only applies to base 0 and base 2. */
+	s = "0b1";
+	t_strtol(s, 16, 177, 3, 0);
+	t_strtol(s, 8, 0, 1, 0);
+	t_strtol(s, 3, 0, 1, 0);
+
+	/* Ordinary base selection still comes from the classic function. */
+	s = "010";
+	t_strtol(s, 0, 8, 3, 0);
+	s = "10";
+	t_strtol(s, 0, 10, 2, 0);
+	s = "0x10";
+	t_strtol(s, 0, 16, 4, 0);
+	s = "00b1";
+	t_strtol(s, 0, 0, 2, 0);
+}
+
+static void test_invalid_base(void)
+{
+	const char *s = "0b101";
+	const wchar_t *ws = L"0b101";
+	int bases[] = { 1, 37, -1 };
+	size_t i;
+
+	for (i = 0; i < sizeof bases / sizeof bases[0]; i++) {
+		t_strtol(s, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_strtoul(s, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_strtoll(s, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_strtoull(s, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_strtoimax(s, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_strtoumax(s, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_wcstol(ws, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_wcstoul(ws, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_wcstoll(ws, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_wcstoull(ws, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_wcstoimax(ws, bases[i], 0, END_UNTOUCHED, EINVAL);
+		t_wcstoumax(ws, bases[i], 0, END_UNTOUCHED, EINVAL);
+	}
+}
+
+static void test_narrow_overflow(void)
+{
+	char buf[80];
+
+	/* 2^63: signed overflow, unsigned fits. */
+	make_bin(buf, 0, 64, '0');
+	t_strtol(buf, 0, LONG_MAX, 66, ERANGE);
+	t_strtoul(buf, 0, (unsigned long)LONG_MAX + 1, 66, 0);
+	t_strtoll(buf, 0, LLONG_MAX, 66, ERANGE);
+	t_strtoull(buf, 0, (unsigned long long)LLONG_MAX + 1, 66, 0);
+	t_strtoimax(buf, 0, INTMAX_MAX, 66, ERANGE);
+	t_strtoumax(buf, 0, (uintmax_t)INTMAX_MAX + 1, 66, 0);
+
+	/* -2^63: exactly the signed minimum, unsigned wraps. */
+	make_bin(buf, 1, 64, '0');
+	t_strtol(buf, 2, LONG_MIN, 67, 0);
+	t_strtoul(buf, 2, (unsigned long)LONG_MAX + 1, 67, 0);
+	t_strtoll(buf, 2, LLONG_MIN, 67, 0);
+	t_strtoull(buf, 2, (unsigned long long)LLONG_MAX + 1, 67, 0);
+	t_strtoimax(buf, 2, INTMAX_MIN, 67, 0);
+	t_strtoumax(buf, 2, (uintmax_t)INTMAX_MAX + 1, 67, 0);
+
+	/* -(2^63 + 1): one past the signed minimum, unsigned still fits. */
+	make_bin(buf, 1, 64, '0');
+	buf[strlen(buf) - 1] = '1';
+	t_strtol(buf, 0, LONG_MIN, 67, ERANGE);
+	t_strtoul(buf, 0, (unsigned long)LONG_MAX, 67, 0);
+	t_strtoll(buf, 0, LLONG_MIN, 67, ERANGE);
+	t_strtoull(buf, 0, (unsigned long long)LLONG_MAX, 67, 0);
+
+	/* 2^64 - 1: largest unsigned value, signed overflows. */
+	make_bin(buf, 0, 64, '1');
+	t_strtol(buf, 0, LONG_MAX, 66, ERANGE);
+	t_strtoul(buf, 0, ULONG_MAX, 66, 0);
+	t_strtoll(buf, 0, LLONG_MAX, 66, ERANGE);
+	t_strtoull(buf, 0, ULLONG_MAX, 66, 0);
+
+	/* -(2^64 - 1): unsigned magnitude wraps to 1. */
+	make_bin(buf, 1, 64, '1');
+	t_strtol(buf, 0, LONG_MIN, 67, ERANGE);
+	t_strtoul(buf, 0, 1, 67, 0);
+	t_strtoll(buf, 0, LLONG_MIN, 67, ERANGE);
+	t_strtoull(buf, 0, 1, 67, 0);
+
+	/* 2^64: overflows every unsigned type too. */
+	make_bin(buf, 0, 65, '0');
+	t_strtol(buf, 0, LONG_MAX, 67, ERANGE);
+	t_strtoul(buf, 0, ULONG_MAX, 67, ERANGE);
+	t_strtoll(buf, 0, LLONG_MAX, 67, ERANGE);
+	t_strtoull(buf, 0, ULLONG_MAX, 67, ERANGE);
+
+	/* -2^64: unsigned overflow must clamp, not wrap to zero. */
+	make_bin(buf, 1, 65, '0');
+	t_strtol(buf, 0, LONG_MIN, 68, ERANGE);
+	t_strtoul(buf, 0, ULONG_MAX, 68, ERANGE);
+	t_strtoll(buf, 0, LLONG_MIN, 68, ERANGE);
+	t_strtoull(buf, 0, ULLONG_MAX, 68, ERANGE);
+
+	/* -(2^65 - 1): a large negative magnitude. */
+	make_bin(buf, 1, 65, '1');
+	t_strtol(buf, 0, LONG_MIN, 68, ERANGE);
+	t_strtoul(buf, 0, ULONG_MAX, 68, ERANGE);
+	t_strtoll(buf, 0, LLONG_MIN, 68, ERANGE);
+	t_strtoull(buf, 0, ULLONG_MAX, 68, ERANGE);
+}
+
+static void test_wide(void)
+{
+	wchar_t wbuf[80];
+	const wchar_t *s;
+
+	s = L"0b101";
+	t_wcstol(s, 0, 5, 5, 0);
+	t_wcstoul(s, 0, 5, 5, 0);
+	t_wcstoll(s, 0, 5, 5, 0);
+	t_wcstoull(s, 0, 5, 5, 0);
+	t_wcstoimax(s, 0, 5, 5, 0);
+	t_wcstoumax(s, 0, 5, 5, 0);
+
+	s = L"-0b101";
+	t_wcstol(s, 0, -5, 6, 0);
+	t_wcstoul(s, 0, ULONG_MAX - 4, 6, 0);
+	t_wcstoll(s, 0, -5, 6, 0);
+	t_wcstoull(s, 0, ULLONG_MAX - 4, 6, 0);
+	t_wcstoimax(s, 0, -5, 6, 0);
+	t_wcstoumax(s, 0, UINTMAX_MAX - 4, 6, 0);
+
+	s = L"  0B11rest";
+	t_wcstol(s, 0, 3, 6, 0);
+
+	s = L"0b";
+	t_wcstol(s, 0, 0, 1, 0);
+	t_wcstoul(s, 2, 0, 1, 0);
+	s = L"0b2";
+	t_wcstol(s, 0, 0, 1, 0);
+	t_wcstoul(s, 2, 0, 1, 0);
+
+	s = L"0b1";
+	t_wcstol(s, 16, 177, 3, 0);
+	t_wcstol(s, 8, 0, 1, 0);
+
+	/* Wide overflow mirrors the narrow cases. */
+	make_wbin(wbuf, 0, 64, L'0');
+	t_wcstol(wbuf, 0, LONG_MAX, 66, ERANGE);
+	t_wcstoul(wbuf, 0, (unsigned long)LONG_MAX + 1, 66, 0);
+	t_wcstoll(wbuf, 0, LLONG_MAX, 66, ERANGE);
+	t_wcstoull(wbuf, 0, (unsigned long long)LLONG_MAX + 1, 66, 0);
+
+	make_wbin(wbuf, 1, 64, L'0');
+	t_wcstol(wbuf, 2, LONG_MIN, 67, 0);
+	t_wcstoul(wbuf, 2, (unsigned long)LONG_MAX + 1, 67, 0);
+	t_wcstoll(wbuf, 2, LLONG_MIN, 67, 0);
+	t_wcstoull(wbuf, 2, (unsigned long long)LLONG_MAX + 1, 67, 0);
+
+	make_wbin(wbuf, 1, 64, L'1');
+	t_wcstol(wbuf, 0, LONG_MIN, 67, ERANGE);
+	t_wcstoul(wbuf, 0, 1, 67, 0);
+	t_wcstoll(wbuf, 0, LLONG_MIN, 67, ERANGE);
+	t_wcstoull(wbuf, 0, 1, 67, 0);
+
+	make_wbin(wbuf, 0, 64, L'1');
+	t_wcstoul(wbuf, 0, ULONG_MAX, 66, 0);
+	t_wcstoull(wbuf, 0, ULLONG_MAX, 66, 0);
+
+	make_wbin(wbuf, 1, 65, L'0');
+	t_wcstol(wbuf, 0, LONG_MIN, 68, ERANGE);
+	t_wcstoul(wbuf, 0, ULONG_MAX, 68, ERANGE);
+	t_wcstoll(wbuf, 0, LLONG_MIN, 68, ERANGE);
+	t_wcstoull(wbuf, 0, ULLONG_MAX, 68, ERANGE);
+}
 
 int main(void)
 {
-	char *e;
-	long v = __isoc23_strtol("0b101", &e, 0);
-	unsigned long u;
-	int x = 0;
+	test_prefix_and_delegation();
+	test_invalid_base();
+	test_narrow_overflow();
+	test_wide();
 
-	if (v != 5 || *e) return 1;
-	if (__isoc23_strtol("-0b10", NULL, 2) != -2) return 2;
-	u = __isoc23_strtoul("0B111", NULL, 0);
-	if (u != 7) return 3;
-	if (__isoc23_sscanf("123", "%d", &x) != 1 || x != 123) return 4;
+	if (failures) {
+		printf("isoc23: %d failure(s)\n", failures);
+		return 1;
+	}
 	puts("isoc23 OK");
 	return 0;
 }

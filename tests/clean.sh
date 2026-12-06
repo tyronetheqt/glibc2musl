@@ -16,16 +16,20 @@ trap 'exit 143' TERM
 build=$tmp/build
 
 mkdir -p "$build/lib" "$build/tests" "$build/tests-native" \
+	"$build/tests-mvec" \
 	"$build/default-runtime" "$build/runtime-libs" "$build/user-bundle" \
 	"$build/extracted-appimage" "$build/old-tests"
 : >"$build/ld-linux-x86-64.so.2"
 : >"$build/lib/libglibc2musl.so.1"
 : >"$build/lib/libresolv.so.2"
+: >"$build/lib/libmvec.so.1"
 : >"$build/lib/unrelated.so"
 : >"$build/tests/.g2m-test-output"
 : >"$build/tests/argp"
 : >"$build/tests-native/.g2m-test-output"
 : >"$build/tests-native/execinfo_selftest"
+: >"$build/tests-mvec/.g2m-test-output"
+: >"$build/tests-mvec/libmvec-consumer"
 : >"$build/default-runtime/libc.so.6"
 : >"$build/runtime-libs/libc.so.6"
 : >"$build/user-bundle/keep"
@@ -51,8 +55,10 @@ expect_kept() {
 expect_gone "$build/ld-linux-x86-64.so.2"
 expect_gone "$build/lib/libglibc2musl.so.1"
 expect_gone "$build/lib/libresolv.so.2"
+expect_gone "$build/lib/libmvec.so.1"
 expect_gone "$build/tests"
 expect_gone "$build/tests-native"
+expect_gone "$build/tests-mvec"
 expect_kept "$build/lib/unrelated.so"
 expect_kept "$build/default-runtime/libc.so.6"
 expect_kept "$build/runtime-libs/libc.so.6"

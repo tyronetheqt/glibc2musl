@@ -47,6 +47,9 @@ ssize_t pwritev(int, const struct iovec *, int, off_t);
 
 #define NEEDS_OPEN_MODE(flags) (((flags) & O_CREAT) || ((flags) & O_TMPFILE) == O_TMPFILE)
 
+/* Defined in fortify.c; glibc's fortify wrappers call it before aborting. */
+G2M_EXPORT void __fortify_fail(const char *msg);
+
 /* ---- file descriptors ------------------------------------------------ */
 
 G2M_EXPORT int open64(const char *path, int flags, ...)
@@ -85,13 +88,37 @@ G2M_EXPORT int __open64(const char *path, int flags, ...)
 	return open(path, flags, mode);
 }
 
+/*
+ * Fortified two-argument open entry points.  The compiler redirects a
+ * call with a non-constant flags word and no mode here; glibc's versions
+ * abort when the flags still require a mode instead of creating the file
+ * with an indeterminate one.  Keep the same messages and behaviour.
+ */
+G2M_EXPORT int __open_2(const char *path, int flags)
+{
+	if (NEEDS_OPEN_MODE(flags))
+		__fortify_fail("invalid open call: O_CREAT or O_TMPFILE without mode");
+	return open(path, flags, 0);
+}
+
 G2M_EXPORT int __open64_2(const char *path, int flags)
 {
+	if (NEEDS_OPEN_MODE(flags))
+		__fortify_fail("invalid open64 call: O_CREAT or O_TMPFILE without mode");
 	return open(path, flags, 0);
+}
+
+G2M_EXPORT int __openat_2(int dirfd, const char *path, int flags)
+{
+	if (NEEDS_OPEN_MODE(flags))
+		__fortify_fail("invalid openat call: O_CREAT or O_TMPFILE without mode");
+	return openat(dirfd, path, flags, 0);
 }
 
 G2M_EXPORT int __openat64_2(int dirfd, const char *path, int flags)
 {
+	if (NEEDS_OPEN_MODE(flags))
+		__fortify_fail("invalid openat64 call: O_CREAT or O_TMPFILE without mode");
 	return openat(dirfd, path, flags, 0);
 }
 
@@ -100,46 +127,68 @@ G2M_EXPORT int creat64(const char *path, mode_t mode)
 	return creat(path, mode);
 }
 
+/*
+ * Commands whose third fcntl argument is absent.  musl's fcntl consumes one
+ * variadic argument unconditionally, so forward an explicit zero for these
+ * rather than calling it with only two arguments (which would leave it
+ * reading an indeterminate register).
+ */
+static int g2m_fcntl_has_arg(int cmd)
+{
+	switch (cmd) {
+	case F_GETFD:
+	case F_GETFL:
+	case F_GETOWN:
+	case F_GETSIG:
+	case F_GETLEASE:
+	case F_GETPIPE_SZ:
+	case F_GET_SEALS:
+	case F_CANCELLK:
+		return 0;
+	default:
+		return 1;
+	}
+}
+
+/*
+ * Forward one fcntl call.  Integer and pointer arguments share the same
+ * full-width argument slot, and musl's fcntl reads that slot as unsigned
+ * long, casting it to a pointer only for the pointer commands (F_GETLK,
+ * F_SETLK, F_SETLKW, F_*OWN_EX, F_OFD_*, the RW-hint commands, ...).
+ * Fetching the slot as unsigned long preserves both kinds: narrowing it to
+ * int would truncate pointer arguments, while fetching it as a pointer
+ * would misrepresent integer arguments and the encoding of negative
+ * F_SETOWN process-group ids.
+ */
+static int g2m_fcntl_forward(int fd, int cmd, va_list ap)
+{
+	unsigned long arg = 0;
+
+	if (g2m_fcntl_has_arg(cmd))
+		arg = va_arg(ap, unsigned long);
+	return fcntl(fd, cmd, arg);
+}
+
 G2M_EXPORT int fcntl64(int fd, int cmd, ...)
 {
 	va_list ap;
-	void *arg;
-	int takes_arg;
+	int ret;
+
 	va_start(ap, cmd);
-	switch (cmd) {
-	case F_GETFD: case F_GETFL: case F_GETOWN: case F_GETSIG:
-	case F_GETLEASE: case F_GETPIPE_SZ: case F_GET_SEALS:
-		takes_arg = 0;
-		break;
-	default:
-		takes_arg = 1;
-		break;
-	}
-	if (!takes_arg) { va_end(ap); return fcntl(fd, cmd); }
-	arg = va_arg(ap, void *);
+	ret = g2m_fcntl_forward(fd, cmd, ap);
 	va_end(ap);
-	return fcntl(fd, cmd, arg);
+	return ret;
 }
 
 G2M_EXPORT int __libc_fcntl64(int fd, int cmd, ...)
 {
 	va_list ap;
-	void *arg;
-	int takes_arg;
+	int ret;
+
 	va_start(ap, cmd);
-	switch (cmd) {
-	case F_GETFD: case F_GETFL: case F_GETOWN: case F_GETSIG:
-	case F_GETLEASE: case F_GETPIPE_SZ: case F_GET_SEALS:
-		takes_arg = 0;
-		break;
-	default:
-		takes_arg = 1;
-		break;
-	}
-	if (!takes_arg) { va_end(ap); return fcntl(fd, cmd); }
-	arg = va_arg(ap, void *);
+	ret = g2m_fcntl_forward(fd, cmd, ap);
 	va_end(ap);
-	return fcntl(fd, cmd, arg);
+	return ret;
 }
 
 G2M_EXPORT g2m_off64_t lseek64(int fd, g2m_off64_t offset, int whence)
