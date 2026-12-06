@@ -1,0 +1,255 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <fts.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define DEEP_DEPTH 60
+
+/* Does LIST contain exactly the COUNT expected names and nothing else? */
+static int child_names(FTSENT *list, const char *const *expected, size_t count)
+{
+	FTSENT *p;
+	size_t seen = 0;
+
+	for (p = list; p; p = p->fts_link) {
+		size_t i;
+
+		for (i = 0; i < count; i++)
+			if (strcmp(p->fts_name, expected[i]) == 0)
+				break;
+		if (i == count)
+			return 0;
+		seen++;
+	}
+	return seen == count;
+}
+
+/* Deep traversal in FTS_LOGICAL mode, with fts_children() in both its
+ * name-only and stat'ing forms.  A symlink to a regular file must be reported
+ * as a file, not as a symlink, and a dangling one as FTS_SLNONE. */
+static int test_logical_deep(void)
+{
+	char root[] = "/tmp/g2m-fts-deep.XXXXXX";
+	char deep[1024];
+	char path[1200];
+	char *paths[] = { root, NULL };
+	const char *root_children[] = { "d00", "plain", "plain-link", "dangling" };
+	FTS *ftsp = NULL;
+	FTSENT *e;
+	int fd, i, status = 1;
+	int dirs = 0, files = 0, slnone = 0, max_level = -1;
+	int names_only = 0, deep_children = 0, deep_leaf = 0;
+
+	if (!mkdtemp(root)) {
+		perror("mkdtemp deep");
+		return 1;
+	}
+	strcpy(deep, root);
+	for (i = 0; i < DEEP_DEPTH; i++) {
+		size_t len = strlen(deep);
+
+		if (snprintf(deep + len, sizeof deep - len, "/d%02d", i)
+				>= (int)(sizeof deep - len)) {
+			fprintf(stderr, "deep path does not fit\n");
+			goto cleanup;
+		}
+		if (mkdir(deep, 0700) != 0) {
+			perror("mkdir deep");
+			goto cleanup;
+		}
+	}
+	snprintf(path, sizeof path, "%s/leaf", deep);
+	fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	if (fd < 0) {
+		perror("create leaf");
+		goto cleanup;
+	}
+	close(fd);
+	snprintf(path, sizeof path, "%s/plain", root);
+	fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	if (fd < 0) {
+		perror("create plain");
+		goto cleanup;
+	}
+	close(fd);
+	snprintf(path, sizeof path, "%s/plain-link", root);
+	if (symlink("plain", path) != 0) {
+		perror("symlink plain");
+		goto cleanup;
+	}
+	snprintf(path, sizeof path, "%s/dangling", root);
+	if (symlink("missing", path) != 0) {
+		perror("symlink dangling");
+		goto cleanup;
+	}
+
+	ftsp = fts_open(paths, FTS_LOGICAL | FTS_NOCHDIR, NULL);
+	if (!ftsp) {
+		perror("fts_open logical");
+		goto cleanup;
+	}
+	errno = 0;
+	while ((e = fts_read(ftsp)) != NULL) {
+		if (e->fts_pathlen != strlen(e->fts_path)) {
+			fprintf(stderr, "logical pathlen mismatch at level %d\n",
+				e->fts_level);
+			goto cleanup;
+		}
+		if (e->fts_level > max_level)
+			max_level = e->fts_level;
+		switch (e->fts_info) {
+		case FTS_D:
+			dirs++;
+			if (e->fts_level == FTS_ROOTLEVEL) {
+				if (!child_names(fts_children(ftsp, FTS_NAMEONLY),
+						 root_children, 4)) {
+					fprintf(stderr, "unexpected root children (names only)\n");
+					goto cleanup;
+				}
+				names_only = 1;
+			}
+			if (e->fts_level == DEEP_DEPTH) {
+				FTSENT *c = fts_children(ftsp, 0);
+
+				if (!c || c->fts_link ||
+				    strcmp(c->fts_name, "leaf") != 0 ||
+				    c->fts_info != FTS_F) {
+					fprintf(stderr, "unexpected deep children\n");
+					goto cleanup;
+				}
+				deep_children = 1;
+			}
+			break;
+		case FTS_DP:
+			dirs++;
+			break;
+		case FTS_F:
+			files++;
+			if (e->fts_level == DEEP_DEPTH + 1 &&
+			    e->fts_pathlen > 256)
+				deep_leaf = 1;
+			break;
+		case FTS_SLNONE:
+			slnone++;
+			break;
+		default:
+			fprintf(stderr, "unexpected logical entry type %u at level %d\n",
+				e->fts_info, e->fts_level);
+			goto cleanup;
+		}
+	}
+	if (errno) {
+		perror("fts_read logical");
+		goto cleanup;
+	}
+	if (dirs != 2 * (DEEP_DEPTH + 1)) {
+		fprintf(stderr, "logical dir count: got %d\n", dirs);
+		goto cleanup;
+	}
+	if (files != 3 || slnone != 1) {
+		fprintf(stderr, "logical file/symlink counts: files=%d slnone=%d\n",
+			files, slnone);
+		goto cleanup;
+	}
+	if (max_level != DEEP_DEPTH + 1) {
+		fprintf(stderr, "logical max level: got %d\n", max_level);
+		goto cleanup;
+	}
+	if (!names_only || !deep_children || !deep_leaf) {
+		fprintf(stderr, "logical coverage: children=%d/%d deep-leaf=%d\n",
+			names_only, deep_children, deep_leaf);
+		goto cleanup;
+	}
+	status = 0;
+
+cleanup:
+	if (ftsp && fts_close(ftsp) != 0)
+		status = 1;
+	snprintf(path, sizeof path, "%s/plain", root);
+	unlink(path);
+	snprintf(path, sizeof path, "%s/plain-link", root);
+	unlink(path);
+	snprintf(path, sizeof path, "%s/dangling", root);
+	unlink(path);
+	snprintf(path, sizeof path, "%s/leaf", deep);
+	unlink(path);
+	while (strlen(deep) > strlen(root)) {
+		char *slash;
+
+		rmdir(deep);
+		slash = strrchr(deep, '/');
+		if (!slash)
+			break;
+		*slash = '\0';
+	}
+	rmdir(root);
+	return status;
+}
+
+int main(void)
+{
+	char root[] = "/tmp/g2m-fts.XXXXXX";
+	char file[sizeof root + sizeof "/file"];
+	char *paths[] = { root, NULL };
+	const char *root_name = strrchr(root, '/') + 1;
+	const char *names[] = { root_name, "file", root_name };
+	const unsigned short types[] = { FTS_D, FTS_F, FTS_DP };
+	const short levels[] = { FTS_ROOTLEVEL, FTS_ROOTLEVEL + 1, FTS_ROOTLEVEL };
+	FTS *ftsp;
+	FTSENT *e;
+	int fd, status = 1;
+	size_t n = 0;
+
+	if (!mkdtemp(root)) {
+		perror("mkdtemp");
+		return 1;
+	}
+	snprintf(file, sizeof file, "%s/file", root);
+	fd = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	if (fd < 0) {
+		perror("create FTS fixture");
+		goto cleanup;
+	}
+	close(fd);
+
+	ftsp = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+	if (!ftsp) {
+		perror("fts_open");
+		goto cleanup;
+	}
+	errno = 0;
+	while ((e = fts_read(ftsp)) != NULL) {
+		if (n >= sizeof types / sizeof types[0] || e->fts_info != types[n] ||
+		    e->fts_level != levels[n] || e->fts_pathlen != strlen(e->fts_path) ||
+		    e->fts_namelen != strlen(names[n]) || strcmp(e->fts_name, names[n])) {
+			fprintf(stderr, "unexpected FTS entry %zu: type=%u level=%d\n",
+				n, e->fts_info, e->fts_level);
+			break;
+		}
+		n++;
+	}
+	if (!e && errno)
+		perror("fts_read");
+	else if (!e && n == sizeof types / sizeof types[0])
+		status = 0;
+	else if (!e)
+		fprintf(stderr, "short FTS traversal: %zu entries\n", n);
+	if (fts_close(ftsp) != 0) {
+		perror("fts_close");
+		status = 1;
+	}
+
+cleanup:
+	unlink(file);
+	rmdir(root);
+	if (status == 0)
+		status = test_logical_deep();
+	if (status == 0)
+		puts("fts OK");
+	return status;
+}

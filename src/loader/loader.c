@@ -1,0 +1,276 @@
+/*
+ * glibc2musl loader stub
+ *
+ * Installed as /lib64/ld-linux-x86-64.so.2 (or the architecture's glibc
+ * interpreter path).  It translates glibc loader invocation into musl's
+ * loader invocation and preloads the compatibility shim.
+ *
+ * Copyright (c) 2026 glibc2musl contributors
+ * Notice added 2026-12-06.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later OR MIT
+ *
+ * glibc2musl is distributed under the GNU General Public License, version 3
+ * or later (GPL-3.0-or-later).  This file is also made available under the
+ * MIT License reproduced below.  Both grants apply; the MIT permission is
+ * not removed or restricted.  See THIRD_PARTY_NOTICES.md in the source root.
+ *
+ * MIT License
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+#define _GNU_SOURCE
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/auxv.h>
+#include <sys/wait.h>
+
+#ifndef G2M_LIBDIR
+#define G2M_LIBDIR "/usr/lib/glibc2musl"
+#endif
+#ifndef G2M_MUSL_LOADER
+#define G2M_MUSL_LOADER "/lib/ld-musl-x86_64.so.1"
+#endif
+#define SHIM_NAME "libglibc2musl.so.1"
+
+extern const Elf64_Ehdr __ehdr_start;
+
+static void eprint(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	fputs("glibc2musl: ", stderr);
+	vfprintf(stderr, fmt, ap);
+	fputc('\n', stderr);
+	va_end(ap);
+}
+
+static int invoked_directly(void)
+{
+	const char *own_phdr = (const char *)&__ehdr_start + __ehdr_start.e_phoff;
+	return (const void *)getauxval(AT_PHDR) == own_phdr;
+}
+
+static char *concat3(const char *a, const char *b, const char *c)
+{
+	size_t la = a ? strlen(a) : 0;
+	size_t lb = b ? strlen(b) : 0;
+	size_t lc = c ? strlen(c) : 0;
+	char *r = malloc(la + lb + lc + 1);
+	if (!r) {
+		eprint("out of memory");
+		exit(127);
+	}
+	if (a) memcpy(r, a, la);
+	if (b) memcpy(r + la, b, lb);
+	if (c) memcpy(r + la + lb, c, lc);
+	r[la + lb + lc] = 0;
+	return r;
+}
+
+/* Append part to a colon separated list. */
+static char *append_list(char *list, const char *part)
+{
+	if (!part || !*part) return list;
+	if (!list) return concat3(part, NULL, NULL);
+	char *n = concat3(list, ":", part);
+	free(list);
+	return n;
+}
+
+static void usage(FILE *f, const char *self)
+{
+	fprintf(f,
+		"glibc2musl loader stub\n"
+		"Usage: %s [OPTION]... PROGRAM [ARGUMENT]...\n"
+		"\n"
+		"  --library-path PATH   use PATH for library search\n"
+		"  --preload LIST        preload libraries (colon/space separated)\n"
+		"  --argv0 STRING        set argv[0] of the program\n"
+		"  --list                list dependencies\n"
+		"  --verify              check the program with musl --list\n"
+		"  --inhibit-cache       ignored (musl has no ld cache)\n"
+		"  --help                this help\n"
+		"  --version             version\n", self);
+}
+
+static char *read_exe_path(void)
+{
+	char buf[4096];
+	ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+	if (n < 0) return NULL;
+	if ((size_t)n == sizeof buf - 1) {
+		errno = ENAMETOOLONG;
+		return NULL;
+	}
+	buf[n] = 0;
+	return strdup(buf);
+}
+
+int main(int argc, char **argv)
+{
+	const char *libdir = getenv("G2M_LIBDIR");
+	const char *musl_loader = getenv("G2M_MUSL_LOADER");
+	const char *user_path = 0, *user_preload = 0, *user_argv0 = 0;
+	int list_mode = 0, verify_mode = 0;
+	int i, first_arg, args_start;
+	char *prog;
+	char *preloads = 0, *paths = 0;
+	char **newargv;
+	int n = 0;
+
+	if (getauxval(AT_SECURE)) {
+		/* Refusing is deliberate.  AT_SECURE belongs to this exec of
+		 * the loader; after execvp-ing musl's loader the kernel
+		 * recomputes it for the new file (which is not setuid), so
+		 * musl would run without secure mode while keeping the
+		 * elevated credentials.  It would then honour attacker
+		 * controlled LD_PRELOAD/LD_LIBRARY_PATH.  Preserving secure
+		 * semantics across the re-exec is not possible here. */
+		eprint("secure execution is not supported");
+		return 127;
+	}
+	if (!libdir || !*libdir) libdir = G2M_LIBDIR;
+	if (!musl_loader || !*musl_loader) musl_loader = G2M_MUSL_LOADER;
+
+	if (invoked_directly()) {
+		/* Explicit invocation: parse loader options. */
+		for (i = 1; i < argc; i++) {
+			char *a = argv[i];
+			char *opt, *val, *eq;
+			if (!strcmp(a, "--")) { i++; break; }
+			if (strncmp(a, "--", 2)) break;
+			opt = a + 2;
+			val = 0;
+			eq = strchr(opt, '=');
+			if (eq) { *eq = 0; val = eq + 1; }
+			if (!strcmp(opt, "library-path")) {
+				if (!val) { if (i + 1 < argc) val = argv[++i]; else { usage(stderr, argv[0]); return 1; } }
+				user_path = val;
+			} else if (!strcmp(opt, "preload")) {
+				if (!val) { if (i + 1 < argc) val = argv[++i]; else { usage(stderr, argv[0]); return 1; } }
+				user_preload = val;
+			} else if (!strcmp(opt, "argv0")) {
+				if (!val) { if (i + 1 < argc) val = argv[++i]; else { usage(stderr, argv[0]); return 1; } }
+				user_argv0 = val;
+			} else if (!strcmp(opt, "list")) {
+				list_mode = 1;
+			} else if (!strcmp(opt, "verify")) {
+				verify_mode = 1;
+			} else if (!strcmp(opt, "inhibit-cache")) {
+				/* musl has no cache */
+			} else if (!strcmp(opt, "help")) {
+				usage(stdout, argv[0]);
+				return 0;
+			} else if (!strcmp(opt, "version")) {
+				puts("glibc2musl loader 0.1");
+				return 0;
+			} else {
+				eprint("unsupported option: --%s", opt);
+				return 1;
+			}
+		}
+		first_arg = i;
+		if (first_arg >= argc) { usage(stderr, argv[0]); return 1; }
+		prog = argv[first_arg];
+		args_start = first_arg + 1;
+	} else {
+		/* Interpreter mode: argv[0] is the program as the kernel saw it. */
+		prog = read_exe_path();
+		if (!prog) {
+			eprint("cannot resolve /proc/self/exe: %s", strerror(errno));
+			return 127;
+		}
+		user_argv0 = argv[0];
+		first_arg = 0;
+		args_start = 1;
+	}
+
+	/* The shim directory must win over everything the app brings. */
+	paths = append_list(0, libdir);
+	if (user_path)
+		paths = append_list(paths, user_path);
+	else
+		paths = append_list(paths, getenv("LD_LIBRARY_PATH"));
+
+	if (strpbrk(libdir, ": \t\n\r\v\f")) {
+		eprint("G2M_LIBDIR contains a library-list separator");
+		return 127;
+	}
+	preloads = concat3(libdir, "/", SHIM_NAME);
+	if (access(preloads, R_OK) != 0) {
+		eprint("cannot read %s: %s", preloads, strerror(errno));
+		return 127;
+	}
+	preloads = append_list(preloads, user_preload);
+	preloads = append_list(preloads, getenv("LD_PRELOAD"));
+
+	newargv = calloc((size_t)(argc - first_arg) + 16, sizeof(char *));
+	if (!newargv || !paths || !preloads || !prog) {
+		eprint("out of memory");
+		return 127;
+	}
+	newargv[n++] = (char *)musl_loader;
+	newargv[n++] = (char *)"--preload";
+	newargv[n++] = preloads;
+	newargv[n++] = (char *)"--library-path";
+	newargv[n++] = paths;
+	if (user_argv0) {
+		newargv[n++] = (char *)"--argv0";
+		newargv[n++] = (char *)user_argv0;
+	}
+	if (list_mode || verify_mode) newargv[n++] = (char *)"--list";
+	newargv[n++] = (char *)"--";
+	newargv[n++] = prog;
+	for (i = args_start; i < argc; i++) newargv[n++] = argv[i];
+	newargv[n] = 0;
+
+	if (getenv("G2M_DEBUG")) {
+		eprint("musl loader: %s", musl_loader);
+		eprint("library path: %s", paths);
+		eprint("preload: %s", preloads);
+		eprint("program: %s", prog);
+	}
+
+	if (verify_mode) {
+		pid_t pid = fork();
+		int status = 0;
+		if (pid == 0) {
+			int fd = open("/dev/null", O_WRONLY);
+			if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
+			execv(musl_loader, newargv);
+			_exit(127);
+		}
+		if (pid < 0) { eprint("fork: %s", strerror(errno)); return 127; }
+		while (waitpid(pid, &status, 0) < 0)
+			if (errno != EINTR) return 127;
+		if (WIFEXITED(status)) return WEXITSTATUS(status) ? 1 : 0;
+		return 1;
+	}
+
+	execv(musl_loader, newargv);
+	eprint("cannot execute %s: %s", musl_loader, strerror(errno));
+	return 127;
+}

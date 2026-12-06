@@ -1,0 +1,572 @@
+/*
+ * Large-file (*64) ABI aliases.
+ *
+ * glibc binaries built with _FILE_OFFSET_BITS=64 reference open64, stat64,
+ * pread64, fopen64, ... .  musl has 64-bit off_t natively but does not
+ * export the *64 names, so every one of them has to exist here.
+ *
+ * On LP64 systems the glibc *64 types are layout-identical to musl's
+ * regular types, so the aliases are direct casts.  On 32-bit systems the
+ * struct layouts differ; those entry points are provided but return
+ * ENOSYS until per-architecture converters exist.
+ */
+#include "g2m.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <glob.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/sendfile.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <sys/uio.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#include <utime.h>
+#include <wchar.h>
+
+typedef long long g2m_off64_t;
+
+ssize_t preadv(int, const struct iovec *, int, off_t);
+ssize_t pwritev(int, const struct iovec *, int, off_t);
+
+#if defined(__LP64__) || defined(_LP64)
+#define G2M_LP64 1
+#else
+#define G2M_LP64 0
+#endif
+
+#define NEEDS_OPEN_MODE(flags) (((flags) & O_CREAT) || ((flags) & O_TMPFILE) == O_TMPFILE)
+
+/* ---- file descriptors ------------------------------------------------ */
+
+G2M_EXPORT int open64(const char *path, int flags, ...)
+{
+	mode_t mode = 0;
+	if (NEEDS_OPEN_MODE(flags)) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = va_arg(ap, mode_t);
+		va_end(ap);
+	}
+	return open(path, flags, mode);
+}
+
+G2M_EXPORT int openat64(int dirfd, const char *path, int flags, ...)
+{
+	mode_t mode = 0;
+	if (NEEDS_OPEN_MODE(flags)) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = va_arg(ap, mode_t);
+		va_end(ap);
+	}
+	return openat(dirfd, path, flags, mode);
+}
+
+G2M_EXPORT int __open64(const char *path, int flags, ...)
+{
+	mode_t mode = 0;
+	if (NEEDS_OPEN_MODE(flags)) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = va_arg(ap, mode_t);
+		va_end(ap);
+	}
+	return open(path, flags, mode);
+}
+
+G2M_EXPORT int __open64_2(const char *path, int flags)
+{
+	return open(path, flags, 0);
+}
+
+G2M_EXPORT int __openat64_2(int dirfd, const char *path, int flags)
+{
+	return openat(dirfd, path, flags, 0);
+}
+
+G2M_EXPORT int creat64(const char *path, mode_t mode)
+{
+	return creat(path, mode);
+}
+
+G2M_EXPORT int fcntl64(int fd, int cmd, ...)
+{
+	va_list ap;
+	void *arg;
+	int takes_arg;
+	va_start(ap, cmd);
+	switch (cmd) {
+	case F_GETFD: case F_GETFL: case F_GETOWN: case F_GETSIG:
+	case F_GETLEASE: case F_GETPIPE_SZ: case F_GET_SEALS:
+		takes_arg = 0;
+		break;
+	default:
+		takes_arg = 1;
+		break;
+	}
+	if (!takes_arg) { va_end(ap); return fcntl(fd, cmd); }
+	arg = va_arg(ap, void *);
+	va_end(ap);
+	return fcntl(fd, cmd, arg);
+}
+
+G2M_EXPORT int __libc_fcntl64(int fd, int cmd, ...)
+{
+	va_list ap;
+	void *arg;
+	int takes_arg;
+	va_start(ap, cmd);
+	switch (cmd) {
+	case F_GETFD: case F_GETFL: case F_GETOWN: case F_GETSIG:
+	case F_GETLEASE: case F_GETPIPE_SZ: case F_GET_SEALS:
+		takes_arg = 0;
+		break;
+	default:
+		takes_arg = 1;
+		break;
+	}
+	if (!takes_arg) { va_end(ap); return fcntl(fd, cmd); }
+	arg = va_arg(ap, void *);
+	va_end(ap);
+	return fcntl(fd, cmd, arg);
+}
+
+G2M_EXPORT g2m_off64_t lseek64(int fd, g2m_off64_t offset, int whence)
+{
+	return lseek(fd, (off_t)offset, whence);
+}
+
+G2M_EXPORT ssize_t pread64(int fd, void *buf, size_t n, g2m_off64_t off)
+{
+	return pread(fd, buf, n, (off_t)off);
+}
+
+G2M_EXPORT ssize_t pwrite64(int fd, const void *buf, size_t n, g2m_off64_t off)
+{
+	return pwrite(fd, buf, n, (off_t)off);
+}
+
+G2M_EXPORT ssize_t __pread64(int fd, void *buf, size_t n, g2m_off64_t off)
+{
+	return pread(fd, buf, n, (off_t)off);
+}
+
+G2M_EXPORT ssize_t __pwrite64(int fd, const void *buf, size_t n, g2m_off64_t off)
+{
+	return pwrite(fd, buf, n, (off_t)off);
+}
+
+G2M_EXPORT ssize_t preadv64(int fd, const struct iovec *iov, int cnt, g2m_off64_t off)
+{
+	return preadv(fd, iov, cnt, (off_t)off);
+}
+
+G2M_EXPORT ssize_t pwritev64(int fd, const struct iovec *iov, int cnt, g2m_off64_t off)
+{
+	return pwritev(fd, iov, cnt, (off_t)off);
+}
+
+G2M_EXPORT int truncate64(const char *path, g2m_off64_t len)
+{
+	return truncate(path, (off_t)len);
+}
+
+G2M_EXPORT int ftruncate64(int fd, g2m_off64_t len)
+{
+	return ftruncate(fd, (off_t)len);
+}
+
+G2M_EXPORT int lockf64(int fd, int cmd, g2m_off64_t len)
+{
+	return lockf(fd, cmd, (off_t)len);
+}
+
+G2M_EXPORT int posix_fallocate64(int fd, g2m_off64_t off, g2m_off64_t len)
+{
+	return posix_fallocate(fd, (off_t)off, (off_t)len);
+}
+
+G2M_EXPORT int posix_fadvise64(int fd, g2m_off64_t off, g2m_off64_t len, int advice)
+{
+	return posix_fadvise(fd, (off_t)off, (off_t)len, advice);
+}
+
+G2M_EXPORT int fallocate64(int fd, int mode, g2m_off64_t off, g2m_off64_t len)
+{
+	return fallocate(fd, mode, (off_t)off, (off_t)len);
+}
+
+G2M_EXPORT ssize_t sendfile64(int out, int in, g2m_off64_t *offset, size_t count)
+{
+	off_t o;
+	ssize_t r;
+	if (offset) o = (off_t)*offset;
+	r = sendfile(out, in, offset ? &o : NULL, count);
+	if (offset && r >= 0) *offset = o;
+	return r;
+}
+
+G2M_EXPORT void *mmap64(void *addr, size_t len, int prot, int flags, int fd, g2m_off64_t off)
+{
+	return mmap(addr, len, prot, flags, fd, (off_t)off);
+}
+
+/* ---- stat family ---------------------------------------------------- */
+
+G2M_EXPORT int stat64(const char *path, void *buf)
+{
+#if G2M_LP64
+	return stat(path, (struct stat *)buf);
+#else
+	(void)path; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int fstat64(int fd, void *buf)
+{
+#if G2M_LP64
+	return fstat(fd, (struct stat *)buf);
+#else
+	(void)fd; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int lstat64(const char *path, void *buf)
+{
+#if G2M_LP64
+	return lstat(path, (struct stat *)buf);
+#else
+	(void)path; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int fstatat64(int dirfd, const char *path, void *buf, int flags)
+{
+#if G2M_LP64
+	return fstatat(dirfd, path, (struct stat *)buf, flags);
+#else
+	(void)dirfd; (void)path; (void)buf; (void)flags; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int __xstat64(int ver, const char *path, void *buf)
+{
+	(void)ver;
+#if G2M_LP64
+	return stat(path, (struct stat *)buf);
+#else
+	(void)path; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int __fxstat64(int ver, int fd, void *buf)
+{
+	(void)ver;
+#if G2M_LP64
+	return fstat(fd, (struct stat *)buf);
+#else
+	(void)fd; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int __lxstat64(int ver, const char *path, void *buf)
+{
+	(void)ver;
+#if G2M_LP64
+	return lstat(path, (struct stat *)buf);
+#else
+	(void)path; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int __fxstatat64(int ver, int dirfd, const char *path, void *buf, int flags)
+{
+	(void)ver;
+#if G2M_LP64
+	return fstatat(dirfd, path, (struct stat *)buf, flags);
+#else
+	(void)dirfd; (void)path; (void)buf; (void)flags; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int statfs64(const char *path, void *buf)
+{
+#if G2M_LP64
+	return statfs(path, (struct statfs *)buf);
+#else
+	(void)path; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int fstatfs64(int fd, void *buf)
+{
+#if G2M_LP64
+	return fstatfs(fd, (struct statfs *)buf);
+#else
+	(void)fd; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int statvfs64(const char *path, void *buf)
+{
+#if G2M_LP64
+	return statvfs(path, (struct statvfs *)buf);
+#else
+	(void)path; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int fstatvfs64(int fd, void *buf)
+{
+#if G2M_LP64
+	return fstatvfs(fd, (struct statvfs *)buf);
+#else
+	(void)fd; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int getrlimit64(int resource, void *rlim)
+{
+#if G2M_LP64
+	return getrlimit(resource, (struct rlimit *)rlim);
+#else
+	(void)resource; (void)rlim; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int setrlimit64(int resource, const void *rlim)
+{
+#if G2M_LP64
+	return setrlimit(resource, (const struct rlimit *)rlim);
+#else
+	(void)resource; (void)rlim; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int g2m_prlimit64(pid_t pid, int resource, const void *newlim, void *oldlim)
+	__asm__("prlimit64");
+
+G2M_EXPORT int g2m_prlimit64(pid_t pid, int resource, const void *newlim, void *oldlim)
+{
+#if G2M_LP64
+	return prlimit(pid, resource, (const struct rlimit *)newlim, (struct rlimit *)oldlim);
+#else
+	(void)pid; (void)resource; (void)newlim; (void)oldlim; errno = ENOSYS; return -1;
+#endif
+}
+
+/* ---- stdio ---------------------------------------------------------- */
+
+G2M_EXPORT FILE *fopen64(const char *path, const char *mode) { return fopen(path, mode); }
+G2M_EXPORT FILE *freopen64(const char *path, const char *mode, FILE *f) { return freopen(path, mode, f); }
+G2M_EXPORT FILE *tmpfile64(void) { return tmpfile(); }
+
+G2M_EXPORT int fseeko64(FILE *f, g2m_off64_t off, int whence)
+{
+	return fseeko(f, (off_t)off, whence);
+}
+
+G2M_EXPORT g2m_off64_t ftello64(FILE *f)
+{
+	return (g2m_off64_t)ftello(f);
+}
+
+G2M_EXPORT int __fseeko64(FILE *f, g2m_off64_t off, int whence)
+{
+	return fseeko(f, (off_t)off, whence);
+}
+
+G2M_EXPORT g2m_off64_t __ftello64(FILE *f)
+{
+	return (g2m_off64_t)ftello(f);
+}
+
+G2M_EXPORT int fgetpos64(FILE *f, void *pos)
+{
+	fpos_t p;
+	int r = fgetpos(f, &p);
+	if (!r && pos) {
+		memset(pos, 0, 16);
+		memcpy(pos, &p, sizeof p);
+	}
+	return r;
+}
+
+G2M_EXPORT int fsetpos64(FILE *f, const void *pos)
+{
+	fpos_t p;
+	if (!pos) { errno = EINVAL; return -1; }
+	memcpy(&p, pos, sizeof p);
+	return fsetpos(f, &p);
+}
+
+G2M_EXPORT int _IO_fgetpos64(FILE *f, void *pos) { return fgetpos64(f, pos); }
+G2M_EXPORT int _IO_fsetpos64(FILE *f, const void *pos) { return fsetpos64(f, pos); }
+
+/* ---- directory traversal -------------------------------------------- */
+
+G2M_EXPORT void *readdir64(DIR *d)
+{
+	return (void *)readdir(d);
+}
+
+static int g2m_scandir_dir(DIR *d, void ***namelist,
+			  int (*filter)(const void *),
+			  int (*compar)(const void **, const void **))
+{
+	size_t cap = 32, n = 0;
+	void **list = malloc(cap * sizeof *list);
+	struct dirent *e;
+
+	if (!list) return -1;
+	while ((e = readdir(d))) {
+		size_t namelen, sz;
+		void *copy;
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+		namelen = strlen(e->d_name) + 1;
+		sz = sizeof(struct dirent) - sizeof(e->d_name) + namelen;
+		copy = malloc(sz);
+		if (!copy) goto fail;
+		memcpy(copy, e, sz);
+		if (filter && !filter(copy)) { free(copy); continue; }
+		if (n == cap) {
+			void **nl;
+			cap *= 2;
+			nl = realloc(list, cap * sizeof *list);
+			if (!nl) { free(copy); goto fail; }
+			list = nl;
+		}
+		list[n++] = copy;
+	}
+	if (compar)
+		qsort(list, n, sizeof *list,
+		      (int (*)(const void *, const void *))compar);
+	*namelist = list;
+	return (int)n;
+fail:
+	for (size_t i = 0; i < n; i++) free(list[i]);
+	free(list);
+	return -1;
+}
+
+G2M_EXPORT int scandir64(const char *path, void ***namelist,
+			 int (*filter)(const void *),
+			 int (*compar)(const void **, const void **))
+{
+	DIR *d = opendir(path);
+	int r;
+	if (!d) return -1;
+	r = g2m_scandir_dir(d, namelist, filter, compar);
+	closedir(d);
+	return r;
+}
+
+G2M_EXPORT int scandirat64(int dirfd, const char *path, void ***namelist,
+			   int (*filter)(const void *),
+			   int (*compar)(const void **, const void **))
+{
+	DIR *d;
+	int r;
+	if (!path || path[0] == '/' || dirfd == AT_FDCWD)
+		return scandir64(path, namelist, filter, compar);
+	int fd = openat(dirfd, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	d = fdopendir(fd);
+	if (!d) { close(fd); return -1; }
+	r = g2m_scandir_dir(d, namelist, filter, compar);
+	closedir(d);
+	return r;
+}
+
+G2M_EXPORT int scandirat(int dirfd, const char *path, struct dirent ***namelist,
+			 int (*filter)(const struct dirent *),
+			 int (*compar)(const struct dirent **, const struct dirent **))
+{
+	return scandirat64(dirfd, path, (void ***)namelist,
+			   (int (*)(const void *))filter,
+			   (int (*)(const void **, const void **))compar);
+}
+
+G2M_EXPORT int alphasort64(const void **a, const void **b)
+{
+	return alphasort((const struct dirent **)a, (const struct dirent **)b);
+}
+
+G2M_EXPORT int versionsort64(const void **a, const void **b)
+{
+	return versionsort((const struct dirent **)a, (const struct dirent **)b);
+}
+
+G2M_EXPORT int glob64(const char *pattern, int flags,
+		      int (*errfunc)(const char *, int), void *pglob)
+{
+	return glob(pattern, flags, errfunc, (glob_t *)pglob);
+}
+
+G2M_EXPORT void globfree64(void *pglob)
+{
+	globfree((glob_t *)pglob);
+}
+
+G2M_EXPORT int ftw64(const char *path, int (*fn)(const char *, const void *, int), int fd_limit)
+{
+#if G2M_LP64
+	return ftw(path, (int (*)(const char *, const struct stat *, int))fn, fd_limit);
+#else
+	(void)path; (void)fn; (void)fd_limit; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int nftw64(const char *path, int (*fn)(const char *, const void *, int, void *),
+		      int fd_limit, int flags)
+{
+#if G2M_LP64
+	return nftw(path, (int (*)(const char *, const struct stat *, int, struct FTW *))fn,
+		    fd_limit, flags);
+#else
+	(void)path; (void)fn; (void)fd_limit; (void)flags; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int getdents64(unsigned int fd, void *dirp, unsigned int count)
+{
+	return (int)syscall(SYS_getdents64, fd, dirp, count);
+}
+
+G2M_EXPORT ssize_t getdirentries64(int fd, char *buf, size_t nbytes, g2m_off64_t *basep)
+{
+	ssize_t r = (ssize_t)syscall(SYS_getdents64, fd, buf, nbytes);
+	if (r >= 0 && basep)
+		*basep = (g2m_off64_t)lseek(fd, 0, SEEK_CUR);
+	return r;
+}
+
+/* ---- mkstemp family ------------------------------------------------- */
+
+G2M_EXPORT int mkstemp64(char *tmpl) { return mkstemp(tmpl); }
+G2M_EXPORT int mkostemp64(char *tmpl, int flags) { return mkostemp(tmpl, flags); }
+G2M_EXPORT int mkstemps64(char *tmpl, int suffixlen) { return mkstemps(tmpl, suffixlen); }
+G2M_EXPORT int mkostemps64(char *tmpl, int suffixlen, int flags)
+{
+	return mkostemps(tmpl, suffixlen, flags);
+}
+
+/* ---- _Float64 (C23) ------------------------------------------------- */
+
+double g2m_strtof64(const char *s, char **end) __asm__("strtof64");
+double g2m_strtof64(const char *s, char **end) { return strtod(s, end); }
+
+double g2m_wcstof64(const wchar_t *s, wchar_t **end) __asm__("wcstof64");
+double g2m_wcstof64(const wchar_t *s, wchar_t **end) { return wcstod(s, end); }
+

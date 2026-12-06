@@ -1,0 +1,12 @@
+# Build output, downloaded runtimes, extracted AppImages and other local
+# artifacts.  Everything here is reproducible with make or the setup command.
+/build/
+/vendor/
+
+# Object files from ad-hoc compiles.
+*.o
+
+# Machine-specific local helpers.  They are kept in the working tree but are
+# not part of the general-purpose release (see docs/RELEASE.md).
+/scripts/yapfast-desktop
+/scripts/mullvad-daemon-glibc.openrc
