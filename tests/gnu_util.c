@@ -7,6 +7,8 @@
  * built from the same headers.
  */
 #define _GNU_SOURCE
+#include <argz.h>
+#include <envz.h>
 #include <errno.h>
 #include <limits.h>
 #include <locale.h>
@@ -205,12 +207,206 @@ static void test_group_member(void)
 	check_int("group_member(absent)", group_member(candidate), 0);
 }
 
+/* Every entry in ARGZ must equal WANT[0..], which is NULL-terminated. */
+static void check_argz(const char *what, const char *argz, size_t len,
+		       const char *const *want)
+{
+	const char *entry = NULL;
+	size_t i = 0;
+
+	while ((entry = argz_next(argz, len, entry))) {
+		if (!want[i] || strcmp(entry, want[i]) != 0) {
+			printf("FAIL %s: entry %zu got \"%s\", want \"%s\"\n",
+			       what, i, entry, want[i] ? want[i] : "(end)");
+			failures++;
+			return;
+		}
+		i++;
+	}
+	if (want[i]) {
+		printf("FAIL %s: missing entry %zu (\"%s\")\n", what, i,
+		       want[i]);
+		failures++;
+	}
+}
+
+static void test_argz(void)
+{
+	char *argv_in[] = { (char *)"one", (char *)"two", (char *)"", NULL };
+	const char *const want_create[] = { "one", "two", "", NULL };
+	const char *const want_sep[] = { "a", "b", "", NULL };
+	const char *const want_mixed[] = { "a", "b", "c", "d", NULL };
+	const char *const want_tail[] = { "a", "b", "c", "d", "tail", NULL };
+	const char *const want_raw[] = { "a", "b", "c", "d", "tail", "raw",
+					 NULL };
+	const char *const want_head[] = { "head", "a", "b", "c", "d", "tail",
+					  "raw", NULL };
+	const char *const want_end[] = { "head", "a", "b", "c", "d", "tail",
+					 "raw", "end", NULL };
+	const char *const want_noraw[] = { "head", "a", "b", "c", "d", "tail",
+					   "end", NULL };
+	const char *const want_replaced[] = { "xxxxxx", "bxxxx", "c", NULL };
+	char *argz = NULL, *entry;
+	size_t len = 0;
+	unsigned int count;
+
+	check_int("argz_create rc", argz_create(argv_in, &argz, &len), 0);
+	check_int("argz_create len", (long long)len, 9);
+	check_int("argz_create count", (long long)argz_count(argz, len), 3);
+	check_argz("argz_create", argz, len, want_create);
+	{
+		char **extract = malloc((argz_count(argz, len) + 1)
+					* sizeof *extract);
+
+		argz_extract(argz, len, extract);
+		check_str("argz_extract 0", extract[0], "one");
+		check_str("argz_extract 1", extract[1], "two");
+		check_str("argz_extract 2", extract[2], "");
+		check_ptr("argz_extract terminator", extract[3], NULL);
+		free(extract);
+	}
+	free(argz);
+
+	argv_in[0] = NULL;
+	argz = (char *)"sentinel";
+	len = 1;
+	check_int("argz_create empty rc", argz_create(argv_in, &argz, &len), 0);
+	check_ptr("argz_create empty argz", argz, NULL);
+	check_int("argz_create empty len", (long long)len, 0);
+
+	/* Runs of separators collapse; a trailing one keeps one empty entry. */
+	argz_create_sep("a::b:", ':', &argz, &len);
+	check_int("argz_create_sep len", (long long)len, 5);
+	check_argz("argz_create_sep", argz, len, want_sep);
+	free(argz);
+	argz_create_sep("::a", ':', &argz, &len);
+	check_int("argz_create_sep leading len", (long long)len, 2);
+	{
+		const char *const want_a[] = { "a", NULL };
+		check_argz("argz_create_sep leading", argz, len, want_a);
+	}
+	free(argz);
+	argz_create_sep(":", ':', &argz, &len);
+	check_int("argz_create_sep only sep len", (long long)len, 1);
+	{
+		const char *const want_empty[] = { "", NULL };
+		check_argz("argz_create_sep only sep", argz, len, want_empty);
+	}
+	free(argz);
+	check_int("argz_create_sep empty rc",
+		  argz_create_sep("", ':', &argz, &len), 0);
+	check_ptr("argz_create_sep empty argz", argz, NULL);
+	check_int("argz_create_sep empty len", (long long)len, 0);
+
+	/* Grow, append, insert, delete. */
+	argz_create_sep("a:b", ':', &argz, &len);
+	check_int("argz_add_sep rc", argz_add_sep(&argz, &len, ":c::d", ':'), 0);
+	check_argz("argz_add_sep", argz, len, want_mixed);
+	check_int("argz_add rc", argz_add(&argz, &len, "tail"), 0);
+	check_argz("argz_add", argz, len, want_tail);
+	check_int("argz_append rc", argz_append(&argz, &len, "raw\0", 4), 0);
+	check_argz("argz_append", argz, len, want_raw);
+	check_int("argz_insert head rc",
+		  argz_insert(&argz, &len, argz, "head"), 0);
+	check_argz("argz_insert head", argz, len, want_head);
+	check_int("argz_insert end rc",
+		  argz_insert(&argz, &len, NULL, "end"), 0);
+	check_argz("argz_insert end", argz, len, want_end);
+	check_int("argz_insert invalid",
+		  argz_insert(&argz, &len, argz + len + 3, "x"), EINVAL);
+
+	entry = NULL;
+	while ((entry = argz_next(argz, len, entry)) && strcmp(entry, "raw"))
+		;
+	check_int("argz_next found raw", entry != NULL, 1);
+	argz_delete(&argz, &len, entry);
+	check_argz("argz_delete", argz, len, want_noraw);
+	check_int("argz_delete count", (long long)argz_count(argz, len), 7);
+
+	argz_stringify(argz, len, '/');
+	check_str("argz_stringify", argz, "head/a/b/c/d/tail/end");
+	free(argz);
+
+	/* Replace: glibc counts entries that changed, not occurrences. */
+	argz_create_sep("aaa:baa:c", ':', &argz, &len);
+	count = 0;
+	check_int("argz_replace rc",
+		  argz_replace(&argz, &len, "a", "xx", &count), 0);
+	check_int("argz_replace count", count, 2);
+	check_int("argz_replace len", (long long)len, 15);
+	check_argz("argz_replace", argz, len, want_replaced);
+	count = 7;
+	check_int("argz_replace none rc",
+		  argz_replace(&argz, &len, "zz", "q", &count), 0);
+	check_int("argz_replace none count", count, 7);
+	check_argz("argz_replace none", argz, len, want_replaced);
+
+	/* Deleting every entry leaves a NULL, zero-length vector. */
+	while ((entry = argz_next(argz, len, NULL)))
+		argz_delete(&argz, &len, entry);
+	check_ptr("argz_delete all argz", argz, NULL);
+	check_int("argz_delete all len", (long long)len, 0);
+}
+
+static void test_envz(void)
+{
+	char *envz = NULL, *envz2 = NULL;
+	size_t len = 0, len2 = 0;
+
+	check_int("envz_add A", envz_add(&envz, &len, "A", "1"), 0);
+	check_int("envz_add B", envz_add(&envz, &len, "B", ""), 0);
+	check_int("envz_add C", envz_add(&envz, &len, "C", NULL), 0);
+	check_int("envz count", (long long)argz_count(envz, len), 3);
+	check_str("envz_entry A", envz_entry(envz, len, "A"), "A=1");
+	check_str("envz_get A", envz_get(envz, len, "A"), "1");
+	check_str("envz_get B", envz_get(envz, len, "B"), "");
+	check_ptr("envz_get C", envz_get(envz, len, "C"), NULL);
+	check_ptr("envz_entry missing", envz_entry(envz, len, "D"), NULL);
+	/* NAME=... only compares the part before '='. */
+	check_str("envz_entry with value", envz_entry(envz, len, "A=zzz"),
+		  "A=1");
+
+	check_int("envz_add B2", envz_add(&envz2, &len2, "B", "2"), 0);
+	check_int("envz_add D", envz_add(&envz2, &len2, "D", "4"), 0);
+	check_int("envz_merge keep rc",
+		  envz_merge(&envz, &len, envz2, len2, 0), 0);
+	check_str("envz_merge keep B", envz_get(envz, len, "B"), "");
+	check_str("envz_merge add D", envz_get(envz, len, "D"), "4");
+	check_int("envz_merge override rc",
+		  envz_merge(&envz, &len, envz2, len2, 1), 0);
+	check_str("envz_merge override B", envz_get(envz, len, "B"), "2");
+
+	envz_remove(&envz, &len, "A");
+	check_ptr("envz_remove A", envz_entry(envz, len, "A"), NULL);
+	envz_strip(&envz, &len);
+	check_ptr("envz_strip C", envz_entry(envz, len, "C"), NULL);
+	check_int("envz count after strip", (long long)argz_count(envz, len),
+		  2);
+	free(envz);
+	free(envz2);
+}
+
+extern char *__strdup(const char *);
+
+static void test_strdup_alias(void)
+{
+	const char *s = "duplicate me";
+	char *d = __strdup(s);
+
+	check_int("__strdup distinct", d != s, 1);
+	check_str("__strdup value", d, s);
+	free(d);
+}
+
 int main(void)
 {
 	test_rawmemchr();
 	test_rpmatch();
 	test_strerrorname_np();
 	test_group_member();
+	test_argz();
+	test_envz();
+	test_strdup_alias();
 
 	if (failures) {
 		printf("%d failure(s)\n", failures);

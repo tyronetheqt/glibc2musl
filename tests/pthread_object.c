@@ -1,0 +1,388 @@
+/*
+ * Tests for the glibc-layout pthread mutex interpreter in
+ * src/lib/pthread_object.c.
+ *
+ * This is a glibc-linked binary (built by scripts/build-glibc-test.sh) run
+ * through the musl loader stub with the shim preloaded, so every
+ * pthread_mutex_* call here is a glibc caller and uses the shadow mutexes.
+ * The decisive case is the static PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP:
+ * musl would read it as a normal mutex and self-deadlock on the second lock.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures;
+
+#define CHECK(cond) \
+	do { \
+		if (!(cond)) { \
+			fprintf(stderr, "FAIL %s:%d: %s (errno=%d: %s)\n", \
+				__FILE__, __LINE__, #cond, errno, \
+				strerror(errno)); \
+			failures++; \
+		} \
+	} while (0)
+
+static void on_alarm(int sig)
+{
+	(void)sig;
+	_exit(3); /* a deadlock must fail the suite, not hang it */
+}
+
+static void note(const char *what)
+{
+	fprintf(stderr, "pthread_object: %s\n", what);
+}
+
+static void sleep_ms(long ms)
+{
+	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+
+	nanosleep(&ts, NULL);
+}
+
+/* ---- static initializers --------------------------------------------- */
+
+static pthread_mutex_t recursive_static = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static pthread_mutex_t errorcheck_static = PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP;
+static pthread_mutex_t normal_static = PTHREAD_MUTEX_INITIALIZER;
+
+/* glibc's view of pthread_mutex_t for the fields this bridge reads. */
+struct glibc_mutex_view {
+	int lock;
+	unsigned int count;
+	int owner;
+	unsigned int nusers;
+	int kind;
+};
+
+static void test_recursive_static(void)
+{
+	note("test_recursive_static");
+	int i;
+
+	/* The whole point: two locks from one thread must succeed. */
+	CHECK(pthread_mutex_lock(&recursive_static) == 0);
+	CHECK(pthread_mutex_lock(&recursive_static) == 0);
+	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+
+	/* Nested more than once, then fully released. */
+	for (i = 0; i < 8; i++)
+		CHECK(pthread_mutex_lock(&recursive_static) == 0);
+	for (i = 0; i < 8; i++)
+		CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+
+	/* Still usable after all that. */
+	CHECK(pthread_mutex_lock(&recursive_static) == 0);
+	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+}
+
+static void test_errorcheck_static(void)
+{
+	note("test_errorcheck_static");
+	CHECK(pthread_mutex_lock(&errorcheck_static) == 0);
+	CHECK(pthread_mutex_lock(&errorcheck_static) == EDEADLK);
+	CHECK(pthread_mutex_unlock(&errorcheck_static) == 0);
+	CHECK(pthread_mutex_unlock(&errorcheck_static) == EPERM);
+}
+
+/* Locking a shadow must not touch the glibc object: the lazy kind
+ * detection depends on those bytes staying as the initializer left them. */
+static void test_object_untouched(void)
+{
+	note("test_object_untouched");
+	struct glibc_mutex_view v;
+
+	CHECK(pthread_mutex_lock(&recursive_static) == 0);
+	memcpy(&v, &recursive_static, sizeof v);
+	CHECK(v.lock == 0);
+	CHECK(v.owner == 0);
+	CHECK(v.kind == PTHREAD_MUTEX_RECURSIVE_NP);
+	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+}
+
+/* ---- cross-thread behaviour ------------------------------------------ */
+
+struct block_ctx {
+	pthread_mutex_t *mutex;
+	int try_result;
+	int locked;
+};
+
+static void *block_worker(void *arg)
+{
+	struct block_ctx *c = arg;
+
+	c->try_result = pthread_mutex_trylock(c->mutex);
+	c->locked = pthread_mutex_lock(c->mutex) == 0;
+	pthread_mutex_unlock(c->mutex);
+	return NULL;
+}
+
+static void test_normal_blocking(void)
+{
+	note("test_normal_blocking");
+	struct block_ctx c;
+	pthread_t t;
+	struct timespec abstime;
+
+	memset(&c, 0, sizeof c);
+	c.mutex = &normal_static;
+	CHECK(pthread_mutex_lock(&normal_static) == 0);
+	CHECK(pthread_create(&t, NULL, block_worker, &c) == 0);
+	sleep_ms(30);
+	CHECK(pthread_mutex_unlock(&normal_static) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(c.try_result == EBUSY); /* saw the main thread owning it */
+	CHECK(c.locked);
+
+	/* timedlock times out while held, then succeeds when free. */
+	CHECK(pthread_mutex_lock(&normal_static) == 0);
+	clock_gettime(CLOCK_REALTIME, &abstime);
+	abstime.tv_nsec += 20 * 1000000L;
+	if (abstime.tv_nsec >= 1000000000L) {
+		abstime.tv_nsec -= 1000000000L;
+		abstime.tv_sec++;
+	}
+	CHECK(pthread_mutex_timedlock(&normal_static, &abstime) == ETIMEDOUT);
+	CHECK(pthread_mutex_unlock(&normal_static) == 0);
+	CHECK(pthread_mutex_timedlock(&normal_static, &abstime) == 0);
+	CHECK(pthread_mutex_unlock(&normal_static) == 0);
+}
+
+/* A recursive mutex is still exclusive between threads. */
+struct recursive_ctx {
+	pthread_mutex_t *mutex;
+	int timed_out;
+};
+
+static void *recursive_worker(void *arg)
+{
+	struct recursive_ctx *c = arg;
+	struct timespec abstime;
+
+	clock_gettime(CLOCK_REALTIME, &abstime);
+	abstime.tv_nsec += 30 * 1000000L;
+	if (abstime.tv_nsec >= 1000000000L) {
+		abstime.tv_nsec -= 1000000000L;
+		abstime.tv_sec++;
+	}
+	c->timed_out = pthread_mutex_timedlock(c->mutex, &abstime) == ETIMEDOUT;
+	return NULL;
+}
+
+static void test_recursive_exclusive(void)
+{
+	note("test_recursive_exclusive");
+	struct recursive_ctx c;
+	pthread_t t;
+
+	memset(&c, 0, sizeof c);
+	c.mutex = &recursive_static;
+	CHECK(pthread_mutex_lock(&recursive_static) == 0);
+	CHECK(pthread_mutex_lock(&recursive_static) == 0);
+	CHECK(pthread_create(&t, NULL, recursive_worker, &c) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(c.timed_out);
+	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+	CHECK(pthread_mutex_trylock(&recursive_static) == 0);
+	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+}
+
+/* ---- runtime initialization ----------------------------------------- */
+
+static void test_init_attr(void)
+{
+	note("test_init_attr");
+	pthread_mutex_t m;
+	pthread_mutexattr_t a;
+	int type;
+
+	CHECK(pthread_mutexattr_init(&a) == 0);
+	CHECK(pthread_mutexattr_gettype(&a, &type) == 0);
+	CHECK(type == PTHREAD_MUTEX_NORMAL);
+	CHECK(pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE) == 0);
+	CHECK(pthread_mutexattr_gettype(&a, &type) == 0);
+	CHECK(type == PTHREAD_MUTEX_RECURSIVE);
+	CHECK(pthread_mutex_init(&m, &a) == 0);
+	CHECK(pthread_mutexattr_destroy(&a) == 0);
+
+	CHECK(pthread_mutex_lock(&m) == 0);
+	CHECK(pthread_mutex_lock(&m) == 0);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m) == 0);
+}
+
+static void test_adaptive(void)
+{
+	pthread_mutex_t m;
+	pthread_mutexattr_t a;
+	int type;
+
+	note("test_adaptive");
+
+	/* glibc accepts ADAPTIVE and keeps it in the attribute; the shadow is
+	 * a normal mutex because spinning is a performance hint only. */
+	CHECK(pthread_mutexattr_init(&a) == 0);
+	CHECK(pthread_mutexattr_settype(&a, PTHREAD_MUTEX_ADAPTIVE_NP) == 0);
+	CHECK(pthread_mutexattr_gettype(&a, &type) == 0);
+	CHECK(type == PTHREAD_MUTEX_ADAPTIVE_NP);
+	CHECK(pthread_mutex_init(&m, &a) == 0);
+	CHECK(pthread_mutexattr_destroy(&a) == 0);
+
+	CHECK(pthread_mutex_lock(&m) == 0);
+	/* Normal semantics, not recursive: the same thread cannot relock. */
+	CHECK(pthread_mutex_trylock(&m) == EBUSY);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_trylock(&m) == 0);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m) == 0);
+
+	/* A statically initialized adaptive mutex is adopted as normal. */
+	{
+		static pthread_mutex_t adaptive_static =
+			PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP;
+
+		CHECK(pthread_mutex_lock(&adaptive_static) == 0);
+		CHECK(pthread_mutex_trylock(&adaptive_static) == EBUSY);
+		CHECK(pthread_mutex_unlock(&adaptive_static) == 0);
+	}
+
+	/* Anything outside glibc's range is still invalid. */
+	CHECK(pthread_mutexattr_init(&a) == 0);
+	CHECK(pthread_mutexattr_settype(&a, -1) == EINVAL);
+	CHECK(pthread_mutexattr_settype(&a, 4) == EINVAL);
+	CHECK(pthread_mutexattr_destroy(&a) == 0);
+}
+
+static void test_destroy(void)
+{
+	note("test_destroy");
+	pthread_mutex_t m;
+
+	CHECK(pthread_mutex_init(&m, NULL) == 0);
+	CHECK(pthread_mutex_lock(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m) == EBUSY);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m) == 0);
+
+	/* The address can be reused afterwards. */
+	CHECK(pthread_mutex_init(&m, NULL) == 0);
+	CHECK(pthread_mutex_lock(&m) == 0);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m) == 0);
+}
+
+static void test_pshared_rejected(void)
+{
+	note("test_pshared_rejected");
+	pthread_mutex_t m;
+	pthread_mutexattr_t a;
+	int shared;
+
+	CHECK(pthread_mutexattr_init(&a) == 0);
+	CHECK(pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED) == 0);
+	CHECK(pthread_mutexattr_getpshared(&a, &shared) == 0);
+	CHECK(shared == PTHREAD_PROCESS_SHARED);
+	CHECK(pthread_mutex_init(&m, &a) == ENOTSUP);
+	CHECK(pthread_mutexattr_destroy(&a) == 0);
+}
+
+static void *robust_owner(void *arg)
+{
+	pthread_mutex_t *m = arg;
+
+	pthread_mutex_lock(m);
+	return NULL; /* thread exits while holding the mutex */
+}
+
+static void test_robust(void)
+{
+	note("test_robust");
+	pthread_mutex_t m;
+	pthread_mutexattr_t a;
+	pthread_t t;
+	int r;
+
+	CHECK(pthread_mutexattr_init(&a) == 0);
+	CHECK(pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST) == 0);
+	r = pthread_mutex_init(&m, &a);
+	CHECK(pthread_mutexattr_destroy(&a) == 0);
+	if (r != 0)
+		return; /* kernel without robust futex support: nothing faked */
+
+	CHECK(pthread_create(&t, NULL, robust_owner, &m) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+
+	r = pthread_mutex_lock(&m);
+	CHECK(r == EOWNERDEAD);
+	if (r == EOWNERDEAD) {
+		CHECK(pthread_mutex_consistent(&m) == 0);
+		CHECK(pthread_mutex_unlock(&m) == 0);
+	}
+	CHECK(pthread_mutex_destroy(&m) == 0);
+}
+
+/* ---- many objects, repeated reuse ----------------------------------- */
+
+static void test_many_objects(void)
+{
+	note("test_many_objects");
+	pthread_mutex_t m[64];
+	int i, round;
+
+	for (i = 0; i < 64; i++)
+		CHECK(pthread_mutex_init(&m[i], NULL) == 0);
+	for (i = 0; i < 64; i++) {
+		CHECK(pthread_mutex_lock(&m[i]) == 0);
+		CHECK(pthread_mutex_unlock(&m[i]) == 0);
+	}
+	for (i = 0; i < 64; i++)
+		CHECK(pthread_mutex_destroy(&m[i]) == 0);
+
+	/* Same address, init/lock/destroy cycles: registry tombstones and
+	 * slot reuse must keep working. */
+	for (round = 0; round < 100; round++) {
+		pthread_mutex_t one;
+
+		CHECK(pthread_mutex_init(&one, NULL) == 0);
+		CHECK(pthread_mutex_lock(&one) == 0);
+		CHECK(pthread_mutex_unlock(&one) == 0);
+		CHECK(pthread_mutex_destroy(&one) == 0);
+	}
+}
+
+int main(void)
+{
+	signal(SIGALRM, on_alarm);
+	alarm(60);
+
+	test_recursive_static();
+	test_errorcheck_static();
+	test_object_untouched();
+	test_normal_blocking();
+	test_recursive_exclusive();
+	test_init_attr();
+	test_adaptive();
+	test_destroy();
+	test_pshared_rejected();
+	test_robust();
+	test_many_objects();
+
+	alarm(0);
+	if (failures) {
+		fprintf(stderr, "pthread_object: %d failure(s)\n", failures);
+		return 1;
+	}
+	puts("pthread_object OK");
+	return 0;
+}

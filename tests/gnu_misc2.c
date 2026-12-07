@@ -499,6 +499,79 @@ static void test_getprotobyname_r(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* getprotobynumber_r / getprotoent_r                                  */
+/* ------------------------------------------------------------------ */
+
+static void test_getprotobynumber_r(void)
+{
+	struct protoent pe, *res;
+	char buf[512];
+	int rc;
+
+	rc = getprotobynumber_r(6, &pe, buf, sizeof buf, &res);
+	check_int("getprotobynumber_r tcp rc", rc, 0);
+	check_true("getprotobynumber_r tcp result", res == &pe);
+	if (res) {
+		check_str("getprotobynumber_r tcp name", pe.p_name, "tcp");
+		check_int("getprotobynumber_r tcp proto", pe.p_proto, 6);
+		check_true("getprotobynumber_r tcp aliases",
+			   pe.p_aliases != NULL);
+		check_true("getprotobynumber_r name in buf",
+			   pe.p_name >= buf && pe.p_name < buf + sizeof buf);
+	}
+	rc = getprotobynumber_r(0, &pe, buf, sizeof buf, &res);
+	check_int("getprotobynumber_r 0 rc", rc, 0);
+	check_str("getprotobynumber_r 0 name", res ? pe.p_name : "", "ip");
+	rc = getprotobynumber_r(17, &pe, buf, sizeof buf, &res);
+	check_int("getprotobynumber_r udp rc", rc, 0);
+	check_str("getprotobynumber_r udp name", res ? pe.p_name : "", "udp");
+
+	rc = getprotobynumber_r(200, &pe, buf, sizeof buf, &res);
+	check_int("getprotobynumber_r missing rc", rc, 0);
+	check_true("getprotobynumber_r missing result", res == NULL);
+
+	rc = getprotobynumber_r(6, &pe, buf, 2, &res);
+	check_int("getprotobynumber_r short buffer", rc, ERANGE);
+	check_true("getprotobynumber_r short result", res == NULL);
+}
+
+static void test_getprotoent_r(void)
+{
+	struct protoent pe, *res;
+	char buf[512];
+	char first[64] = "";
+	int rc, count = 0;
+
+	endprotoent();
+	rc = getprotoent_r(&pe, buf, sizeof buf, &res);
+	check_int("getprotoent_r first rc", rc, 0);
+	check_true("getprotoent_r first result", res == &pe);
+	if (res)
+		snprintf(first, sizeof first, "%s", pe.p_name);
+
+	while (count++ < 1000) {
+		rc = getprotoent_r(&pe, buf, sizeof buf, &res);
+		if (rc != 0)
+			break;
+	}
+	check_int("getprotoent_r eof rc", rc, ENOENT);
+	check_true("getprotoent_r eof result", res == NULL);
+
+	/* endprotoent() rewinds the shared enumeration. */
+	endprotoent();
+	rc = getprotoent_r(&pe, buf, sizeof buf, &res);
+	check_int("getprotoent_r restart rc", rc, 0);
+	check_str("getprotoent_r restart name", res ? pe.p_name : "", first);
+
+	/* A too-small buffer is reported, not silently truncated. */
+	endprotoent();
+	rc = getprotoent_r(&pe, buf, 1, &res);
+	check_int("getprotoent_r short buffer", rc, ERANGE);
+	check_true("getprotoent_r short result", res == NULL);
+	endprotoent();
+}
+
+/* ------------------------------------------------------------------ */
 /* parse_printf_format                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -793,6 +866,8 @@ int main(void)
 	test_classifiers();
 	test_error();
 	test_getprotobyname_r();
+	test_getprotobynumber_r();
+	test_getprotoent_r();
 	test_parse_printf_format();
 	test_random_r();
 	test_fortify();

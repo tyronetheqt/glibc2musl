@@ -1,6 +1,7 @@
 /*
- * GNU utility extensions that musl does not provide: rawmemchr, rpmatch
- * and strerrorname_np.
+ * GNU utility extensions that musl does not provide: rawmemchr, rpmatch,
+ * strerrorname_np, group_member, the argz/envz string-vector API and
+ * __strdup.
  *
  * Fresh implementation written from the public interface semantics; no
  * GNU C Library source was copied.  The errno name table mirrors glibc's
@@ -174,4 +175,435 @@ G2M_EXPORT int group_member(gid_t gid)
 	}
 	free(groups);
 	return 0;
+}
+
+/* ---- argz / envz ------------------------------------------------------ */
+
+/*
+ * musl does not install the GNU <argz.h>/<envz.h> interfaces.  An argz
+ * vector is a malloc'd byte block holding NUL-terminated strings back to
+ * back; its length counts every byte, including the final terminator.  An
+ * envz vector is an argz whose entries look like NAME=VALUE (an entry
+ * without '=' is a "null" entry).
+ *
+ * The return value of the error_t functions is 0 on success and an errno
+ * value (ENOMEM, EINVAL) on failure.
+ */
+
+G2M_EXPORT int argz_append(char **argz, size_t *argz_len, const char *buf,
+			   size_t buf_len)
+{
+	size_t new_len;
+	char *p;
+
+	if (buf_len == 0)
+		return 0;
+	if (buf_len > (size_t)-1 - *argz_len)
+		return ENOMEM;
+	new_len = *argz_len + buf_len;
+	p = realloc(*argz, new_len);
+	if (!p)
+		return ENOMEM;
+	memcpy(p + *argz_len, buf, buf_len);
+	*argz = p;
+	*argz_len = new_len;
+	return 0;
+}
+
+G2M_EXPORT int argz_add(char **argz, size_t *argz_len, const char *str)
+{
+	return argz_append(argz, argz_len, str, strlen(str) + 1);
+}
+
+G2M_EXPORT int argz_create(char *const argv[], char **argz,
+			   size_t *argz_len)
+{
+	size_t len = 0, i;
+	char *p;
+
+	for (i = 0; argv[i]; i++) {
+		size_t l = strlen(argv[i]) + 1;
+
+		if (l > (size_t)-1 - len)
+			return ENOMEM;
+		len += l;
+	}
+	if (len == 0) {
+		*argz = NULL;
+		*argz_len = 0;
+		return 0;
+	}
+	p = malloc(len);
+	if (!p)
+		return ENOMEM;
+	*argz = p;
+	for (i = 0; argv[i]; i++) {
+		size_t l = strlen(argv[i]) + 1;
+
+		memcpy(p, argv[i], l);
+		p += l;
+	}
+	*argz_len = len;
+	return 0;
+}
+
+/*
+ * Split STRING on SEP.  Like glibc, runs of separators (and a leading one)
+ * collapse, and a trailing separator leaves one empty final entry; the
+ * vector always ends with the terminator of its last entry.
+ */
+G2M_EXPORT int argz_create_sep(const char *string, int sep, char **argz,
+			       size_t *argz_len)
+{
+	size_t slen = strlen(string);
+	const char *r;
+	char *p, *w;
+
+	if (slen == 0) {
+		*argz = NULL;
+		*argz_len = 0;
+		return 0;
+	}
+	p = malloc(slen + 1);
+	if (!p)
+		return ENOMEM;
+	w = p;
+	r = string;
+	do {
+		if (*r == (char)sep) {
+			/* Only terminate a field that is non-empty. */
+			if (w > p && w[-1] != '\0')
+				*w++ = '\0';
+		} else {
+			*w++ = *r;
+		}
+	} while (*r++ != '\0');
+	*argz = p;
+	*argz_len = (size_t)(w - p);
+	return 0;
+}
+
+G2M_EXPORT int argz_add_sep(char **argz, size_t *argz_len, const char *string,
+			    int delim)
+{
+	char *tmp;
+	size_t tmp_len;
+	int rc;
+
+	if (*string == '\0')
+		return 0;
+	rc = argz_create_sep(string, delim, &tmp, &tmp_len);
+	if (rc)
+		return rc;
+	rc = argz_append(argz, argz_len, tmp, tmp_len);
+	free(tmp);
+	return rc;
+}
+
+G2M_EXPORT size_t argz_count(const char *argz, size_t len)
+{
+	size_t count = 0;
+
+	while (len > 0) {
+		size_t l = strlen(argz);
+
+		if (l + 1 > len)
+			break;
+		argz += l + 1;
+		len -= l + 1;
+		count++;
+	}
+	return count;
+}
+
+G2M_EXPORT void argz_extract(const char *argz, size_t len, char **argv)
+{
+	while (len > 0) {
+		size_t l = strlen(argz);
+
+		*argv++ = (char *)argz;
+		if (l + 1 > len)
+			break;
+		argz += l + 1;
+		len -= l + 1;
+	}
+	*argv = NULL;
+}
+
+G2M_EXPORT void argz_stringify(char *argz, size_t len, int sep)
+{
+	while (len > 0) {
+		size_t part = strnlen(argz, len);
+
+		argz += part;
+		len -= part;
+		if (len <= 1)	/* keep the vector's final terminator */
+			break;
+		*argz++ = (char)sep;
+		len--;
+	}
+}
+
+G2M_EXPORT char *argz_next(const char *argz, size_t argz_len,
+			   const char *entry)
+{
+	if (entry) {
+		if (entry < argz + argz_len)
+			entry = strchr(entry, '\0') + 1;
+		return entry >= argz + argz_len ? NULL : (char *)entry;
+	}
+	return argz_len > 0 ? (char *)argz : NULL;
+}
+
+G2M_EXPORT void argz_delete(char **argz, size_t *argz_len, char *entry)
+{
+	size_t entry_len;
+
+	if (!entry)
+		return;
+	entry_len = strlen(entry) + 1;
+	*argz_len -= entry_len;
+	memmove(entry, entry + entry_len,
+		*argz_len - (size_t)(entry - *argz));
+	if (*argz_len == 0) {
+		free(*argz);
+		*argz = NULL;
+	}
+}
+
+G2M_EXPORT int argz_insert(char **argz, size_t *argz_len, char *before,
+			   const char *entry)
+{
+	size_t entry_len, after_before, new_len;
+	char *p;
+
+	if (!before)
+		return argz_add(argz, argz_len, entry);
+	if (before < *argz || before >= *argz + *argz_len)
+		return EINVAL;
+	if (before > *argz)
+		while (before[-1])
+			before--;	/* start of the entry */
+	after_before = *argz_len - (size_t)(before - *argz);
+	entry_len = strlen(entry) + 1;
+	if (entry_len > (size_t)-1 - *argz_len)
+		return ENOMEM;
+	new_len = *argz_len + entry_len;
+	p = realloc(*argz, new_len);
+	if (!p)
+		return ENOMEM;
+	before = p + (before - *argz);
+	memmove(before + entry_len, before, after_before);
+	memmove(before, entry, entry_len);
+	*argz = p;
+	*argz_len = new_len;
+	return 0;
+}
+
+/* Append N bytes of S to the NUL-terminated buffer *BUF. */
+static int g2m_argz_buf_append(char **buf, size_t *len, const char *s, size_t n)
+{
+	char *p;
+
+	if (n > (size_t)-1 - *len - 1)
+		return ENOMEM;
+	p = realloc(*buf, *len + n + 1);
+	if (!p)
+		return ENOMEM;
+	memcpy(p + *len, s, n);
+	*len += n;
+	p[*len] = '\0';
+	*buf = p;
+	return 0;
+}
+
+G2M_EXPORT int argz_replace(char **argz, size_t *argz_len, const char *str,
+			    const char *with, unsigned int *replace_count)
+{
+	size_t str_len, with_len;
+	char *entry, *copy = NULL;
+	size_t copy_len = 0;
+	unsigned int replaced = 0;
+	int rc = 0;
+
+	if (!str || !*str)
+		return 0;
+	str_len = strlen(str);
+	with_len = strlen(with);
+
+	/* Match glibc: nothing is allocated when STR never occurs. */
+	for (entry = NULL; (entry = argz_next(*argz, *argz_len, entry)); )
+		if (strstr(entry, str))
+			break;
+	if (!entry)
+		return 0;
+
+	entry = NULL;
+	while ((entry = argz_next(*argz, *argz_len, entry))) {
+		char *out = NULL;
+		size_t out_len = 0;
+		const char *p = entry;
+		int had_match = 0;
+
+		for (;;) {
+			const char *m = strstr(p, str);
+
+			if (!m)
+				break;
+			had_match = 1;
+			rc = g2m_argz_buf_append(&out, &out_len, p,
+						(size_t)(m - p));
+			if (!rc)
+				rc = g2m_argz_buf_append(&out, &out_len, with,
+							with_len);
+			if (rc)
+				break;
+			p = m + str_len;
+		}
+		if (!rc)
+			rc = g2m_argz_buf_append(&out, &out_len, p,
+						strlen(p));
+		if (rc) {
+			free(out);
+			break;
+		}
+		if (had_match) {
+			rc = argz_add(&copy, &copy_len, out);
+			replaced++;
+		} else {
+			rc = argz_add(&copy, &copy_len, entry);
+		}
+		free(out);
+		if (rc)
+			break;
+	}
+
+	if (rc) {
+		free(copy);
+		return rc;
+	}
+	free(*argz);
+	*argz = copy;
+	*argz_len = copy_len;
+	if (replace_count)
+		*replace_count += replaced;
+	return 0;
+}
+
+/* ---- envz ------------------------------------------------------------ */
+
+#define G2M_ENVZ_SEP '='
+
+G2M_EXPORT char *envz_entry(const char *envz, size_t envz_len,
+			    const char *name)
+{
+	while (envz_len) {
+		const char *p = name;
+		const char *entry = envz;
+
+		while (envz_len && *p == *envz && *p && *p != G2M_ENVZ_SEP)
+			p++, envz++, envz_len--;
+		if ((*envz == '\0' || *envz == G2M_ENVZ_SEP)
+		    && (*p == '\0' || *p == G2M_ENVZ_SEP))
+			return (char *)entry;
+		while (envz_len && *envz)
+			envz++, envz_len--;
+		if (envz_len)
+			envz++, envz_len--;
+	}
+	return NULL;
+}
+
+G2M_EXPORT char *envz_get(const char *envz, size_t envz_len,
+			  const char *name)
+{
+	char *entry = envz_entry(envz, envz_len, name);
+
+	if (!entry)
+		return NULL;
+	while (*entry && *entry != G2M_ENVZ_SEP)
+		entry++;
+	return *entry ? entry + 1 : NULL;
+}
+
+G2M_EXPORT void envz_remove(char **envz, size_t *envz_len, const char *name)
+{
+	char *entry = envz_entry(*envz, *envz_len, name);
+
+	if (entry)
+		argz_delete(envz, envz_len, entry);
+}
+
+G2M_EXPORT int envz_add(char **envz, size_t *envz_len, const char *name,
+			const char *value)
+{
+	size_t name_len, value_len, old_len, added;
+	char *p;
+
+	envz_remove(envz, envz_len, name);
+	if (!value)
+		/* A "null" entry: envz_entry finds it, envz_get returns
+		 * NULL.  envz_merge can use it to mask another value. */
+		return argz_add(envz, envz_len, name);
+
+	name_len = strlen(name);
+	value_len = strlen(value);
+	old_len = *envz_len;
+	added = name_len + 1 + value_len + 1;
+	if (added > (size_t)-1 - old_len)
+		return ENOMEM;
+	p = realloc(*envz, old_len + added);
+	if (!p)
+		return ENOMEM;
+	memcpy(p + old_len, name, name_len);
+	p[old_len + name_len] = G2M_ENVZ_SEP;
+	memcpy(p + old_len + name_len + 1, value, value_len + 1);
+	*envz = p;
+	*envz_len = old_len + added;
+	return 0;
+}
+
+G2M_EXPORT int envz_merge(char **envz, size_t *envz_len, const char *envz2,
+			  size_t envz2_len, int override)
+{
+	int rc = 0;
+
+	while (envz2_len && !rc) {
+		char *old = envz_entry(*envz, *envz_len, envz2);
+		size_t l = strlen(envz2) + 1;
+
+		if (!old) {
+			rc = argz_append(envz, envz_len, envz2, l);
+		} else if (override) {
+			argz_delete(envz, envz_len, old);
+			rc = argz_append(envz, envz_len, envz2, l);
+		}
+		envz2 += l;
+		envz2_len -= l;
+	}
+	return rc;
+}
+
+G2M_EXPORT void envz_strip(char **envz, size_t *envz_len)
+{
+	char *entry = *envz;
+	size_t left = *envz_len;
+
+	while (left) {
+		size_t entry_len = strlen(entry) + 1;
+
+		left -= entry_len;
+		if (!strchr(entry, G2M_ENVZ_SEP))
+			memmove(entry, entry + entry_len, left);
+		else
+			entry += entry_len;
+	}
+	*envz_len = (size_t)(entry - *envz);
+}
+
+/* ---- __strdup -------------------------------------------------------- */
+
+G2M_EXPORT char *__strdup(const char *s)
+{
+	return strdup(s);
 }

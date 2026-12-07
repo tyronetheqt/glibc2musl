@@ -59,9 +59,64 @@ static int (*fgetfilecon_fn)(int, char **);
 static int (*fgetfilecon_raw_fn)(int, char **);
 static void (*freecon_fn)(char *);
 static int (*setfilecon_fn)(const char *, const char *);
+static int (*setfilecon_raw_fn)(const char *, const char *);
 static int (*lsetfilecon_fn)(const char *, const char *);
+static int (*lsetfilecon_raw_fn)(const char *, const char *);
+static int (*fsetfilecon_raw_fn)(int, const char *);
 static int (*setfscreatecon_fn)(const char *);
+static int (*setfscreatecon_raw_fn)(const char *);
 static int (*matchpathcon_fn)(const char *, mode_t, char **);
+static int (*getcon_fn)(char **);
+static int (*getcon_raw_fn)(char **);
+static int (*setcon_fn)(const char *);
+static int (*setcon_raw_fn)(const char *);
+static int (*getfscreatecon_raw_fn)(char **);
+static int (*getprevcon_fn)(char **);
+static int (*getprevcon_raw_fn)(char **);
+static int (*getpidcon_fn)(pid_t, char **);
+static int (*getpidcon_raw_fn)(pid_t, char **);
+static int (*getpeercon_fn)(int, char **);
+static int (*getpeercon_raw_fn)(int, char **);
+static int (*getseuserbyname_fn)(const char *, char **, char **);
+static int (*getseuser_fn)(const char *, const char *, char **, char **);
+static int (*get_default_context_fn)(const char *, const char *, char **);
+static int (*get_default_context_with_level_fn)(const char *, const char *,
+					       const char *, char **);
+static int (*get_default_context_with_role_fn)(const char *, const char *,
+					       char **);
+static int (*get_default_context_with_rolelevel_fn)(const char *,
+						    const char *,
+						    const char *,
+						    char **);
+static int (*get_ordered_context_list_fn)(const char *, const char *,
+					  char ***);
+static int (*get_ordered_context_list_with_level_fn)(const char *,
+						     const char *,
+						     const char *,
+						     char ***);
+static int (*get_default_type_fn)(const char *, char **);
+static int (*is_context_customizable_fn)(const char *);
+static void (*set_matchpathcon_flags_fn)(unsigned int);
+static int (*security_getenforce_fn)(void);
+static int (*security_check_context_fn)(const char *);
+static int (*security_compute_relabel_fn)(const char *, const char *,
+					  unsigned int, char **);
+static unsigned int (*string_to_security_class_fn)(const char *);
+static const char *(*security_class_to_string_fn)(unsigned int);
+static int (*security_get_boolean_active_fn)(const char *);
+static int (*security_get_boolean_names_fn)(char ***, int *);
+static int (*security_set_boolean_list_fn)(size_t, void *, int);
+static int (*selinux_trans_to_raw_context_fn)(const char *, char **);
+static int (*selinux_raw_to_trans_context_fn)(const char *, char **);
+static const char *(*selinux_boolean_sub_fn)(const char *);
+static int (*selinux_file_context_cmp_fn)(const char *, const char *);
+static const char *(*selinux_path_fn)(void);
+static const char *(*selinux_policy_root_fn)(void);
+static int (*selinux_set_policy_root_fn)(const char *);
+static const char *(*selinux_binary_policy_path_fn)(void);
+static const char *(*selinux_file_context_path_fn)(void);
+static const char *(*selinux_usersconf_path_fn)(void);
+static const char *(*selinux_netfilter_context_path_fn)(void);
 
 static int (*utempter_add_record_fn)(int, const char *);
 static int (*utempter_remove_record_fn)(int);
@@ -142,6 +197,223 @@ static void test_selinux(void)
 	CHECK(matchpathcon_fn("/tmp", S_IFDIR | 0755, &con) == -1);
 	CHECK(errno == ENOTSUP);
 	CHECK(con == NULL);
+
+	errno = 0;
+	CHECK(setfilecon_raw_fn && setfilecon_raw_fn("/tmp", "ctx") == -1);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	CHECK(lsetfilecon_raw_fn && lsetfilecon_raw_fn("/tmp", "ctx") == -1);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	CHECK(fsetfilecon_raw_fn && fsetfilecon_raw_fn(-1, "ctx") == -1);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	CHECK(setfscreatecon_raw_fn && setfscreatecon_raw_fn("ctx") == -1);
+	CHECK(errno == ENOTSUP);
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getcon_fn && getcon_fn(&con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getcon_raw_fn && getcon_raw_fn(&con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getfscreatecon_raw_fn && getfscreatecon_raw_fn(&con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+
+	errno = 0;
+	CHECK(setcon_fn && setcon_fn("ctx") == -1);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	CHECK(setcon_raw_fn && setcon_raw_fn("ctx") == -1);
+	CHECK(errno == ENOTSUP);
+
+	CHECK(security_getenforce_fn && security_getenforce_fn() == 0);
+	errno = 0;
+	CHECK(security_check_context_fn &&
+	      security_check_context_fn("ctx") == -1);
+	CHECK(errno == ENOTSUP);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(security_compute_relabel_fn &&
+	      security_compute_relabel_fn("scon", "tcon", 0, &con) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(con == NULL);
+	errno = 0;
+	CHECK(string_to_security_class_fn &&
+	      string_to_security_class_fn("file") == 0);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	CHECK(security_class_to_string_fn &&
+	      security_class_to_string_fn(0) == NULL);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	CHECK(security_get_boolean_active_fn &&
+	      security_get_boolean_active_fn("name") == -1);
+	CHECK(errno == ENOTSUP);
+
+	{
+		char **names = (char **)0x1;
+		int names_len = -1;
+
+		errno = 0;
+		CHECK(security_get_boolean_names_fn &&
+		      security_get_boolean_names_fn(&names, &names_len) == -1);
+		CHECK(errno == ENOTSUP);
+		CHECK(names == NULL);
+		CHECK(names_len == 0);
+	}
+	errno = 0;
+	CHECK(security_set_boolean_list_fn &&
+	      security_set_boolean_list_fn(0, NULL, 0) == -1);
+	CHECK(errno == ENOTSUP);
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(selinux_trans_to_raw_context_fn &&
+	      selinux_trans_to_raw_context_fn("trans", &con) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(selinux_raw_to_trans_context_fn &&
+	      selinux_raw_to_trans_context_fn("raw", &con) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(con == NULL);
+
+	errno = 0;
+	CHECK(selinux_boolean_sub_fn && selinux_boolean_sub_fn("name") == NULL);
+	CHECK(errno == ENOTSUP);
+
+	if (selinux_file_context_cmp_fn) {
+		CHECK(selinux_file_context_cmp_fn(NULL, NULL) == 0);
+		CHECK(selinux_file_context_cmp_fn("a", "a") == 0);
+		CHECK(selinux_file_context_cmp_fn("a", "b") < 0);
+		CHECK(selinux_file_context_cmp_fn("b", "a") > 0);
+		CHECK(selinux_file_context_cmp_fn(NULL, "a") < 0);
+		CHECK(selinux_file_context_cmp_fn("a", NULL) > 0);
+	}
+
+	CHECK(selinux_path_fn && selinux_path_fn() == NULL);
+	CHECK(selinux_policy_root_fn && selinux_policy_root_fn() == NULL);
+	CHECK(selinux_binary_policy_path_fn &&
+	      selinux_binary_policy_path_fn() == NULL);
+	CHECK(selinux_file_context_path_fn &&
+	      selinux_file_context_path_fn() == NULL);
+	CHECK(selinux_usersconf_path_fn && selinux_usersconf_path_fn() == NULL);
+	CHECK(selinux_netfilter_context_path_fn &&
+	      selinux_netfilter_context_path_fn() == NULL);
+	errno = 0;
+	CHECK(selinux_set_policy_root_fn &&
+	      selinux_set_policy_root_fn("/tmp") == -1);
+	CHECK(errno == ENOTSUP);
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getprevcon_fn && getprevcon_fn(&con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getprevcon_raw_fn && getprevcon_raw_fn(&con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getpidcon_fn && getpidcon_fn(getpid(), &con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getpidcon_raw_fn && getpidcon_raw_fn(getpid(), &con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getpeercon_fn && getpeercon_fn(-1, &con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+
+	{
+		char *seuser = (char *)0x1;
+		char *level = (char *)0x1;
+
+		errno = 0;
+		CHECK(getseuserbyname_fn &&
+		      getseuserbyname_fn("root", &seuser, &level) == -1);
+		CHECK(errno == ENOTSUP);
+		CHECK(seuser == NULL);
+		CHECK(level == NULL);
+
+		seuser = (char *)0x1;
+		level = (char *)0x1;
+		errno = 0;
+		CHECK(getseuser_fn &&
+		      getseuser_fn("root", "sshd", &seuser, &level) == -1);
+		CHECK(errno == ENOTSUP);
+		CHECK(seuser == NULL);
+		CHECK(level == NULL);
+	}
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(get_default_context_fn &&
+	      get_default_context_fn("root", "role", &con) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(get_default_context_with_level_fn &&
+	      get_default_context_with_level_fn("root", "s0", "role", &con) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(get_default_context_with_role_fn &&
+	      get_default_context_with_role_fn("root", "role", &con) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(con == NULL);
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(get_default_context_with_rolelevel_fn &&
+	      get_default_context_with_rolelevel_fn("root", "role", "s0", &con) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(con == NULL);
+
+	{
+		char **list = (char **)0x1;
+		errno = 0;
+		CHECK(get_ordered_context_list_fn &&
+		      get_ordered_context_list_fn("root", NULL, &list) == -1);
+		CHECK(errno == ENOTSUP);
+		CHECK(list == NULL);
+		list = (char **)0x1;
+		errno = 0;
+		CHECK(get_ordered_context_list_with_level_fn &&
+		      get_ordered_context_list_with_level_fn("root", "s0", NULL,
+							     &list) == -1);
+		CHECK(errno == ENOTSUP);
+		CHECK(list == NULL);
+	}
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(get_default_type_fn && get_default_type_fn("role", &con) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(con == NULL);
+
+	errno = 0;
+	CHECK(is_context_customizable_fn &&
+	      is_context_customizable_fn("ctx") == -1);
+	CHECK(errno == ENOTSUP);
+	if (set_matchpathcon_flags_fn)
+		set_matchpathcon_flags_fn(0);
 
 	printf("selinux: disabled, label queries fail with ENODATA, setters ENOTSUP\n");
 }
@@ -279,9 +551,76 @@ int main(void)
 		LOAD(selinux, "fgetfilecon_raw", fgetfilecon_raw_fn);
 		LOAD(selinux, "freecon", freecon_fn);
 		LOAD(selinux, "setfilecon", setfilecon_fn);
+		LOAD(selinux, "setfilecon_raw", setfilecon_raw_fn);
 		LOAD(selinux, "lsetfilecon", lsetfilecon_fn);
+		LOAD(selinux, "lsetfilecon_raw", lsetfilecon_raw_fn);
+		LOAD(selinux, "fsetfilecon_raw", fsetfilecon_raw_fn);
 		LOAD(selinux, "setfscreatecon", setfscreatecon_fn);
+		LOAD(selinux, "setfscreatecon_raw", setfscreatecon_raw_fn);
+		LOAD(selinux, "getfscreatecon_raw", getfscreatecon_raw_fn);
 		LOAD(selinux, "matchpathcon", matchpathcon_fn);
+		LOAD(selinux, "getcon", getcon_fn);
+		LOAD(selinux, "getcon_raw", getcon_raw_fn);
+		LOAD(selinux, "setcon", setcon_fn);
+		LOAD(selinux, "setcon_raw", setcon_raw_fn);
+		LOAD(selinux, "security_getenforce", security_getenforce_fn);
+		LOAD(selinux, "security_check_context",
+		     security_check_context_fn);
+		LOAD(selinux, "security_compute_relabel",
+		     security_compute_relabel_fn);
+		LOAD(selinux, "string_to_security_class",
+		     string_to_security_class_fn);
+		LOAD(selinux, "security_class_to_string",
+		     security_class_to_string_fn);
+		LOAD(selinux, "security_get_boolean_active",
+		     security_get_boolean_active_fn);
+		LOAD(selinux, "security_get_boolean_names",
+		     security_get_boolean_names_fn);
+		LOAD(selinux, "security_set_boolean_list",
+		     security_set_boolean_list_fn);
+		LOAD(selinux, "selinux_trans_to_raw_context",
+		     selinux_trans_to_raw_context_fn);
+		LOAD(selinux, "selinux_raw_to_trans_context",
+		     selinux_raw_to_trans_context_fn);
+		LOAD(selinux, "selinux_boolean_sub", selinux_boolean_sub_fn);
+		LOAD(selinux, "selinux_file_context_cmp",
+		     selinux_file_context_cmp_fn);
+		LOAD(selinux, "selinux_path", selinux_path_fn);
+		LOAD(selinux, "selinux_policy_root", selinux_policy_root_fn);
+		LOAD(selinux, "selinux_set_policy_root",
+		     selinux_set_policy_root_fn);
+		LOAD(selinux, "selinux_binary_policy_path",
+		     selinux_binary_policy_path_fn);
+		LOAD(selinux, "selinux_file_context_path",
+		     selinux_file_context_path_fn);
+		LOAD(selinux, "selinux_usersconf_path",
+		     selinux_usersconf_path_fn);
+		LOAD(selinux, "selinux_netfilter_context_path",
+		     selinux_netfilter_context_path_fn);
+		LOAD(selinux, "getprevcon", getprevcon_fn);
+		LOAD(selinux, "getprevcon_raw", getprevcon_raw_fn);
+		LOAD(selinux, "getpidcon", getpidcon_fn);
+		LOAD(selinux, "getpidcon_raw", getpidcon_raw_fn);
+		LOAD(selinux, "getpeercon", getpeercon_fn);
+		LOAD(selinux, "getpeercon_raw", getpeercon_raw_fn);
+		LOAD(selinux, "getseuserbyname", getseuserbyname_fn);
+		LOAD(selinux, "getseuser", getseuser_fn);
+		LOAD(selinux, "get_default_context", get_default_context_fn);
+		LOAD(selinux, "get_default_context_with_level",
+		     get_default_context_with_level_fn);
+		LOAD(selinux, "get_default_context_with_role",
+		     get_default_context_with_role_fn);
+		LOAD(selinux, "get_default_context_with_rolelevel",
+		     get_default_context_with_rolelevel_fn);
+		LOAD(selinux, "get_ordered_context_list",
+		     get_ordered_context_list_fn);
+		LOAD(selinux, "get_ordered_context_list_with_level",
+		     get_ordered_context_list_with_level_fn);
+		LOAD(selinux, "get_default_type", get_default_type_fn);
+		LOAD(selinux, "is_context_customizable",
+		     is_context_customizable_fn);
+		LOAD(selinux, "set_matchpathcon_flags",
+		     set_matchpathcon_flags_fn);
 		test_selinux();
 	}
 	if (utempter) {

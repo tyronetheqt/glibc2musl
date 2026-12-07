@@ -6,6 +6,25 @@
 > trees in `vendor/` and the shim in `src/`; it does not promise that any
 > particular glibc program will run.
 
+## Compatibility policy
+
+**Policy set by the project owner: never patch or fork musl.** All glibc
+compatibility in this project must be delivered as one of:
+
+- a shim in `src/lib`, including caller-classified wrappers and
+  glibc-layout object interpreters;
+- `LD_PRELOAD` interposition;
+- hooking a function that musl itself exports;
+- a companion DSO built against musl (for example `libmvec.so.1`).
+
+Changing musl's loader source, patching `vendor/musl-1.2.6/ldso/dynlink.c`,
+shipping a custom musl loader, or changing how the loader calls
+`.init_array` entries is **outside project policy**. Loader analysis is kept
+in this document as reference only and marked *research-only*. Where the
+analysis says "the fix must be in the loader", read it as "this cannot be
+fixed within project policy"; the supported answer for such a program is the
+real-glibc runtime described in [DESIGN.md](DESIGN.md).
+
 ## 1. Scope, baselines and method
 
 ### 1.1 Baselines
@@ -54,6 +73,11 @@ There are only four honest answers:
 | **Musl-native DSO** | Rebuild the functionality against musl instead of loading glibc's DSO. |
 | **Real-glibc runtime** | Use the supported Bubblewrap launcher path in [DESIGN.md](DESIGN.md). |
 
+Under the current policy, "change the musl loader" is not a fifth option:
+work that would require it is marked *research-only* instead. Shims,
+preloads and hooks on musl-exported functions are the only implementable
+answers.
+
 Copying glibc source is allowed by the licenses (Section 3), but copying it
 does not remove the ownership problem. A second complete `FILE` or pthread
 implementation in the same process creates two worlds that corrupt each
@@ -65,13 +89,13 @@ other when a pointer crosses.
 |---|---|---|---|---|
 | stdio/FILE | call-level `_IO_*` wrappers | bridge now, call-level only; never layout | S / XL | low / high |
 | pthreads/locks | attrs, clock waits, cancellation bits | bridge attrs now; object layer later | S / L | low / high |
-| TLS/TCB | none | never as preload; loader-level later | L | high |
+| TLS/TCB | none | never as preload; loader-level work is out of policy | L | high |
 | locale | ctype pointers | bridge more fields; never full archive | S / M / XL | low / medium |
 | regex | POSIX + GNU handle bridge | extend now; port glibc engine later | M / L | medium |
 | NSS/resolver | res_n* forwards, ignores state | bridge state and nsswitch now | M | medium |
 | iconv/gconv | none | bridge common set; musl-native gconv later | S / XL | low / high |
 | malloc internals | `__libc_*` and hooks | introspection now; never replace allocator | S / L | low / high |
-| loader | stub that re-execs musl | reimplement in musl loader now | M | high |
+| loader | stub that re-execs musl | research only (out of policy); wrappers where hookable | M | high |
 | dlopen/namespaces | `_dl_find_object` only | bridge wrappers; never fake namespaces | S / XL | low / high |
 | ucontext | glibc-derived implementation | bridge now; add CET coverage | S | medium |
 | math | `_Float128` ABI bridge, 10 libmvec symbols | keep ABI bridge; musl-native libmvec | M / L | medium |
@@ -236,8 +260,8 @@ That is loader/TLS reimplementation territory.
 **Licensing.** Ported glibc TLS pieces are LGPL-2.1-or-later; musl patches
 are MIT and compatible with GPL-3.
 
-**Decision.** **Never as a preload-only bridge.** **Bridge later** at
-loader level after versioning/IFUNC. Use the **real-glibc runtime** now,
+**Decision.** **Never as a preload-only bridge.** Loader-level changes are
+*research-only* and out of policy. Use the **real-glibc runtime** now,
 especially for `libgomp`-style initial-exec TLS.
 
 ### 2.4 locale
@@ -453,10 +477,11 @@ risk.
 bridge** for wholesale allocator replacement. Use the **real-glibc
 runtime** for programs that parse `malloc_info` or depend on `mcheck`.
 
-### 2.9 loader (symbol versioning, IFUNC/IRELATIVE, link_map/r_debug)
+### 2.9 loader (symbol versioning, IFUNC/IRELATIVE, link_map/r_debug) -- research-only
 
-This is the highest-leverage subsystem and the one where call-level bridging
-does not exist.
+This is the subsystem where call-level bridging does not exist. It is kept
+here as reference: under the current policy, none of the loader changes
+below may be implemented.
 
 **Surface.** Symbol versions, IFUNC symbols, `R_X86_64_IRELATIVE`
 relocations, `link_map`, `_r_debug`, `DT_DEBUG`, TLS module IDs and the DTV.
@@ -509,21 +534,36 @@ IFUNC/IRELATIVE is required for essentially every real glibc math or libc
 DSO. `_r_debug` must be the live object, and `link_map` must contain the
 public prefix for every loaded object.
 
-**Bridge or reimplement?** No preload can fix this. Symbol lookup and
-relocation happen before the shim's constructors run. The fix must be in the
-loader: patch musl's `ldso/dynlink.c` or ship a custom loader. This is the
-central engineering conclusion of this document.
+**Bridge or reimplement?** No preload can fix this: symbol lookup and
+relocation happen before the shim's constructors run. The only technical fix
+is in the loader (patching musl's `ldso/dynlink.c` or shipping a custom
+loader), which is *out of policy*. The IRELATIVE prototype kept in
+[src/loader/irelative/](../src/loader/irelative/) is research-only and not
+integrated. For programs that need versioned binding, IFUNC/IRELATIVE or a
+live `_r_debug`, the supported answer is the **real-glibc runtime**; wrappers
+that only consume public data (`dlinfo`, `dladdr1`) remain in scope.
 
-**Size and risk.** Version tables and matching: roughly 300-600 lines.
-IFUNC/IRELATIVE: roughly 50-100. `_r_debug`/`link_map` population: roughly
-100-200. Risk is high because loader mistakes are process-fatal.
+**Size and risk (research estimate).** Version tables and matching: roughly
+300-600 lines. IFUNC/IRELATIVE: roughly 50-100. `_r_debug`/`link_map`
+population: roughly 100-200. Risk is high because loader mistakes are
+process-fatal. These figures describe a hypothetical custom loader, not
+planned work.
 
 **Licensing.** musl is MIT, so patches are compatible with GPL-3.0-or-later.
 glibc is used as a behavioral reference; if code is adapted, LGPL 2.1
 section 3 applies.
 
-**Decision.** **Reimplement now in the musl loader.** This is the first
-ranked step in Section 4. Keep the **real-glibc runtime** as the fallback.
+**Decision.** **Research only (out of policy).** Keep the source analysis as
+reference. Use the **real-glibc runtime** for programs that need it.
+
+**Init-array arguments (research note).** glibc calls each `.init_array`
+entry as a function taking `(argc, argv, envp)`, even though the ELF ABI
+declares no arguments; musl calls them with no arguments. Rust 1.63 is a
+concrete case: its runtime expected the glibc-passed values and gets none on
+musl. A preloaded shim cannot generally fix this: the loader calls the DSO's
+init function directly and there is no interposable symbol at that boundary.
+Aligning musl would be a loader change (out of policy); the practical answers
+are a toolchain/application fix or the real-glibc runtime.
 
 ### 2.10 dlopen/namespaces
 
@@ -556,9 +596,11 @@ symbols still collide through dependencies and global objects.
 
 **Licensing.** LGPL-2.1-or-later for adapted glibc code; musl patches MIT.
 
-**Decision.** **Bridge now** for `dlinfo`/`dladdr1` and version-checked
-`dlvsym`. **Never as a bridge** for true namespaces or audit. Use the
-**real-glibc runtime** for plugin isolation.
+**Decision.** **Bridge now** for `dlinfo`/`dladdr1`. `dlvsym` can only be
+best-effort default-version lookup without loader support; true version
+selection is *research-only* and out of policy. **Never as a bridge** for
+true namespaces or audit. Use the **real-glibc runtime** for plugin
+isolation.
 
 ### 2.11 ucontext
 
@@ -673,98 +715,20 @@ This is a provenance rule, not legal advice.
 - Do not mix glibc and musl shared objects in one process merely because
   their licenses are compatible. The ABI analysis above is the constraint.
 
-## 4. Ranked next three steps
+## 4. Ranked next steps
 
 Ranking criterion: how many real glibc binaries stop failing at load time or
-in ordinary threading use, per unit of risk. The loader ranks first because
-every DSO passes through it, and the measured IRELATIVE counts show the
-current failure is not hypothetical.
+in ordinary use, per unit of risk. Under the owner's policy only work
+deliverable by shims, `LD_PRELOAD` or hooks on musl-exported functions is
+ranked. Loader-source work is research only and appears in Section 4.2.
 
-### Step 1 (loader-level): version-aware lookup, IFUNC/IRELATIVE, live `_r_debug`
+### 4.1 Ranked within-policy steps
 
-**Why first.** musl ignores symbol versions, rejects `STT_GNU_IFUNC`, and
-has no IRELATIVE case. Real glibc `libc`, `libm` and `libmvec` contain 46,
-27 and 104 IRELATIVE relocations respectively. No shim change can fix this
-because it happens before the shim initializes.
+#### Step 1 (locks): glibc-layout pthread object interpreter
 
-**Work items.**
-
-1. Patch `vendor/musl-1.2.6/ldso/dynlink.c` (or a build-dir copy) to parse
-   `DT_VERSYM`, `DT_VERDEF`, `DT_VERNEED`, `DT_VERDEFNUM` and
-   `DT_VERNEEDNUM`, and to match requested versions in `find_sym2`. Keep
-   the existing behavior for unversioned objects. Expose the version tables
-   to the shim (glibc-compatible `link_map` tail fields or a private musl
-   API) so `dlvsym` can name a version.
-2. Handle `STT_GNU_IFUNC` in symbol lookup and `R_X86_64_IRELATIVE` in the
-   relocation switch. Cache the resolved value so the resolver runs once.
-3. Export the live `_r_debug` object (currently internal `struct debug`),
-   keep `DT_DEBUG` pointing at it, and ensure the `struct dso` prefix is a
-   valid `link_map`.
-
-**Acceptance criteria.**
-
-- New `tests/loader_version.c` plus a fixture DSO with a version script
-  defining `g2m_versioned@G2M_1.0` and `g2m_versioned@G2M_2.0`:
-  `dlvsym(handle, "g2m_versioned", "G2M_1.0")` returns the 1.0
-  implementation, `dlsym` returns the default 2.0 implementation, and
-  `dlvsym(handle, "g2m_versioned", "G2M_9.9")` returns NULL with a
-  non-empty `dlerror()`.
-- New `tests/loader_ifunc.c` plus a fixture DSO with an IFUNC symbol and an
-  IRELATIVE relocation: the resolver counter is exactly 1 after `dlsym`,
-  a direct call, and a second `dlopen`/`dlclose` cycle; the returned values
-  are correct.
-- New `tests/r_debug.c`: `_r_debug.r_version >= 1`, `r_brk != 0`,
-  `r_state == RT_CONSISTENT`, the `r_map` chain matches `dl_iterate_phdr`
-  by address and name for every object, and the main executable's
-  `DT_DEBUG` value equals `&_r_debug`.
-- All of the above run through `make check-shim` with
-  `G2M_GLIBC_SYSROOT` set, and the existing suite still passes.
-
-**Does not prove.** Namespaces, auditing, TLS surplus or general glibc DSO
-loading.
-
-### Step 2 (loader/TLS): static TLS interop and TCB guard rails
-
-**Why second.** Once a DSO can be relocated, the next common failure is
-initial-exec TLS. glibc reserves a static TLS surplus (`elf/dl-tls.c`) and
-assigns module offsets before `dlopen`; musl's `static_tls_cnt` is fixed at
-startup (`ldso/dynlink.c:2022`), so a late initial-exec DSO is rejected at
-`:456-460`. The TCB layout mismatch is separate and cannot be fixed by
-surplus.
-
-**Work items.**
-
-1. Reserve configurable static TLS surplus for late-loaded DSOs, with a
-   documented default and an environment override for tests.
-2. Add a native layout guard test that pins the TCB offsets this project
-   depends on.
-3. Audit `__tls_get_addr`/DTV interop between a glibc-built DSO and musl's
-   DTV.
-
-**Acceptance criteria.**
-
-- New `tests/tls_ie.c` plus a fixture DSO declaring
-  `__thread int value __attribute__((tls_model("initial-exec")))`; four
-  threads dlopen the DSO, set and re-read the value, and see per-thread
-  values. No "initial-exec TLS resolves to dynamic definition" error.
-- New `tests/tls_dynamic.c` loads enough DSOs to force DTV growth and
-  verifies values across four threads.
-- New native `tests/tcb_layout.c` asserts `offsetof(struct pthread, dtv) ==
-  0x08`, `offsetof(struct pthread, sysinfo) == 0x20`,
-  `offsetof(struct pthread, canary) == 0x28` and
-  `offsetof(struct pthread, self) == 0x00`, and documents that glibc's
-  `self` is at 0x10. It fails the build if musl's layout changes.
-- `make check-shim` and `make check-native` pass.
-
-**Does not prove.** Code that dereferences `%fs:0x10` as glibc's
-`struct pthread *` still fails; that remains a documented limit and a
-candidate for a hybrid-TCB design, not this step.
-
-### Step 3 (locks): glibc-layout pthread object interpreter
-
-**Why third.** Lock objects are ubiquitous in glibc DSOs, but they can be
-partially avoided by ensuring mutexes are created by musl. The class of
-failure is severe (deadlock) but the bridge is testable.
+**Why first.** Lock objects are ubiquitous in glibc DSOs, and the failure
+mode is severe (deadlock or lost wakeups), but the fix is caller-classified
+interposition and is testable without touching musl.
 
 **Work items.**
 
@@ -792,6 +756,83 @@ failure is severe (deadlock) but the bridge is testable.
 **Does not prove.** Process-shared locks across glibc and musl processes,
 robust mutex ownership recovery, or arbitrary condition-variable clock
 semantics. Those remain real-glibc-runtime cases.
+
+#### Step 2 (resolver): honor caller `res_state` and `nsswitch.conf`
+
+**Why second.** Resolver state is a real object-level bridge: the caller owns
+a 568-byte glibc-layout `struct __res_state` and expects its options to take
+effect. musl ignores it today.
+
+**Work items.**
+
+1. Parse `/etc/resolv.conf` and caller updates into a glibc-layout state
+   object, then send queries using that state (musl's `__res_msend_rc` is
+   hidden, so the shim needs its own loop or a hookable export).
+2. Parse `nsswitch.conf` and dispatch to musl's files/DNS backends.
+3. Keep `res_n*` forwarding as the fallback for state the shim cannot honor.
+
+**Acceptance criteria.**
+
+- New `tests/res_state.c`: setting `_res.options`, `nsaddr_list`,
+  `retrans` and `retry` in a glibc-layout state changes the behavior of a
+  subsequent `res_nquery` against a local test server.
+- New `tests/nsswitch.c`: a `hosts:` line with `files` before `dns`
+  resolves from `/etc/hosts` without a network query; reversing the order
+  queries DNS first.
+- `make check-shim` passes.
+
+**Does not prove.** Loading glibc NSS modules or reproducing every resolver
+option. Those are real-glibc-runtime cases.
+
+#### Step 3 (companion DSOs and init hooks): extend what a preload can provide
+
+**Why third.** It is the place to settle which remaining gaps are reachable
+without loader changes, and to record the ones that are not.
+
+**Work items.**
+
+1. Keep companion DSOs musl-native: `libmvec.so.1` already exists; identify
+   other glibc library names that can be satisfied by musl-built code
+   instead of glibc's DSO.
+2. Evaluate preload-based init hooks: whether interposing a musl-exported
+   entry point (`__libc_start_main`, `__libc_start_init`) can supply
+   `argc`/`argv`/`envp` to `.init_array` callbacks without patching the
+   loader.
+3. Record negative results explicitly instead of leaving them as maybes.
+
+**Acceptance criteria.**
+
+- A written feasibility note in this document or `docs/` for each candidate
+  hook, with a test if it works and an explicit "not fixable by preload" if
+  it does not.
+- The Rust 1.63 `.init_array` argument mismatch is the reference negative
+  case (Section 2.9): glibc passes `argc`/`argv`/`envp`, musl passes none,
+  and no interposable symbol sits at that call boundary.
+
+**Does not prove.** That every glibc DSO can be replaced by a companion DSO.
+
+### 4.2 Research notes (out of policy)
+
+None of this is planned work. It is retained so the boundary of what shims
+can do stays documented; the source analysis is in Sections 2.3 and 2.9.
+
+- **Version-aware lookup, IFUNC/IRELATIVE, live `_r_debug`.** A patched musl
+  could parse `DT_VERDEF`/`DT_VERNEED`, match requested versions in
+  `find_sym2`, accept `STT_GNU_IFUNC`, handle `R_X86_64_IRELATIVE`, and export
+  the live `_r_debug`. The IRELATIVE prototype in
+  [src/loader/irelative/](../src/loader/irelative/) demonstrates the
+  relocation change only; it is not integrated. Would-be acceptance
+  criteria: `dlvsym` selects `G2M_1.0` versus the default `G2M_2.0`, a
+  resolver runs exactly once, and `_r_debug` matches `DT_DEBUG` for every
+  object.
+- **Static TLS surplus and TCB guard rails.** Reserving static TLS surplus
+  for late initial-exec DSOs and pinning the TCB offsets are loader/TLS
+  changes; a preload cannot change `%fs:` accesses. TCB layout guards that
+  only assert current offsets remain within policy.
+- **Init-array arguments.** glibc passes `argc`/`argv`/`envp` to
+  `.init_array` callbacks; musl passes none. Aligning musl is a loader change
+  and is out of policy; a preload cannot generally fix it (see Section 2.9,
+  Rust 1.63).
 
 ## 5. Test strategy and evidence levels
 

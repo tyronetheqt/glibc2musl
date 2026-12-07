@@ -211,6 +211,19 @@ int main(int argc, char **argv)
 		if (first_arg >= argc) { usage(stderr, argv[0]); return 1; }
 		prog = argv[first_arg];
 		args_start = first_arg + 1;
+		/* Record the real program for the /proc/self/exe
+		 * compatibility hook: after the re-exec the kernel reports
+		 * musl's loader.  AT_SECURE was rejected above, so the
+		 * environment is not privileged here. */
+		{
+			char *real = realpath(prog, NULL);
+			if (real) {
+				setenv("G2M_EXEC_PATH", real, 1);
+				free(real);
+			} else {
+				setenv("G2M_EXEC_PATH", prog, 1);
+			}
+		}
 	} else {
 		/* Interpreter mode: argv[0] is the program as the kernel saw it. */
 		prog = read_exe_path();
@@ -221,6 +234,8 @@ int main(int argc, char **argv)
 		user_argv0 = argv[0];
 		first_arg = 0;
 		args_start = 1;
+		/* PROG is already the resolved real path. */
+		setenv("G2M_EXEC_PATH", prog, 1);
 	}
 
 	/* The shim directory must win over everything the app brings. */

@@ -1,0 +1,1056 @@
+/*
+ * posix_spawn compatibility for glibc-layout callers.
+ *
+ * glibc's x86-64 posix_spawn_file_actions_t is an 80-byte object:
+ *
+ *	int __allocated;                  offset 0
+ *	int __used;                       offset 4
+ *	struct __spawn_action *__actions; offset 8
+ *	int __pad[16];                    offset 16
+ *
+ * musl's object is the same size but offset 8 is the head of a private
+ * fdop list.  Any musl file-actions entry point called with a glibc
+ * object would therefore reinterpret the glibc action pointer as a fdop
+ * list.  This file owns every file-actions entry point and keeps the
+ * glibc layout; musl objects are only ever created and consumed
+ * internally, through the real musl functions resolved with
+ * dlsym(RTLD_NEXT).
+ *
+ * posix_spawn/posix_spawnp replay the action log into a temporary musl
+ * file-actions object for the actions musl understands.  closefrom and
+ * tcsetpgrp have no musl equivalent, so those (and only those) fall back
+ * to a fork-based executor: the child applies every action in insertion
+ * order with raw syscalls, preserving the exec-error pipe, and the
+ * parent reports the exec errno instead of a false success.
+ */
+#include "g2m.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sched.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef O_LARGEFILE
+#define O_LARGEFILE 0
+#endif
+
+/* glibc's POSIX_SPAWN_SETCGROUP (__USE_GNU); musl has no equivalent. */
+#define G2M_SPAWN_SETCGROUP 0x100
+
+#define G2M_FA_BYTES 80
+#define G2M_ACTION_GROW 8
+#define G2M_ACTION_MAX 1000000
+
+/* Same order as glibc's __spawn_action tags. */
+enum g2m_spawn_tag {
+	G2M_SPAWN_CLOSE = 0,
+	G2M_SPAWN_DUP2,
+	G2M_SPAWN_OPEN,
+	G2M_SPAWN_CHDIR,
+	G2M_SPAWN_FCHDIR,
+	G2M_SPAWN_CLOSEFROM,
+	G2M_SPAWN_TCSETPGRP
+};
+
+struct g2m_spawn_action {
+	int tag;
+	union {
+		struct { int fd; } close_action;
+		struct { int fd; int newfd; } dup2_action;
+		struct {
+			int fd;
+			char *path;
+			int oflag;
+			mode_t mode;
+		} open_action;
+		struct { char *path; } chdir_action;
+		struct { int fd; } fchdir_action;
+		struct { int from; } closefrom_action;
+		struct { int fd; } setpgrp_action;
+	} action;
+};
+
+/* The glibc layout.  may_alias keeps -O2 from assuming the caller's
+ * object has musl's (incompatible) type. */
+typedef struct {
+	int allocated;
+	int used;
+	struct g2m_spawn_action *actions;
+	int pad[16];
+} __attribute__((may_alias)) g2m_fa;
+
+_Static_assert(sizeof(g2m_fa) == G2M_FA_BYTES, "glibc file-actions size");
+_Static_assert(offsetof(g2m_fa, allocated) == 0, "glibc __allocated offset");
+_Static_assert(offsetof(g2m_fa, used) == 4, "glibc __used offset");
+_Static_assert(offsetof(g2m_fa, actions) == 8, "glibc __actions offset");
+
+static g2m_fa *g2m_fa_of(posix_spawn_file_actions_t *fa)
+{
+	return (g2m_fa *)(void *)fa;
+}
+
+static const g2m_fa *g2m_fa_cof(const posix_spawn_file_actions_t *fa)
+{
+	return (const g2m_fa *)(const void *)fa;
+}
+
+/* ---- real musl entry points ----------------------------------------- */
+
+typedef int (*g2m_spawn_fn)(pid_t *, const char *,
+			    const posix_spawn_file_actions_t *,
+			    const posix_spawnattr_t *, char *const[],
+			    char *const[]);
+typedef int (*g2m_fa_init_fn)(posix_spawn_file_actions_t *);
+typedef int (*g2m_fa_destroy_fn)(posix_spawn_file_actions_t *);
+typedef int (*g2m_addopen_fn)(posix_spawn_file_actions_t *, int,
+			     const char *, int, mode_t);
+typedef int (*g2m_addclose_fn)(posix_spawn_file_actions_t *, int);
+typedef int (*g2m_adddup2_fn)(posix_spawn_file_actions_t *, int, int);
+typedef int (*g2m_addchdir_fn)(posix_spawn_file_actions_t *, const char *);
+typedef int (*g2m_addfchdir_fn)(posix_spawn_file_actions_t *, int);
+
+static void *g2m_sym_spawn;
+static void *g2m_sym_fa_init;
+static void *g2m_sym_fa_destroy;
+static void *g2m_sym_addopen;
+static void *g2m_sym_addclose;
+static void *g2m_sym_adddup2;
+static void *g2m_sym_addchdir;
+static void *g2m_sym_addfchdir;
+
+/*
+ * RTLD_NEXT skips this shim, so these are musl's implementations, never
+ * the interposing definitions below.  Pointer stores are idempotent and
+ * a resolved slot is never cleared, so concurrent first calls are safe.
+ */
+static void *g2m_next_sym(void *volatile *slot, const char *name)
+{
+	void *p = *slot;
+
+	if (!p) {
+		p = dlsym(RTLD_NEXT, name);
+		*slot = p;
+	}
+	return p;
+}
+
+/* ---- file actions --------------------------------------------------- */
+
+static int g2m_valid_fd(int fd)
+{
+	long maxfd;
+
+	if (fd < 0)
+		return 0;
+	maxfd = sysconf(_SC_OPEN_MAX);
+	return maxfd < 0 || fd < maxfd;
+}
+
+static int g2m_fa_check(const g2m_fa *fa)
+{
+	if (!fa)
+		return EINVAL;
+	if (fa->allocated < 0 || fa->used < 0 || fa->used > fa->allocated)
+		return EINVAL;
+	if (fa->used > G2M_ACTION_MAX)
+		return EINVAL;
+	if (fa->used > 0 && !fa->actions)
+		return EINVAL;
+	return 0;
+}
+
+static int g2m_fa_reserve(g2m_fa *fa)
+{
+	struct g2m_spawn_action *p;
+	int n;
+
+	if (fa->used < fa->allocated)
+		return 0;
+	if (fa->allocated > INT_MAX - G2M_ACTION_GROW)
+		return ENOMEM;
+	n = fa->allocated + G2M_ACTION_GROW;
+	p = realloc(fa->actions, (size_t)n * sizeof *p);
+	if (!p)
+		return ENOMEM;
+	fa->actions = p;
+	fa->allocated = n;
+	return 0;
+}
+
+G2M_EXPORT int posix_spawn_file_actions_init(posix_spawn_file_actions_t *fa)
+{
+	if (!fa)
+		return EINVAL;
+	memset(fa, 0, G2M_FA_BYTES);
+	return 0;
+}
+
+G2M_EXPORT int
+posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *fa)
+{
+	g2m_fa *f = g2m_fa_of(fa);
+	int i, r;
+
+	r = g2m_fa_check(f);
+	if (r)
+		return r;
+	for (i = 0; i < f->used; i++) {
+		struct g2m_spawn_action *a = &f->actions[i];
+
+		switch (a->tag) {
+		case G2M_SPAWN_OPEN:
+			free(a->action.open_action.path);
+			break;
+		case G2M_SPAWN_CHDIR:
+			free(a->action.chdir_action.path);
+			break;
+		default:
+			break;
+		}
+	}
+	free(f->actions);
+	return 0;
+}
+
+G2M_EXPORT int
+posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *restrict fa,
+				int fd, const char *restrict path, int oflag,
+				mode_t mode)
+{
+	g2m_fa *f = g2m_fa_of(fa);
+	struct g2m_spawn_action *a;
+	char *copy;
+	int r;
+
+	if (!g2m_valid_fd(fd))
+		return EBADF;
+	if (!path)
+		return EINVAL;
+	r = g2m_fa_check(f);
+	if (r)
+		return r;
+	copy = strdup(path);
+	if (!copy)
+		return ENOMEM;
+	r = g2m_fa_reserve(f);
+	if (r) {
+		free(copy);
+		return r;
+	}
+	a = &f->actions[f->used];
+	memset(a, 0, sizeof *a);
+	a->tag = G2M_SPAWN_OPEN;
+	a->action.open_action.fd = fd;
+	a->action.open_action.path = copy;
+	a->action.open_action.oflag = oflag;
+	a->action.open_action.mode = mode;
+	f->used++;
+	return 0;
+}
+
+G2M_EXPORT int
+posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *fa, int fd)
+{
+	g2m_fa *f = g2m_fa_of(fa);
+	struct g2m_spawn_action *a;
+	int r;
+
+	if (!g2m_valid_fd(fd))
+		return EBADF;
+	r = g2m_fa_check(f);
+	if (r)
+		return r;
+	r = g2m_fa_reserve(f);
+	if (r)
+		return r;
+	a = &f->actions[f->used];
+	memset(a, 0, sizeof *a);
+	a->tag = G2M_SPAWN_CLOSE;
+	a->action.close_action.fd = fd;
+	f->used++;
+	return 0;
+}
+
+G2M_EXPORT int
+posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *fa, int fd,
+				int newfd)
+{
+	g2m_fa *f = g2m_fa_of(fa);
+	struct g2m_spawn_action *a;
+	int r;
+
+	if (!g2m_valid_fd(fd) || !g2m_valid_fd(newfd))
+		return EBADF;
+	r = g2m_fa_check(f);
+	if (r)
+		return r;
+	r = g2m_fa_reserve(f);
+	if (r)
+		return r;
+	a = &f->actions[f->used];
+	memset(a, 0, sizeof *a);
+	a->tag = G2M_SPAWN_DUP2;
+	a->action.dup2_action.fd = fd;
+	a->action.dup2_action.newfd = newfd;
+	f->used++;
+	return 0;
+}
+
+G2M_EXPORT int
+posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *restrict fa,
+				    const char *restrict path)
+{
+	g2m_fa *f = g2m_fa_of(fa);
+	struct g2m_spawn_action *a;
+	char *copy;
+	int r;
+
+	if (!path)
+		return EINVAL;
+	r = g2m_fa_check(f);
+	if (r)
+		return r;
+	copy = strdup(path);
+	if (!copy)
+		return ENOMEM;
+	r = g2m_fa_reserve(f);
+	if (r) {
+		free(copy);
+		return r;
+	}
+	a = &f->actions[f->used];
+	memset(a, 0, sizeof *a);
+	a->tag = G2M_SPAWN_CHDIR;
+	a->action.chdir_action.path = copy;
+	f->used++;
+	return 0;
+}
+
+G2M_EXPORT int
+posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *fa, int fd)
+{
+	g2m_fa *f = g2m_fa_of(fa);
+	struct g2m_spawn_action *a;
+	int r;
+
+	r = g2m_fa_check(f);
+	if (r)
+		return r;
+	r = g2m_fa_reserve(f);
+	if (r)
+		return r;
+	a = &f->actions[f->used];
+	memset(a, 0, sizeof *a);
+	a->tag = G2M_SPAWN_FCHDIR;
+	a->action.fchdir_action.fd = fd;
+	f->used++;
+	return 0;
+}
+
+G2M_EXPORT int
+posix_spawn_file_actions_addclosefrom_np(posix_spawn_file_actions_t *fa,
+					int from)
+{
+	g2m_fa *f = g2m_fa_of(fa);
+	struct g2m_spawn_action *a;
+	int r;
+
+	if (!g2m_valid_fd(from))
+		return EBADF;
+	r = g2m_fa_check(f);
+	if (r)
+		return r;
+	r = g2m_fa_reserve(f);
+	if (r)
+		return r;
+	a = &f->actions[f->used];
+	memset(a, 0, sizeof *a);
+	a->tag = G2M_SPAWN_CLOSEFROM;
+	a->action.closefrom_action.from = from;
+	f->used++;
+	return 0;
+}
+
+G2M_EXPORT int
+posix_spawn_file_actions_addtcsetpgrp_np(posix_spawn_file_actions_t *fa,
+					int fd)
+{
+	g2m_fa *f = g2m_fa_of(fa);
+	struct g2m_spawn_action *a;
+	int r;
+
+	if (!g2m_valid_fd(fd))
+		return EBADF;
+	r = g2m_fa_check(f);
+	if (r)
+		return r;
+	r = g2m_fa_reserve(f);
+	if (r)
+		return r;
+	a = &f->actions[f->used];
+	memset(a, 0, sizeof *a);
+	a->tag = G2M_SPAWN_TCSETPGRP;
+	a->action.setpgrp_action.fd = fd;
+	f->used++;
+	return 0;
+}
+
+/* ---- PATH search (async-signal-safe) --------------------------------- */
+
+/*
+ * execve with PATH search, usable in the forked child.  It mirrors
+ * musl's __execvpe: only EACCES/ENOENT/ENOTDIR continue the search and
+ * an empty component means the current directory.
+ */
+static int g2m_execvpe(const char *file, char *const argv[],
+		       char *const envp[])
+{
+	const char *path, *p;
+	size_t flen;
+	int seen_eacces = 0;
+	char buf[PATH_MAX];
+
+	if (!file || !*file) {
+		errno = ENOENT;
+		return -1;
+	}
+	if (strchr(file, '/'))
+		return execve(file, argv, envp);
+	path = getenv("PATH");
+	if (!path)
+		path = "/usr/local/bin:/bin:/usr/bin";
+	flen = strlen(file);
+	if (flen > NAME_MAX) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	errno = ENOENT;
+	for (p = path;;) {
+		const char *z = strchr(p, ':');
+		size_t dlen = z ? (size_t)(z - p) : strlen(p);
+
+		if (dlen + 1 + flen + 1 <= sizeof buf) {
+			if (dlen == 0) {
+				memcpy(buf, file, flen + 1);
+			} else {
+				memcpy(buf, p, dlen);
+				buf[dlen] = '/';
+				memcpy(buf + dlen + 1, file, flen + 1);
+			}
+			execve(buf, argv, envp);
+			if (errno == EACCES)
+				seen_eacces = 1;
+			else if (errno != ENOENT && errno != ENOTDIR)
+				return -1;
+		}
+		if (!z)
+			break;
+		p = z + 1;
+	}
+	if (seen_eacces)
+		errno = EACCES;
+	return -1;
+}
+
+/* ---- fork-based execution for closefrom/tcsetpgrp -------------------- */
+
+struct g2m_fork_args {
+	const char *path;
+	char *const *argv;
+	char *const *envp;
+	const struct g2m_spawn_action *actions;
+	int nactions;
+	posix_spawnattr_t attr;
+	sigset_t oldmask;
+	int errfd;
+	int readfd;
+	int use_path;
+};
+
+/*
+ * Keep the exec-error pipe away from an action that targets (or reads)
+ * its descriptor.  Moving it makes the action see the same descriptor
+ * state the parent had, where the pipe does not exist.
+ */
+static int g2m_guard(int *p, int fd)
+{
+	int n;
+
+	if (fd != *p)
+		return 0;
+	n = (int)syscall(SYS_fcntl, *p, F_DUPFD_CLOEXEC, 0);
+	if (n < 0) {
+		n = (int)syscall(SYS_fcntl, *p, F_DUPFD, 0);
+		if (n < 0)
+			return -1;
+		syscall(SYS_fcntl, n, F_SETFD, FD_CLOEXEC);
+	}
+	syscall(SYS_close, *p);
+	*p = n;
+	return 0;
+}
+
+static int g2m_parse_fd_name(const char *name)
+{
+	long v = 0;
+
+	if (name[0] < '0' || name[0] > '9')
+		return -1;
+	for (; *name; name++) {
+		if (*name < '0' || *name > '9')
+			return -1;
+		v = v * 10 + (*name - '0');
+		if (v > INT_MAX)
+			return -1;
+	}
+	return (int)v;
+}
+
+struct g2m_dirent64 {
+	uint64_t d_ino;
+	int64_t d_off;
+	unsigned short d_reclen;
+	unsigned char d_type;
+	char d_name[];
+};
+
+/* Close every descriptor >= from that /proc lists, except keep. */
+static int g2m_closefrom_scan(int from, int keep)
+{
+	char buf[1024];
+	int dfd;
+
+	dfd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/fd",
+			   O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+	if (dfd < 0)
+		return -1;
+	for (;;) {
+		long n = syscall(SYS_getdents64, dfd, buf, sizeof buf);
+		long off = 0;
+
+		if (n < 0) {
+			syscall(SYS_close, dfd);
+			return -1;
+		}
+		if (n == 0)
+			break;
+		while (off < n) {
+			struct g2m_dirent64 *d = (void *)(buf + off);
+			int fd;
+
+			if (d->d_reclen == 0)
+				break;
+			fd = g2m_parse_fd_name(d->d_name);
+			if (fd >= from && fd != keep && fd != dfd)
+				syscall(SYS_close, fd);
+			off += d->d_reclen;
+		}
+	}
+	syscall(SYS_close, dfd);
+	return 0;
+}
+
+static int g2m_closefrom_rlimit(int from, int keep)
+{
+	struct rlimit rl;
+	rlim_t fd;
+
+	if (syscall(SYS_getrlimit, RLIMIT_NOFILE, &rl) != 0)
+		return -1;
+	if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > (1U << 20)) {
+		errno = ENOTSUP;
+		return -1;
+	}
+	for (fd = (rlim_t)from; fd < rl.rlim_cur; fd++)
+		if ((int)fd != keep)
+			syscall(SYS_close, (int)fd);
+	return 0;
+}
+
+/* Close everything >= from in the child, preserving the error pipe. */
+static int g2m_closefrom(int from, int keep)
+{
+	if (from < 0)
+		from = 0;
+#ifdef SYS_close_range
+	{
+		int ok = 1;
+
+		if (keep >= from) {
+			if (keep > from &&
+			    syscall(SYS_close_range, (long)from,
+				    (long)keep - 1, 0) != 0)
+				ok = 0;
+			if (ok && syscall(SYS_close_range, (long)keep + 1,
+					 (long)0xffffffffU, 0) != 0)
+				ok = 0;
+		} else if (syscall(SYS_close_range, (long)from,
+				   (long)0xffffffffU, 0) != 0) {
+			ok = 0;
+		}
+		if (ok)
+			return 0;
+	}
+#endif
+	if (g2m_closefrom_scan(from, keep) == 0)
+		return 0;
+	return g2m_closefrom_rlimit(from, keep);
+}
+
+static void g2m_fork_child(struct g2m_fork_args *a) __attribute__((noreturn));
+
+static void g2m_fork_child(struct g2m_fork_args *a)
+{
+	unsigned flags = (unsigned)a->attr.__flags;
+	int p = a->errfd;
+	int err = 0;
+	int i, sig;
+
+	syscall(SYS_close, a->readfd);
+
+	/* No handler from the parent may run in this shared-memory child. */
+	for (sig = 1; sig < _NSIG; sig++) {
+		struct sigaction sa;
+
+		if ((flags & POSIX_SPAWN_SETSIGDEF) &&
+		    sigismember(&a->attr.__def, sig)) {
+			memset(&sa, 0, sizeof sa);
+			sa.sa_handler = SIG_DFL;
+			sigemptyset(&sa.sa_mask);
+			sigaction(sig, &sa, 0);
+		} else if (sigaction(sig, 0, &sa) == 0 &&
+			   sa.sa_handler != SIG_DFL &&
+			   sa.sa_handler != SIG_IGN) {
+			sa.sa_handler = SIG_DFL;
+			sa.sa_flags = 0;
+			sigemptyset(&sa.sa_mask);
+			sigaction(sig, &sa, 0);
+		}
+	}
+
+	if ((flags & (POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER)) ==
+	    POSIX_SPAWN_SETSCHEDPARAM) {
+		struct sched_param sp;
+
+		memset(&sp, 0, sizeof sp);
+		sp.sched_priority = a->attr.__prio;
+		if (syscall(SYS_sched_setparam, 0, &sp) != 0) {
+			err = errno;
+			goto fail;
+		}
+	} else if (flags & POSIX_SPAWN_SETSCHEDULER) {
+		struct sched_param sp;
+
+		memset(&sp, 0, sizeof sp);
+		sp.sched_priority = a->attr.__prio;
+		if (syscall(SYS_sched_setscheduler, 0, a->attr.__pol,
+			    &sp) != 0) {
+			err = errno;
+			goto fail;
+		}
+	}
+
+	if ((flags & POSIX_SPAWN_SETSID) &&
+	    syscall(SYS_setsid) < 0) {
+		err = errno;
+		goto fail;
+	}
+	if ((flags & POSIX_SPAWN_SETPGROUP) &&
+	    syscall(SYS_setpgid, 0, a->attr.__pgrp) != 0) {
+		err = errno;
+		goto fail;
+	}
+	if (flags & POSIX_SPAWN_RESETIDS) {
+		if (syscall(SYS_setgid, syscall(SYS_getgid)) != 0 ||
+		    syscall(SYS_setuid, syscall(SYS_getuid)) != 0) {
+			err = errno;
+			goto fail;
+		}
+	}
+
+	for (i = 0; i < a->nactions; i++) {
+		const struct g2m_spawn_action *act = &a->actions[i];
+
+		switch (act->tag) {
+		case G2M_SPAWN_CLOSE:
+			if (g2m_guard(&p, act->action.close_action.fd)) {
+				err = errno;
+				goto fail;
+			}
+			syscall(SYS_close, act->action.close_action.fd);
+			break;
+		case G2M_SPAWN_DUP2: {
+			int src = act->action.dup2_action.fd;
+			int dst = act->action.dup2_action.newfd;
+
+			if (g2m_guard(&p, src) || g2m_guard(&p, dst)) {
+				err = errno;
+				goto fail;
+			}
+			if (src == dst) {
+				long fl = syscall(SYS_fcntl, dst, F_GETFD, 0);
+
+				if (fl < 0 ||
+				    syscall(SYS_fcntl, dst, F_SETFD,
+					    fl & ~FD_CLOEXEC) < 0) {
+					err = errno;
+					goto fail;
+				}
+			} else if (syscall(SYS_dup2, src, dst) != dst) {
+				err = errno;
+				goto fail;
+			}
+			break;
+		}
+		case G2M_SPAWN_OPEN: {
+			int fd = act->action.open_action.fd;
+			int n;
+
+			if (g2m_guard(&p, fd)) {
+				err = errno;
+				goto fail;
+			}
+			/* POSIX: an already-open target is closed first. */
+			syscall(SYS_close, fd);
+			n = (int)syscall(SYS_openat, AT_FDCWD,
+					 act->action.open_action.path,
+					 act->action.open_action.oflag |
+					 O_LARGEFILE,
+					 act->action.open_action.mode);
+			if (n < 0) {
+				err = errno;
+				goto fail;
+			}
+			if (n != fd) {
+				if (syscall(SYS_dup2, n, fd) != fd) {
+					err = errno;
+					goto fail;
+				}
+				syscall(SYS_close, n);
+			}
+			break;
+		}
+		case G2M_SPAWN_CHDIR:
+			if (syscall(SYS_chdir,
+				    act->action.chdir_action.path) != 0) {
+				err = errno;
+				goto fail;
+			}
+			break;
+		case G2M_SPAWN_FCHDIR:
+			if (g2m_guard(&p, act->action.fchdir_action.fd)) {
+				err = errno;
+				goto fail;
+			}
+			if (syscall(SYS_fchdir,
+				    act->action.fchdir_action.fd) != 0) {
+				err = errno;
+				goto fail;
+			}
+			break;
+		case G2M_SPAWN_CLOSEFROM:
+			if (g2m_closefrom(act->action.closefrom_action.from,
+					  p) != 0) {
+				err = errno ? errno : ENOTSUP;
+				goto fail;
+			}
+			break;
+		case G2M_SPAWN_TCSETPGRP: {
+			int fd = act->action.setpgrp_action.fd;
+			pid_t pg;
+
+			if (g2m_guard(&p, fd)) {
+				err = errno;
+				goto fail;
+			}
+			pg = ((flags & POSIX_SPAWN_SETPGROUP) &&
+			      a->attr.__pgrp != 0)
+			     ? a->attr.__pgrp
+			     : (pid_t)syscall(SYS_getpgid, 0);
+			if (syscall(SYS_ioctl, fd, TIOCSPGRP, &pg) != 0) {
+				err = errno;
+				goto fail;
+			}
+			break;
+		}
+		default:
+			err = ENOTSUP;
+			goto fail;
+		}
+	}
+
+	pthread_sigmask(SIG_SETMASK,
+			(flags & POSIX_SPAWN_SETSIGMASK)
+			? &a->attr.__mask : &a->oldmask, 0);
+
+	syscall(SYS_fcntl, p, F_SETFD, FD_CLOEXEC);
+
+	if (a->use_path)
+		g2m_execvpe(a->path, a->argv, a->envp);
+	else
+		execve(a->path, a->argv, a->envp);
+	err = errno;
+
+fail:
+	if (!err)
+		err = ECHILD;
+	while (syscall(SYS_write, p, &err, sizeof err) < 0 && errno == EINTR)
+		;
+	_exit(127);
+}
+
+static int g2m_fork_spawn(pid_t *pid, const char *path, const g2m_fa *fa,
+			  const posix_spawnattr_t *attr, char *const argv[],
+			  char *const envp[], int use_path)
+{
+	sigset_t all, oldmask;
+	int p[2];
+	int r, err;
+	pid_t child;
+	ssize_t n;
+
+	if (pipe2(p, O_CLOEXEC) != 0)
+		return errno;
+	sigfillset(&all);
+	r = pthread_sigmask(SIG_BLOCK, &all, &oldmask);
+	if (r) {
+		close(p[0]);
+		close(p[1]);
+		return r;
+	}
+	child = fork();
+	if (child == 0) {
+		struct g2m_fork_args args;
+
+		memset(&args, 0, sizeof args);
+		args.path = path;
+		args.argv = argv;
+		args.envp = envp;
+		args.actions = fa ? fa->actions : NULL;
+		args.nactions = fa ? fa->used : 0;
+		if (attr)
+			args.attr = *attr;
+		args.oldmask = oldmask;
+		args.errfd = p[1];
+		args.readfd = p[0];
+		args.use_path = use_path;
+		g2m_fork_child(&args);
+	}
+	err = errno;
+	pthread_sigmask(SIG_SETMASK, &oldmask, 0);
+	if (child < 0) {
+		close(p[0]);
+		close(p[1]);
+		return err;
+	}
+	close(p[1]);
+	do {
+		n = read(p[0], &err, sizeof err);
+	} while (n < 0 && errno == EINTR);
+	close(p[0]);
+	if (n == (ssize_t)sizeof err) {
+		int status;
+
+		while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+			;
+		return err;
+	}
+	if (pid)
+		*pid = child;
+	return 0;
+}
+
+/* ---- posix_spawn ----------------------------------------------------- */
+
+static int g2m_validate_attr(const posix_spawnattr_t *attr)
+{
+	if (!attr)
+		return 0;
+	if ((uintptr_t)attr & (sizeof(void *) - 1))
+		return EINVAL;
+	if (((const unsigned short *)(const void *)attr)[0] &
+	    G2M_SPAWN_SETCGROUP)
+		return ENOTSUP;
+	return 0;
+}
+
+static int g2m_replay(const g2m_fa *fa, posix_spawn_file_actions_t *out)
+{
+	g2m_fa_init_fn init;
+	g2m_fa_destroy_fn destroy;
+	int i, r;
+
+	init = (g2m_fa_init_fn)g2m_next_sym(&g2m_sym_fa_init,
+					   "posix_spawn_file_actions_init");
+	destroy = (g2m_fa_destroy_fn)
+		g2m_next_sym(&g2m_sym_fa_destroy,
+			     "posix_spawn_file_actions_destroy");
+	if (!init || !destroy)
+		return ENOSYS;
+	r = init(out);
+	if (r)
+		return r;
+	for (i = 0; i < fa->used; i++) {
+		const struct g2m_spawn_action *a = &fa->actions[i];
+
+		switch (a->tag) {
+		case G2M_SPAWN_CLOSE: {
+			g2m_addclose_fn f = (g2m_addclose_fn)
+				g2m_next_sym(&g2m_sym_addclose,
+					     "posix_spawn_file_actions_addclose");
+
+			r = f ? f(out, a->action.close_action.fd) : ENOSYS;
+			break;
+		}
+		case G2M_SPAWN_DUP2: {
+			g2m_adddup2_fn f = (g2m_adddup2_fn)
+				g2m_next_sym(&g2m_sym_adddup2,
+					     "posix_spawn_file_actions_adddup2");
+
+			r = f ? f(out, a->action.dup2_action.fd,
+				  a->action.dup2_action.newfd) : ENOSYS;
+			break;
+		}
+		case G2M_SPAWN_OPEN: {
+			g2m_addopen_fn f = (g2m_addopen_fn)
+				g2m_next_sym(&g2m_sym_addopen,
+					     "posix_spawn_file_actions_addopen");
+
+			r = f ? f(out, a->action.open_action.fd,
+				  a->action.open_action.path,
+				  a->action.open_action.oflag,
+				  a->action.open_action.mode) : ENOSYS;
+			break;
+		}
+		case G2M_SPAWN_CHDIR: {
+			g2m_addchdir_fn f = (g2m_addchdir_fn)
+				g2m_next_sym(&g2m_sym_addchdir,
+					     "posix_spawn_file_actions_addchdir_np");
+
+			r = f ? f(out, a->action.chdir_action.path) : ENOSYS;
+			break;
+		}
+		case G2M_SPAWN_FCHDIR: {
+			g2m_addfchdir_fn f = (g2m_addfchdir_fn)
+				g2m_next_sym(&g2m_sym_addfchdir,
+					     "posix_spawn_file_actions_addfchdir_np");
+
+			r = f ? f(out, a->action.fchdir_action.fd) : ENOSYS;
+			break;
+		}
+		default:
+			r = ENOTSUP;
+			break;
+		}
+		if (r) {
+			destroy(out);
+			return r;
+		}
+	}
+	return 0;
+}
+
+static int g2m_spawn(pid_t *pid, const char *path,
+		     const posix_spawn_file_actions_t *fa,
+		     const posix_spawnattr_t *attr, char *const argv[],
+		     char *const envp[], int use_path)
+{
+	const g2m_fa *f = fa ? g2m_fa_cof(fa) : NULL;
+	posix_spawn_file_actions_t temp;
+	posix_spawn_file_actions_t *tfa = NULL;
+	posix_spawnattr_t copy;
+	const posix_spawnattr_t *ap = attr;
+	g2m_spawn_fn spawn;
+	int slow = 0;
+	int i, r;
+
+	if (!path || !argv)
+		return EINVAL;
+	r = g2m_validate_attr(attr);
+	if (r)
+		return r;
+	if (f) {
+		r = g2m_fa_check(f);
+		if (r)
+			return r;
+		for (i = 0; i < f->used; i++) {
+			switch (f->actions[i].tag) {
+			case G2M_SPAWN_CLOSE:
+			case G2M_SPAWN_DUP2:
+			case G2M_SPAWN_OPEN:
+			case G2M_SPAWN_CHDIR:
+			case G2M_SPAWN_FCHDIR:
+				break;
+			case G2M_SPAWN_CLOSEFROM:
+			case G2M_SPAWN_TCSETPGRP:
+				slow = 1;
+				break;
+			default:
+				return ENOTSUP;
+			}
+		}
+	}
+	if (slow)
+		return g2m_fork_spawn(pid, path, f, attr, argv, envp,
+				      use_path);
+	if (f && f->used > 0) {
+		r = g2m_replay(f, &temp);
+		if (r)
+			return r;
+		tfa = &temp;
+	}
+	if (use_path) {
+		if (attr)
+			copy = *attr;
+		else
+			memset(&copy, 0, sizeof copy);
+		copy.__fn = (void *)g2m_execvpe;
+		ap = &copy;
+	}
+	spawn = (g2m_spawn_fn)g2m_next_sym(&g2m_sym_spawn, "posix_spawn");
+	if (!spawn) {
+		if (tfa)
+			((g2m_fa_destroy_fn)
+			 g2m_next_sym(&g2m_sym_fa_destroy,
+				      "posix_spawn_file_actions_destroy"))(tfa);
+		return ENOSYS;
+	}
+	r = spawn(pid, path, tfa, ap, argv, envp);
+	if (tfa)
+		((g2m_fa_destroy_fn)
+		 g2m_next_sym(&g2m_sym_fa_destroy,
+			      "posix_spawn_file_actions_destroy"))(tfa);
+	return r;
+}
+
+G2M_EXPORT int posix_spawn(pid_t *restrict pid, const char *restrict path,
+			   const posix_spawn_file_actions_t *restrict fa,
+			   const posix_spawnattr_t *restrict attr,
+			   char *const argv[restrict],
+			   char *const envp[restrict])
+{
+	return g2m_spawn(pid, path, fa, attr, argv, envp, 0);
+}
+
+G2M_EXPORT int posix_spawnp(pid_t *restrict pid, const char *restrict file,
+			    const posix_spawn_file_actions_t *restrict fa,
+			    const posix_spawnattr_t *restrict attr,
+			    char *const argv[restrict],
+			    char *const envp[restrict])
+{
+	return g2m_spawn(pid, file, fa, attr, argv, envp, 1);
+}

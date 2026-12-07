@@ -121,8 +121,11 @@ G2M_EXPORT int pthread_rwlockattr_getkind_np(
 
 /*
  * glibc's kind names are aliases of the type names (same function, same
- * values).  musl supports NORMAL, RECURSIVE and ERRORCHECK; ADAPTIVE_NP is
- * rejected by musl's settype with EINVAL rather than silently accepted.
+ * values).  The pthread object layer accepts glibc's ADAPTIVE_NP for
+ * glibc-classified callers: it maps the kind to normal locking semantics
+ * (spinning is only a performance hint) while keeping the value so that
+ * gettype/getkind round-trip it.  Values outside glibc's 0..3 range are
+ * still rejected with EINVAL.
  */
 G2M_EXPORT int pthread_mutexattr_setkind_np(pthread_mutexattr_t *attr,
 					   int kind)

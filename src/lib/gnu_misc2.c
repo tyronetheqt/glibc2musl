@@ -375,9 +375,16 @@ static int g2m_copy_protoent(const char *name, int number,
 	return 0;
 }
 
-G2M_EXPORT int getprotobyname_r(const char *name,
-				struct protoent *result_buf, char *buf,
-				size_t buflen, struct protoent **result)
+/*
+ * Shared protocol-database lookup.  BY_NUMBER selects NUMBER, otherwise
+ * NAME is matched against the canonical name or an alias.  Everything
+ * returned points into the caller's buffer, so concurrent lookups are
+ * independent.  A missing entry is not an error: 0 is returned with
+ * *RESULT set to NULL, as glibc's NSS path does.
+ */
+static int g2m_lookup_protocol(const char *name, int number, int by_number,
+			       struct protoent *result_buf, char *buf,
+			       size_t buflen, struct protoent **result)
 {
 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 	FILE *fp;
@@ -386,10 +393,6 @@ G2M_EXPORT int getprotobyname_r(const char *name,
 	ssize_t len;
 	int rc = 0;
 
-	if (!name || !result_buf || !buf || !result) {
-		errno = EINVAL;
-		return EINVAL;
-	}
 	*result = NULL;
 
 	fp = fopen("/etc/protocols", "r");
@@ -398,8 +401,10 @@ G2M_EXPORT int getprotobyname_r(const char *name,
 		 * lock so the static buffer is never observed half-updated. */
 		struct protoent *pe;
 		char *no_aliases[1] = { NULL };
+
 		pthread_mutex_lock(&lock);
-		pe = getprotobyname(name);
+		pe = by_number ? getprotobynumber(number)
+			       : getprotobyname(name);
 		if (pe)
 			rc = g2m_copy_protoent(pe->p_name, pe->p_proto,
 					       pe->p_aliases ? pe->p_aliases
@@ -417,18 +422,78 @@ G2M_EXPORT int getprotobyname_r(const char *name,
 		if (g2m_parse_protocol_line(line, &entry_name, &entry_number,
 					   entry_aliases, 64) != 1)
 			continue;
-		matched = !strcmp(name, entry_name);
-		for (i = 0; !matched && entry_aliases[i]; i++)
-			matched = !strcmp(name, entry_aliases[i]);
-		if (matched)
+		if (by_number) {
+			matched = entry_number == number;
+		} else {
+			matched = !strcmp(name, entry_name);
+			for (i = 0; !matched && entry_aliases[i]; i++)
+				matched = !strcmp(name, entry_aliases[i]);
+		}
+		if (matched) {
 			rc = g2m_copy_protoent(entry_name, entry_number,
 					       entry_aliases, result_buf, buf,
 					       buflen, result);
-		if (matched)
 			break;
+		}
 	}
 	free(line);
 	fclose(fp);
+	return rc;
+}
+
+G2M_EXPORT int getprotobyname_r(const char *name,
+				struct protoent *result_buf, char *buf,
+				size_t buflen, struct protoent **result)
+{
+	if (!name || !result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	return g2m_lookup_protocol(name, 0, 0, result_buf, buf, buflen,
+				  result);
+}
+
+G2M_EXPORT int getprotobynumber_r(int proto, struct protoent *result_buf,
+				  char *buf, size_t buflen,
+				  struct protoent **result)
+{
+	if (!result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	return g2m_lookup_protocol(NULL, proto, 1, result_buf, buf, buflen,
+				  result);
+}
+
+/*
+ * Enumeration counterpart.  musl's getprotoent() owns the iteration
+ * position (and setprotoent()/endprotoent() reset it), so this wrapper
+ * serializes access and copies the entry into the caller's buffer.
+ * Returns ENOENT at the end of the list, as glibc does.
+ */
+G2M_EXPORT int getprotoent_r(struct protoent *result_buf, char *buf,
+			     size_t buflen, struct protoent **result)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	struct protoent *pe;
+	char *no_aliases[1] = { NULL };
+	int rc;
+
+	if (!result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	*result = NULL;
+	pthread_mutex_lock(&lock);
+	pe = getprotoent();
+	if (!pe) {
+		pthread_mutex_unlock(&lock);
+		return ENOENT;
+	}
+	rc = g2m_copy_protoent(pe->p_name, pe->p_proto,
+			       pe->p_aliases ? pe->p_aliases : no_aliases,
+			       result_buf, buf, buflen, result);
+	pthread_mutex_unlock(&lock);
 	return rc;
 }
 

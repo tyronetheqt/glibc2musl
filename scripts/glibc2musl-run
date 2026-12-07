@@ -10,8 +10,8 @@ die() {
 
 usage() {
 	cat <<'EOF'
-Usage: glibc2musl-run [--runtime LIBDIR] [--appimage] [--] PROGRAM [ARG ...]
-       glibc2musl-run --shim [--] PROGRAM [ARG ...]
+Usage: glibc2musl-run [--runtime LIBDIR] [--appimage] [--bind SRC[:DEST]] [--] PROGRAM [ARG ...]
+       glibc2musl-run --shim [--lib-path DIR] [--native] [--bind SRC[:DEST]] [--] PROGRAM [ARG ...]
        glibc2musl-run --setup [--desktop] [--runtime LIBDIR]
        glibc2musl-run --version
 
@@ -31,6 +31,29 @@ ld-linux-x86-64.so.2, Bubblewrap points that path at musl and preloads the
 shim; without Bubblewrap child execs may use the system interpreter. Scripts,
 static executables, native musl binaries, and other interpreters run with
 their own loader. The payload must be compatible with the shim.
+
+--lib-path DIR (repeatable, colon-separated allowed) adds glibc-built
+application library directories to the target process's musl loader path
+only; G2M_APP_LIBS is its environment fallback. It requires --shim. The
+launcher shell's LD_LIBRARY_PATH is left unchanged.
+
+--bind SRC[:DEST] (repeatable) read-only bind mounts SRC at DEST inside the
+Bubblewrap sandbox; DEST defaults to SRC. It requires a mode that uses
+Bubblewrap: runtime mode, --shim with a program when bwrap is available, or
+--shim with an AppImage whose AppRun is a glibc program. A missing DEST is
+created only inside the sandbox, never on the host.
+
+--native (with --shim) runs the program or the AppImage AppRun under
+Bubblewrap with musl as its real ELF interpreter and the shim preloaded.
+For a program this keeps /proc/self/exe pointing at the program and lets
+child execs stay on musl plus the shim. For a Type 2 AppImage it is an
+explicit opt-in: AppRun always runs this way, script or ELF, which may
+preload the shim into musl-native helper scripts. It requires bwrap.
+Electron/Chromium's namespace sandbox cannot initialize on musl: the zygote
+calls clone(CLONE_SETTLS), which musl's clone() wrapper rejects with EINVAL
+regardless of bwrap options or capabilities. Pass --no-sandbox to the
+application (after the AppImage path) as the explicit fallback; the
+launcher never disables the sandbox itself.
 
 Libraries the runtime does not provide may fall back to host libraries.
 A musl host library is not compatible with a glibc program.
@@ -62,6 +85,9 @@ esac
 runtime=
 appimage=false
 shim=false
+native=false
+lib_path=
+bind_specs=
 while [ "$#" -gt 0 ]; do
 	case $1 in
 		--runtime)
@@ -69,8 +95,37 @@ while [ "$#" -gt 0 ]; do
 			runtime=$2
 			shift 2
 			;;
+		--bind)
+			[ "$#" -ge 2 ] && [ -n "$2" ] || die '--bind requires SRC[:DEST]'
+			case $2 in
+				:*|*:) die '--bind requires a non-empty SRC and DEST' ;;
+			esac
+			case $2 in
+				*'
+'*) die '--bind paths must not contain newlines' ;;
+			esac
+			case ${2#*:} in
+				/*) ;;
+				*) die '--bind DEST must be an absolute path' ;;
+			esac
+			# Newest first: exec_bwrap prepends each entry, which restores
+			# command-line order so later mounts take precedence.
+			bind_specs=$2'
+'$bind_specs
+			shift 2
+			;;
+		--lib-path)
+			[ "$#" -ge 2 ] && [ -n "$2" ] || die '--lib-path requires a directory'
+			if [ -n "$lib_path" ]; then
+				lib_path=$lib_path:$2
+			else
+				lib_path=$2
+			fi
+			shift 2
+			;;
 		--appimage) appimage=true; shift ;;
 		--shim) shim=true; shift ;;
+		--native) native=true; shift ;;
 		--version) printf 'glibc2musl-run %s\n' "$version"; exit 0 ;;
 		--help|-h) usage; exit 0 ;;
 		--) shift; break ;;
@@ -257,12 +312,43 @@ set_shim_loader() {
 	export G2M_LIBDIR="$shim_dir"
 }
 
+# Exec Bubblewrap with the shared root and /dev mounts, followed by every
+# --bind as a read-only mount in command-line order (later mounts win).
+# Bubblewrap creates a missing destination on the writable root bind, so
+# overlay the nearest existing ancestor first: the mount point is then made
+# in the overlay's temporary upper layer, never on the host filesystem.
+exec_bwrap() {
+	g2m_binds=$bind_specs
+	while [ -n "$g2m_binds" ]; do
+		g2m_bind=${g2m_binds%%'
+'*}
+		g2m_binds=${g2m_binds#*'
+'}
+		case $g2m_bind in
+			*:*) g2m_bind_src=${g2m_bind%%:*}; g2m_bind_dest=${g2m_bind#*:} ;;
+			*) g2m_bind_src=$g2m_bind; g2m_bind_dest=$g2m_bind ;;
+		esac
+		set -- --ro-bind "$g2m_bind_src" "$g2m_bind_dest" "$@"
+		if [ ! -e "$g2m_bind_dest" ] && [ ! -L "$g2m_bind_dest" ]; then
+			g2m_ancestor=$g2m_bind_dest
+			while [ ! -d "$g2m_ancestor" ] && [ "$g2m_ancestor" != / ]; do
+				g2m_ancestor=$(dirname -- "$g2m_ancestor")
+			done
+			[ "$g2m_ancestor" != / ] ||
+				die "--bind destination has no parent below /: $g2m_bind_dest"
+			set -- --overlay-src "$g2m_ancestor" \
+				--tmp-overlay "$g2m_ancestor" "$@"
+		fi
+	done
+	exec bwrap --bind / / --dev-bind /dev /dev "$@"
+}
+
 # Execute a program with musl as its actual ELF interpreter inside
 # Bubblewrap.  The kernel then loads glibc programs directly through musl
 # (rather than re-execing through the loader stub), so /proc/self/exe keeps
 # the program's identity and child execs stay on the same interpreter.
 # The shim is preloaded and the shim directory leads the library path;
-# the caller's LD_LIBRARY_PATH follows it.
+# extra application libraries follow it, then the caller's LD_LIBRARY_PATH.
 shim_bwrap() {
 	g2m_musl=${G2M_MUSL_LOADER:-/lib/ld-musl-x86_64.so.1}
 	g2m_musl=$(realpath -e -- "$g2m_musl") ||
@@ -273,6 +359,9 @@ shim_bwrap() {
 	g2m_preload=$shim_dir/libglibc2musl.so.1
 	[ -r "$g2m_preload" ] || die "cannot read $g2m_preload"
 	g2m_path=$shim_dir
+	if [ -n "$app_libs" ]; then
+		g2m_path=$g2m_path:$app_libs
+	fi
 	if [ -n "${LD_LIBRARY_PATH:-}" ]; then
 		g2m_path=$g2m_path:$LD_LIBRARY_PATH
 	fi
@@ -295,7 +384,7 @@ shim_bwrap() {
 	else
 		die 'cannot override /lib64/ld-linux-x86-64.so.2 with musl'
 	fi
-	exec bwrap --bind / / --dev-bind /dev /dev "$@"
+	exec_bwrap "$@"
 }
 
 prepare_work() {
@@ -340,6 +429,9 @@ extract_squashfs() { # IMAGE OFFSET DEST LOG
 shim_appimage() {
 	image=$(realpath -e -- "$1") || die "AppImage not found: $1"
 	shift
+	if "$native" && ! command -v bwrap >/dev/null 2>&1; then
+		die '--native requires bubblewrap (bwrap)'
+	fi
 	elf_appimage_info "$image" || die "not a valid Type 2 AppImage: $image"
 
 	if ! "$appimage"; then
@@ -406,6 +498,13 @@ shim_appimage() {
 	[ -f "$apprun" ] || die 'extracted AppRun is missing or not a regular file'
 	[ -x "$apprun" ] || die 'extracted AppRun is not executable'
 	export APPIMAGE="$image" APPDIR="$appdir" ARGV0="$original_argv0" OWD="$PWD"
+	if "$native"; then
+		# Explicit opt-in: run any AppRun (script or ELF) with the shim
+		# preloaded and musl as the real interpreter.  Keep the bwrap exec
+		# in a subshell so the EXIT trap still removes the payload.
+		(shim_bwrap "$apprun" "$@")
+		exit
+	fi
 	# Only GNU's x86-64 loader is translated through the shim.  Native musl
 	# and any other interpreter keep their own loader and must not receive
 	# the GNU preload ABI.  A shell AppRun can still exec a glibc ELF child
@@ -425,6 +524,9 @@ shim_appimage() {
 		# removes the extracted payload afterwards.
 		(shim_bwrap "$apprun" "$@")
 		exit
+	fi
+	if [ -n "$bind_specs" ]; then
+		die '--bind requires the Bubblewrap shim path (a glibc AppRun and bwrap)'
 	fi
 	if "$apprun_glibc"; then
 		printf 'glibc2musl-run: warning: bubblewrap (bwrap) is not available; child execs may use the system interpreter\n' >&2
@@ -454,7 +556,17 @@ if is_type2_file "$candidate"; then
 fi
 
 loader=ld-linux-x86-64.so.2
+if ! "$shim" && [ -n "$lib_path" ]; then
+	die '--lib-path requires --shim'
+fi
+if ! "$shim" && "$native"; then
+	die '--native requires --shim'
+fi
 if "$shim"; then
+	app_libs=$lib_path
+	if [ -z "$app_libs" ]; then
+		app_libs=${G2M_APP_LIBS:-}
+	fi
 	[ -z "$runtime" ] || die '--shim cannot be combined with --runtime'
 	if "$appimage" || "$is_type2"; then
 		[ -n "$candidate" ] && [ -f "$candidate" ] || die "AppImage not found: $1"
@@ -467,14 +579,31 @@ if "$shim"; then
 	[ "$(appimage_magic "$candidate")" != 1 ] ||
 		die 'Type 1 AppImages are not supported'
 	[ -n "$candidate" ] && [ -x "$candidate" ] || die "program not found: $1"
+	if "$native" && ! elf_uses_gnu_loader "$candidate"; then
+		die '--native requires a glibc ELF program (ld-linux-x86-64.so.2)'
+	fi
 	set_shim_loader
 	shift
 	# The shim directory must lead the search path so companion shims
 	# (libresolv.so.2, libmvec.so.1) resolve for the program and for
-	# libraries it loads.  The caller's path keeps its order after it.
+	# libraries it loads.  Extra application libraries follow it, then the
+	# caller's path keeps its order.
 	shim_path=$shim_dir
+	if [ -n "$app_libs" ]; then
+		shim_path=$shim_path:$app_libs
+	fi
 	if [ -n "${LD_LIBRARY_PATH:-}" ]; then
 		shim_path=$shim_path:$LD_LIBRARY_PATH
+	fi
+	if "$native"; then
+		command -v bwrap >/dev/null 2>&1 ||
+			die '--native requires bubblewrap (bwrap)'
+		shim_bwrap "$candidate" "$@"
+	fi
+	if [ -n "$bind_specs" ]; then
+		command -v bwrap >/dev/null 2>&1 ||
+			die '--bind requires bubblewrap (bwrap)'
+		exec_bwrap "$interp" --library-path "$shim_path" -- "$candidate" "$@"
 	fi
 	exec "$interp" --library-path "$shim_path" -- "$candidate" "$@"
 fi
@@ -531,7 +660,7 @@ in_runtime() {
 		set -- --setenv VK_DRIVER_FILES "$libdir/vulkan/icd.d" "$@"
 	fi
 	# A regular bind adds nodev; rebind /dev so applications can open devices.
-	exec bwrap --bind / / --dev-bind /dev /dev "$@"
+	exec_bwrap "$@"
 }
 
 # Warn when a glibc program needs a library the runtime lacks but the host

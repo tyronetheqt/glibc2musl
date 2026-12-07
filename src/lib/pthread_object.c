@@ -1,0 +1,1001 @@
+/*
+ * Scoped glibc-layout pthread mutex interpreter.
+ *
+ * glibc and musl disagree about pthread_mutex_t: glibc keeps the semantic
+ * kind in __data.__kind at byte offset 16 (PTHREAD_MUTEX_RECURSIVE_NP = 1,
+ * robust = 16, pshared = 128, PI = 32, PP = 64), while musl keeps its type
+ * in _m_type at offset 0.  A glibc-compiled library that statically
+ * initializes PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP therefore gets a musl
+ * "normal" mutex and self-deadlocks on the second lock (observed in
+ * libLLVM-14's ManagedStatic mutex, hanging clang and rustc).
+ *
+ * This bridge only interprets objects used by glibc callers.  Like
+ * regex_compat.c, the caller ABI is identified from the return address: the
+ * containing ELF object counts as glibc when its DT_NEEDED lists libc.so.6.
+ * For those callers a shadow musl mutex is kept per glibc object address;
+ * musl callers are forwarded unchanged to RTLD_NEXT.
+ *
+ * The module lookup reads /proc/self/maps and the mapped ELF headers instead
+ * of calling dl_iterate_phdr: the latter takes the loader rwlock, which the
+ * loader itself holds while calling pthread_mutex_lock during dlopen.  The
+ * per-call-site result is cached.
+ *
+ * Limits, deliberately not papered over:
+ *   - process-shared mutexes cannot be emulated by a per-process shadow:
+ *     pthread_mutex_init returns ENOTSUP when the attribute asks for them;
+ *   - priority inheritance/protection is rejected with ENOTSUP;
+ *   - an object already locked in glibc layout when first seen is refused
+ *     with EINVAL instead of adopted;
+ *   - mixing one object between glibc and musl callers is out of scope
+ *     (the shadow is only used by glibc callers, as the ABI rule requires);
+ *   - the registry lock is not async-signal-safe, and shadows held across
+ *     fork stay locked in the child like any other pthread mutex.
+ */
+#include "g2m.h"
+
+#include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#define G2M_FUTEX_WAIT 0
+#define G2M_FUTEX_WAKE 1
+
+/* glibc's PTHREAD_MUTEX_ADAPTIVE_NP; musl headers do not name it. */
+#ifndef PTHREAD_MUTEX_ADAPTIVE_NP
+#define PTHREAD_MUTEX_ADAPTIVE_NP 3
+#endif
+
+/* ---- caller ABI identification --------------------------------------- */
+
+/*
+ * Find the file mapping containing ADDR and its ELF load base by reading
+ * /proc/self/maps.  Returns 0 for anonymous mappings (stacks, JIT, vdso) or
+ * when /proc is unavailable; those callers are treated as musl.
+ */
+#define G2M_MAPS_LINE 512
+#define G2M_MAPS_PATH 192
+
+static int g2m_parse_hex(const char **pp, uintptr_t *out)
+{
+	const char *p = *pp;
+	uintptr_t v = 0;
+	int any = 0;
+
+	for (;;) {
+		unsigned d;
+
+		if (*p >= '0' && *p <= '9')
+			d = (unsigned)(*p - '0');
+		else if (*p >= 'a' && *p <= 'f')
+			d = (unsigned)(*p - 'a' + 10);
+		else if (*p >= 'A' && *p <= 'F')
+			d = (unsigned)(*p - 'A' + 10);
+		else
+			break;
+		v = (v << 4) | d;
+		p++;
+		any = 1;
+	}
+	*pp = p;
+	*out = v;
+	return any;
+}
+
+/* Parse one maps line.  Returns 1 when it has a start/end/offset/path. */
+static int g2m_parse_maps_line(const char *line, uintptr_t *start,
+			      uintptr_t *end, uintptr_t *offset,
+			      char *path, size_t pathsz)
+{
+	const char *p = line;
+	int fields;
+	char *out = path;
+
+	if (!g2m_parse_hex(&p, start) || *p != '-')
+		return 0;
+	p++;
+	if (!g2m_parse_hex(&p, end))
+		return 0;
+	/* perms */
+	while (*p == ' ')
+		p++;
+	for (fields = 0; fields < 4; fields++) {
+		if (!*p || *p == '\n')
+			return 0;
+		p++;
+	}
+	/* offset */
+	while (*p == ' ')
+		p++;
+	if (!g2m_parse_hex(&p, offset))
+		return 0;
+	/* dev + inode: skip two more space-separated fields */
+	for (fields = 0; fields < 2; fields++) {
+		while (*p == ' ')
+			p++;
+		while (*p && *p != ' ' && *p != '\n')
+			p++;
+	}
+	while (*p == ' ')
+		p++;
+	while (*p && *p != '\n' && (size_t)(out - path) + 1 < pathsz)
+		*out++ = *p++;
+	*out = 0;
+	return 1;
+}
+
+static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
+{
+	int fd;
+	char buf[4096];
+	char line[G2M_MAPS_LINE];
+	size_t linelen = 0;
+	uintptr_t cstart = 0, coff = 0;
+	char cpath[G2M_MAPS_PATH] = "";
+	int have = 0, pass;
+
+	fd = open("/proc/self/maps", O_RDONLY);
+	if (fd < 0)
+		return 0;
+	for (pass = 0; pass < 2; pass++) {
+		ssize_t n;
+
+		lseek(fd, 0, SEEK_SET);
+		linelen = 0;
+		while ((n = read(fd, buf, sizeof buf)) > 0) {
+			ssize_t i;
+
+			for (i = 0; i < n; i++) {
+				char c = buf[i];
+				uintptr_t start, end, off;
+				char path[G2M_MAPS_PATH];
+
+				if (c != '\n') {
+					if (linelen + 1 < sizeof line)
+						line[linelen++] = c;
+					continue;
+				}
+				line[linelen] = 0;
+				linelen = 0;
+				if (!g2m_parse_maps_line(line, &start, &end,
+							&off, path,
+							sizeof path))
+					continue;
+				if (pass == 0) {
+					if (addr >= start && addr < end) {
+						size_t plen;
+
+						cstart = start;
+						coff = off;
+						plen = strlen(path);
+						if (plen >= sizeof cpath)
+							plen = sizeof cpath - 1;
+						memcpy(cpath, path, plen);
+						cpath[plen] = 0;
+						have = 1;
+					}
+				} else if (have && off == 0
+					   && strcmp(path, cpath) == 0) {
+					*base_out = start;
+					close(fd);
+					return 1;
+				}
+			}
+		}
+		if (pass == 0 && !have)
+			break;
+	}
+	close(fd);
+	if (have) {
+		*base_out = cstart - coff;
+		return 1;
+	}
+	return 0;
+}
+
+/* Does the ELF object whose header is at BASE list libc.so.6 in DT_NEEDED? */
+static int g2m_object_needs_glibc(uintptr_t base)
+{
+	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
+	const Elf64_Phdr *ph;
+	const Elf64_Dyn *dyn = NULL, *d;
+	Elf64_Addr strtab = 0;
+	Elf64_Xword strsz = 0;
+	uintptr_t lo = UINTPTR_MAX, hi = 0;
+	uintptr_t st;
+	uintptr_t bias;
+	int i;
+
+	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0
+	    || eh->e_ident[EI_CLASS] != ELFCLASS64
+	    || eh->e_phentsize != sizeof(Elf64_Phdr) || !eh->e_phnum
+	    || eh->e_phnum > 128)
+		return 0;
+	/* The header address is the load bias only for ET_DYN; ET_EXEC
+	 * segments are already absolute. */
+	bias = eh->e_type == ET_EXEC ? 0 : base;
+	ph = (const Elf64_Phdr *)(base + eh->e_phoff);
+	for (i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type == PT_LOAD) {
+			uintptr_t start = bias + ph[i].p_vaddr;
+			uintptr_t end = start + ph[i].p_memsz;
+
+			if (end < start)
+				end = UINTPTR_MAX;
+			if (start < lo)
+				lo = start;
+			if (end > hi)
+				hi = end;
+		} else if (ph[i].p_type == PT_DYNAMIC) {
+			dyn = (const Elf64_Dyn *)(bias + ph[i].p_vaddr);
+		}
+	}
+	if (!dyn)
+		return 0;
+	for (d = dyn; d->d_tag != DT_NULL; d++) {
+		if (d->d_tag == DT_STRTAB)
+			strtab = d->d_un.d_ptr;
+		else if (d->d_tag == DT_STRSZ)
+			strsz = d->d_un.d_val;
+	}
+	if (!strtab)
+		return 0;
+	st = (uintptr_t)strtab;
+	if (st < lo || st >= hi) {
+		if (st > UINTPTR_MAX - bias)
+			return 0;
+		st += bias;
+		if (st < lo || st >= hi)
+			return 0;
+	}
+	for (d = dyn; d->d_tag != DT_NULL; d++) {
+		const char *name;
+
+		if (d->d_tag != DT_NEEDED)
+			continue;
+		if (strsz && d->d_un.d_val >= strsz)
+			continue;
+		name = (const char *)(st + d->d_un.d_val);
+		if (strcmp(name, "libc.so.6") == 0)
+			return 1;
+	}
+	return 0;
+}
+
+static int g2m_caller_is_glibc(uintptr_t address)
+{
+	uintptr_t base;
+
+	if (!address)
+		return 0;
+	if (!g2m_mapping_for(address, &base))
+		return 0;
+	return g2m_object_needs_glibc(base);
+}
+
+/*
+ * Call sites repeat; cache the answer by return address.  Two threads may
+ * classify the same address at once and store the same result.
+ */
+#define G2M_CLASS_CACHE 256
+
+struct g2m_class_cache {
+	uintptr_t address;
+	int glibc;
+};
+
+static struct g2m_class_cache g2m_class_cache[G2M_CLASS_CACHE];
+
+static int g2m_caller_is_glibc_cached(uintptr_t address)
+{
+	struct g2m_class_cache *slot =
+		&g2m_class_cache[(address >> 4) & (G2M_CLASS_CACHE - 1)];
+	int glibc;
+
+	if (__atomic_load_n(&slot->address, __ATOMIC_ACQUIRE) == address)
+		return __atomic_load_n(&slot->glibc, __ATOMIC_RELAXED);
+	glibc = g2m_caller_is_glibc(address);
+	__atomic_store_n(&slot->glibc, glibc, __ATOMIC_RELAXED);
+	__atomic_store_n(&slot->address, address, __ATOMIC_RELEASE);
+	return glibc;
+}
+
+#define G2M_CALLER_IS_GLIBC() \
+	g2m_caller_is_glibc_cached((uintptr_t)__builtin_return_address(0))
+
+/* ---- real pthread entry points --------------------------------------- */
+
+struct g2m_real_pthread {
+	int (*mutex_init)(pthread_mutex_t *, const pthread_mutexattr_t *);
+	int (*mutex_lock)(pthread_mutex_t *);
+	int (*mutex_trylock)(pthread_mutex_t *);
+	int (*mutex_timedlock)(pthread_mutex_t *, const struct timespec *);
+	int (*mutex_unlock)(pthread_mutex_t *);
+	int (*mutex_destroy)(pthread_mutex_t *);
+	int (*mutex_consistent)(pthread_mutex_t *);
+	int (*mutex_getprioceiling)(const pthread_mutex_t *, int *);
+	int (*mutex_setprioceiling)(pthread_mutex_t *, int, int *);
+	int (*attr_init)(pthread_mutexattr_t *);
+	int (*attr_destroy)(pthread_mutexattr_t *);
+	int (*attr_settype)(pthread_mutexattr_t *, int);
+	int (*attr_gettype)(const pthread_mutexattr_t *, int *);
+	int (*attr_setrobust)(pthread_mutexattr_t *, int);
+	int (*attr_getrobust)(const pthread_mutexattr_t *, int *);
+	int (*attr_setpshared)(pthread_mutexattr_t *, int);
+	int (*attr_getpshared)(const pthread_mutexattr_t *, int *);
+	int (*attr_setprotocol)(pthread_mutexattr_t *, int);
+	int (*attr_getprotocol)(const pthread_mutexattr_t *, int *);
+};
+
+static struct g2m_real_pthread g2m_real_fns;
+static int g2m_real_state; /* 0 uninitialized, 1 busy, 2 ready */
+
+static struct g2m_real_pthread *g2m_real(void)
+{
+	int state = __atomic_load_n(&g2m_real_state, __ATOMIC_ACQUIRE);
+
+	if (state == 2)
+		return &g2m_real_fns;
+	if (state == 0
+	    && __atomic_compare_exchange_n(&g2m_real_state, &state, 1, 0,
+					   __ATOMIC_ACQ_REL,
+					   __ATOMIC_ACQUIRE)) {
+		struct g2m_real_pthread *r = &g2m_real_fns;
+
+#define G2M_RESOLVE(field, name) \
+		r->field = (void *)dlsym(RTLD_NEXT, name); \
+		if (!r->field) abort()
+		G2M_RESOLVE(mutex_init, "pthread_mutex_init");
+		G2M_RESOLVE(mutex_lock, "pthread_mutex_lock");
+		G2M_RESOLVE(mutex_trylock, "pthread_mutex_trylock");
+		G2M_RESOLVE(mutex_timedlock, "pthread_mutex_timedlock");
+		G2M_RESOLVE(mutex_unlock, "pthread_mutex_unlock");
+		G2M_RESOLVE(mutex_destroy, "pthread_mutex_destroy");
+		G2M_RESOLVE(mutex_consistent, "pthread_mutex_consistent");
+		G2M_RESOLVE(mutex_getprioceiling, "pthread_mutex_getprioceiling");
+		G2M_RESOLVE(mutex_setprioceiling, "pthread_mutex_setprioceiling");
+		G2M_RESOLVE(attr_init, "pthread_mutexattr_init");
+		G2M_RESOLVE(attr_destroy, "pthread_mutexattr_destroy");
+		G2M_RESOLVE(attr_settype, "pthread_mutexattr_settype");
+		G2M_RESOLVE(attr_gettype, "pthread_mutexattr_gettype");
+		G2M_RESOLVE(attr_setrobust, "pthread_mutexattr_setrobust");
+		G2M_RESOLVE(attr_getrobust, "pthread_mutexattr_getrobust");
+		G2M_RESOLVE(attr_setpshared, "pthread_mutexattr_setpshared");
+		G2M_RESOLVE(attr_getpshared, "pthread_mutexattr_getpshared");
+		G2M_RESOLVE(attr_setprotocol, "pthread_mutexattr_setprotocol");
+		G2M_RESOLVE(attr_getprotocol, "pthread_mutexattr_getprotocol");
+#undef G2M_RESOLVE
+		__atomic_store_n(&g2m_real_state, 2, __ATOMIC_RELEASE);
+		return &g2m_real_fns;
+	}
+	while (__atomic_load_n(&g2m_real_state, __ATOMIC_ACQUIRE) != 2)
+		;
+	return &g2m_real_fns;
+}
+
+/* ---- registry -------------------------------------------------------- */
+
+#define G2M_MUTEX_SLOTS 1024
+#define G2M_MUTEX_TOMBSTONE ((uintptr_t)1)
+
+struct g2m_mutex_slot {
+	uintptr_t address;
+	pthread_mutex_t shadow;
+	unsigned char kind;
+	unsigned char robust;
+};
+
+static struct g2m_mutex_slot g2m_mutex_slots[G2M_MUTEX_SLOTS];
+static int g2m_registry_lock_word;
+
+static void g2m_registry_lock(void)
+{
+	int *lock = &g2m_registry_lock_word;
+
+	if (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) == 0)
+		return;
+	for (;;) {
+		while (__atomic_load_n(lock, __ATOMIC_RELAXED))
+			syscall(SYS_futex, lock, G2M_FUTEX_WAIT, 1,
+				NULL, NULL, 0);
+		if (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) == 0)
+			return;
+	}
+}
+
+static void g2m_registry_unlock(void)
+{
+	__atomic_store_n(&g2m_registry_lock_word, 0, __ATOMIC_RELEASE);
+	syscall(SYS_futex, &g2m_registry_lock_word, G2M_FUTEX_WAKE, 1,
+		NULL, NULL, 0);
+}
+
+static size_t g2m_slot_hash(uintptr_t address)
+{
+	return (address >> 4) & (G2M_MUTEX_SLOTS - 1);
+}
+
+static struct g2m_mutex_slot *g2m_slot_find(uintptr_t address)
+{
+	size_t i = g2m_slot_hash(address);
+	size_t n;
+
+	for (n = 0; n < G2M_MUTEX_SLOTS; n++) {
+		uintptr_t a = __atomic_load_n(&g2m_mutex_slots[i].address,
+					      __ATOMIC_ACQUIRE);
+
+		if (a == address)
+			return &g2m_mutex_slots[i];
+		if (a == 0)
+			return NULL;
+		i = (i + 1) & (G2M_MUTEX_SLOTS - 1);
+	}
+	return NULL;
+}
+
+/* Must be called with the registry lock held and no existing entry. */
+static struct g2m_mutex_slot *g2m_slot_insert(struct g2m_real_pthread *r,
+					     uintptr_t address, int kind,
+					     int robust, int *errp)
+{
+	struct g2m_mutex_slot *slot = NULL;
+	size_t i = g2m_slot_hash(address);
+	size_t tombstone = SIZE_MAX;
+	size_t n;
+
+	for (n = 0; n < G2M_MUTEX_SLOTS; n++) {
+		uintptr_t a = g2m_mutex_slots[i].address;
+
+		if (a == address)
+			return &g2m_mutex_slots[i];
+		if (a == G2M_MUTEX_TOMBSTONE) {
+			if (tombstone == SIZE_MAX)
+				tombstone = i;
+		} else if (a == 0) {
+			break;
+		}
+		i = (i + 1) & (G2M_MUTEX_SLOTS - 1);
+	}
+	if (n == G2M_MUTEX_SLOTS || g2m_mutex_slots[i].address != 0) {
+		if (tombstone == SIZE_MAX) {
+			*errp = ENOMEM;
+			return NULL;
+		}
+		i = tombstone;
+	} else if (tombstone != SIZE_MAX) {
+		i = tombstone;
+	}
+	slot = &g2m_mutex_slots[i];
+
+	{
+		pthread_mutexattr_t attr;
+		int e = r->attr_init(&attr);
+
+		if (!e)
+			e = r->attr_settype(&attr, kind);
+		if (!e && robust)
+			e = r->attr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
+		if (!e)
+			e = r->mutex_init(&slot->shadow, &attr);
+		r->attr_destroy(&attr);
+		if (e) {
+			*errp = e;
+			return NULL;
+		}
+	}
+	slot->kind = (unsigned char)kind;
+	slot->robust = (unsigned char)robust;
+	__atomic_store_n(&slot->address, address, __ATOMIC_RELEASE);
+	return slot;
+}
+
+/*
+ * glibc's pthread_mutex_t on x86-64, as far as the kind bits go:
+ * __lock(0) __count(4) __owner(8) __nusers(12) __kind(16) ...
+ */
+struct g2m_glibc_mutex {
+	int lock;
+	unsigned int count;
+	int owner;
+	unsigned int nusers;
+	int kind;
+};
+
+#define G2M_GLIBC_KIND_MASK 3
+#define G2M_GLIBC_ROBUST 16
+#define G2M_GLIBC_PI 32
+#define G2M_GLIBC_PP 64
+#define G2M_GLIBC_PSHARED 128
+
+static int g2m_glibc_mutex_kind(const pthread_mutex_t *m, int *kind,
+			       int *robust)
+{
+	struct g2m_glibc_mutex gm;
+
+	memcpy(&gm, m, sizeof gm);
+	if (gm.kind & G2M_GLIBC_PSHARED)
+		return ENOTSUP;
+	if (gm.kind & (G2M_GLIBC_PI | G2M_GLIBC_PP))
+		return ENOTSUP;
+	*kind = gm.kind & G2M_GLIBC_KIND_MASK;
+	if (*kind == PTHREAD_MUTEX_ADAPTIVE_NP)
+		*kind = PTHREAD_MUTEX_NORMAL; /* spinning not emulated */
+	*robust = (gm.kind & G2M_GLIBC_ROBUST) != 0;
+	return 0;
+}
+
+/* Is the object still in its initializer state, in either layout?  A lock
+ * taken by musl lives at offset 4/8, a glibc one at 0/8. */
+static int g2m_mutex_adoptable(const pthread_mutex_t *m)
+{
+	struct g2m_glibc_mutex gm;
+	int musl_lock, musl_waiters;
+
+	memcpy(&gm, m, sizeof gm);
+	memcpy(&musl_lock, (const char *)m + 4, sizeof musl_lock);
+	memcpy(&musl_waiters, (const char *)m + 8, sizeof musl_waiters);
+	return !gm.lock && !gm.owner && !musl_lock && !musl_waiters;
+}
+
+/*
+ * Find the shadow, creating it from the glibc object if needed.  When the
+ * object is a plain normal non-robust mutex, *FORWARDP is set: glibc and
+ * musl use identical all-zero initializers for those, and forwarding keeps
+ * musl condvars/rwlocks (which operate on the original object) working.
+ */
+static struct g2m_mutex_slot *g2m_slot_for(pthread_mutex_t *m, int *errp,
+					   int *forwardp)
+{
+	uintptr_t address = (uintptr_t)m;
+	struct g2m_mutex_slot *slot = g2m_slot_find(address);
+	int kind, robust, e;
+
+	*errp = 0;
+	*forwardp = 0;
+	if (slot)
+		return slot;
+	e = g2m_glibc_mutex_kind(m, &kind, &robust);
+	if (e) {
+		*errp = e;
+		return NULL;
+	}
+	if (kind == PTHREAD_MUTEX_NORMAL && !robust) {
+		*forwardp = 1;
+		return NULL;
+	}
+	if (!g2m_mutex_adoptable(m)) {
+		*errp = EINVAL;
+		return NULL;
+	}
+	g2m_registry_lock();
+	slot = g2m_slot_find(address);
+	if (!slot)
+		slot = g2m_slot_insert(g2m_real(), address, kind, robust,
+				       errp);
+	g2m_registry_unlock();
+	return slot;
+}
+
+static void g2m_slot_remove_locked(struct g2m_mutex_slot *slot)
+{
+	__atomic_store_n(&slot->address, G2M_MUTEX_TOMBSTONE,
+			 __ATOMIC_RELEASE);
+}
+
+/* musl's pthread_mutex_destroy never reports a locked mutex; glibc's does
+ * return EBUSY, so check the shadow's own lock word first. */
+static int g2m_shadow_busy(const pthread_mutex_t *m)
+{
+	int lock, waiters;
+
+	memcpy(&lock, (const char *)m + 4, sizeof lock);
+	memcpy(&waiters, (const char *)m + 8, sizeof waiters);
+	return lock != 0 || waiters != 0;
+}
+
+/* Remove a shadow if it exists and is not in use. */
+static int g2m_drop_shadow(pthread_mutex_t *m)
+{
+	struct g2m_mutex_slot *slot = g2m_slot_find((uintptr_t)m);
+	int e = 0;
+
+	if (!slot)
+		return 0;
+	g2m_registry_lock();
+	if (g2m_shadow_busy(&slot->shadow)) {
+		e = EBUSY;
+	} else {
+		g2m_real()->mutex_destroy(&slot->shadow);
+		g2m_slot_remove_locked(slot);
+	}
+	g2m_registry_unlock();
+	return e;
+}
+
+/* ---- mutex entry points ---------------------------------------------- */
+
+G2M_EXPORT int pthread_mutex_init(pthread_mutex_t *m,
+				  const pthread_mutexattr_t *attr)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_mutex_slot *slot;
+	int kind = PTHREAD_MUTEX_NORMAL, robust = 0, err = 0;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->mutex_init(m, attr);
+
+	if (attr) {
+		int ak;
+
+		memcpy(&ak, attr, sizeof ak);
+		if (((ak >> 28) & 3) != 0)
+			return ENOTSUP;
+		/* Read both encodings: a glibc caller sets bit 31/30, a
+		 * shim alias chain may have gone through musl's 7/2. */
+		if ((ak & (int)0x80000000u) || (ak & 128))
+			return ENOTSUP;
+		kind = ak & G2M_GLIBC_KIND_MASK;
+		if (kind == PTHREAD_MUTEX_ADAPTIVE_NP)
+			kind = PTHREAD_MUTEX_NORMAL; /* spinning not emulated */
+		robust = (ak & 0x40000000) || (ak & 4);
+	}
+
+	if (kind == PTHREAD_MUTEX_NORMAL && !robust) {
+		int e = g2m_drop_shadow(m);
+
+		if (e)
+			return e;
+		return r->mutex_init(m, NULL);
+	}
+
+	{
+		int e = g2m_drop_shadow(m);
+
+		if (e)
+			return e;
+	}
+
+	g2m_registry_lock();
+	slot = g2m_slot_find((uintptr_t)m);
+	if (!slot)
+		slot = g2m_slot_insert(r, (uintptr_t)m, kind, robust, &err);
+	g2m_registry_unlock();
+	if (!slot)
+		return err;
+
+	/* Mirror glibc's own initializer so a later lazy adoption sees the
+	 * same kind even after this object is destroyed and reused. */
+	{
+		struct g2m_glibc_mutex gm;
+
+		memset(&gm, 0, sizeof gm);
+		gm.kind = kind | (robust ? G2M_GLIBC_ROBUST : 0);
+		memcpy(m, &gm, sizeof gm);
+	}
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutex_lock(pthread_mutex_t *m)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_mutex_slot *slot;
+	int err, forward;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->mutex_lock(m);
+	slot = g2m_slot_for(m, &err, &forward);
+	if (!slot)
+		return forward ? r->mutex_lock(m) : err;
+	return r->mutex_lock(&slot->shadow);
+}
+
+G2M_EXPORT int pthread_mutex_trylock(pthread_mutex_t *m)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_mutex_slot *slot;
+	int err, forward;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->mutex_trylock(m);
+	slot = g2m_slot_for(m, &err, &forward);
+	if (!slot)
+		return forward ? r->mutex_trylock(m) : err;
+	return r->mutex_trylock(&slot->shadow);
+}
+
+G2M_EXPORT int pthread_mutex_timedlock(pthread_mutex_t *m,
+				       const struct timespec *abstime)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_mutex_slot *slot;
+	int err, forward;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->mutex_timedlock(m, abstime);
+	slot = g2m_slot_for(m, &err, &forward);
+	if (!slot)
+		return forward ? r->mutex_timedlock(m, abstime) : err;
+	return r->mutex_timedlock(&slot->shadow, abstime);
+}
+
+G2M_EXPORT int pthread_mutex_unlock(pthread_mutex_t *m)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_mutex_slot *slot;
+	int err, forward;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->mutex_unlock(m);
+	slot = g2m_slot_for(m, &err, &forward);
+	if (!slot)
+		return forward ? r->mutex_unlock(m) : err;
+	return r->mutex_unlock(&slot->shadow);
+}
+
+G2M_EXPORT int pthread_mutex_destroy(pthread_mutex_t *m)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_mutex_slot *slot;
+	int e;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->mutex_destroy(m);
+	slot = g2m_slot_find((uintptr_t)m);
+	if (!slot)
+		return g2m_shadow_busy(m) ? EBUSY : r->mutex_destroy(m);
+	g2m_registry_lock();
+	if (g2m_shadow_busy(&slot->shadow)) {
+		g2m_registry_unlock();
+		return EBUSY;
+	}
+	e = r->mutex_destroy(&slot->shadow);
+	if (!e)
+		g2m_slot_remove_locked(slot);
+	g2m_registry_unlock();
+	return e;
+}
+
+G2M_EXPORT int pthread_mutex_consistent(pthread_mutex_t *m)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_mutex_slot *slot;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->mutex_consistent(m);
+	slot = g2m_slot_find((uintptr_t)m);
+	if (!slot)
+		return EINVAL;
+	return r->mutex_consistent(&slot->shadow);
+}
+
+G2M_EXPORT int pthread_mutex_getprioceiling(const pthread_mutex_t *m,
+					    int *ceiling)
+{
+	struct g2m_real_pthread *r = g2m_real();
+
+	(void)ceiling;
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->mutex_getprioceiling(m, ceiling);
+	return ENOTSUP;
+}
+
+G2M_EXPORT int pthread_mutex_setprioceiling(pthread_mutex_t *m, int ceiling,
+					    int *old)
+{
+	struct g2m_real_pthread *r = g2m_real();
+
+	(void)ceiling;
+	(void)old;
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->mutex_setprioceiling(m, ceiling, old);
+	return ENOTSUP;
+}
+
+/* ---- mutex attribute entry points ------------------------------------ */
+
+#define G2M_ATTR_GET(var, attr) memcpy(&(var), (attr), sizeof(var))
+#define G2M_ATTR_SET(attr, var) memcpy((attr), &(var), sizeof(var))
+
+G2M_EXPORT int pthread_mutexattr_init(pthread_mutexattr_t *a)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v = 0;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_init(a);
+	G2M_ATTR_SET(a, v);
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_destroy(pthread_mutexattr_t *a)
+{
+	struct g2m_real_pthread *r = g2m_real();
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_destroy(a);
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_settype(pthread_mutexattr_t *a, int type)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_settype(a, type);
+	if (type < PTHREAD_MUTEX_NORMAL || type > PTHREAD_MUTEX_ADAPTIVE_NP)
+		return EINVAL;
+	/* Adaptive is accepted for glibc callers and kept in the attribute
+	 * so gettype round-trips.  The shadow is a plain normal mutex:
+	 * glibc's only semantic difference is optimistic spinning, which a
+	 * shim cannot provide (and which does not change correctness). */
+	G2M_ATTR_GET(v, a);
+	v = (int)(((unsigned)v & ~3u) | (unsigned)type);
+	G2M_ATTR_SET(a, v);
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_gettype(const pthread_mutexattr_t *a, int *type)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_gettype(a, type);
+	G2M_ATTR_GET(v, a);
+	*type = v & 3;
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_setrobust(pthread_mutexattr_t *a, int robust)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_setrobust(a, robust);
+	if (robust != PTHREAD_MUTEX_STALLED && robust != PTHREAD_MUTEX_ROBUST)
+		return EINVAL;
+	G2M_ATTR_GET(v, a);
+	if (robust == PTHREAD_MUTEX_ROBUST)
+		v |= 0x40000000 | 4; /* glibc bit 30, musl bit 2 */
+	else
+		v = (int)((unsigned)v & ~(0x40000000u | 4u));
+	G2M_ATTR_SET(a, v);
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_getrobust(const pthread_mutexattr_t *a,
+					   int *robust)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_getrobust(a, robust);
+	G2M_ATTR_GET(v, a);
+	*robust = (v & (0x40000000 | 4)) ? PTHREAD_MUTEX_ROBUST
+					: PTHREAD_MUTEX_STALLED;
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_setpshared(pthread_mutexattr_t *a, int shared)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_setpshared(a, shared);
+	if (shared != PTHREAD_PROCESS_PRIVATE && shared != PTHREAD_PROCESS_SHARED)
+		return EINVAL;
+	G2M_ATTR_GET(v, a);
+	if (shared == PTHREAD_PROCESS_SHARED)
+		v |= (int)0x80000000u | 128; /* glibc bit 31, musl bit 7 */
+	else
+		v = (int)((unsigned)v & ~(0x80000000u | 128u));
+	G2M_ATTR_SET(a, v);
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_getpshared(const pthread_mutexattr_t *a,
+					    int *shared)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_getpshared(a, shared);
+	G2M_ATTR_GET(v, a);
+	*shared = (v & ((int)0x80000000u | 128)) ? PTHREAD_PROCESS_SHARED
+						: PTHREAD_PROCESS_PRIVATE;
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_setprotocol(pthread_mutexattr_t *a, int proto)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_setprotocol(a, proto);
+	if (proto < PTHREAD_PRIO_NONE || proto > PTHREAD_PRIO_PROTECT)
+		return EINVAL;
+	G2M_ATTR_GET(v, a);
+	v = (int)(((unsigned)v & ~0x30000000u) | ((unsigned)proto << 28));
+	G2M_ATTR_SET(a, v);
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_getprotocol(const pthread_mutexattr_t *a,
+					     int *proto)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->attr_getprotocol(a, proto);
+	G2M_ATTR_GET(v, a);
+	*proto = (v >> 28) & 3;
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_setprioceiling(pthread_mutexattr_t *a,
+						int ceiling)
+{
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return ENOTSUP;
+	if (ceiling < 0 || ceiling > 0xfff)
+		return EINVAL;
+	G2M_ATTR_GET(v, a);
+	v = (int)(((unsigned)v & ~0x00fff000u)
+		  | ((unsigned)ceiling << 12));
+	G2M_ATTR_SET(a, v);
+	return 0;
+}
+
+G2M_EXPORT int pthread_mutexattr_getprioceiling(const pthread_mutexattr_t *a,
+						int *ceiling)
+{
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return ENOTSUP;
+	G2M_ATTR_GET(v, a);
+	*ceiling = (v >> 12) & 0xfff;
+	return 0;
+}
+
+/* ---- fork ------------------------------------------------------------------ */
+
+static void g2m_atfork_prepare(void)
+{
+	g2m_registry_lock();
+}
+
+static void g2m_atfork_parent(void)
+{
+	g2m_registry_unlock();
+}
+
+static void g2m_atfork_child(void)
+{
+	__atomic_store_n(&g2m_registry_lock_word, 0, __ATOMIC_RELEASE);
+}
+
+__attribute__((constructor))
+static void g2m_pthread_object_init(void)
+{
+	pthread_atfork(g2m_atfork_prepare, g2m_atfork_parent,
+		       g2m_atfork_child);
+}
+
