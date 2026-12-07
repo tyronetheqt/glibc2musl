@@ -17,9 +17,6 @@ CC=${CC:-cc}
 cc_cmd=${CC%% *}
 
 tmpbase=${TMPDIR:-/tmp}
-if [ -z "${TMPDIR:-}" ] && [ -d /tmp/opencode ] && [ -w /tmp/opencode ]; then
-	tmpbase=/tmp/opencode
-fi
 tmp=$(mktemp -d "$tmpbase/g2m-arch.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 130' INT

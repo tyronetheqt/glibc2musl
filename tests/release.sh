@@ -303,8 +303,11 @@ fi
 
 step 'Scanning tracked and shipped files for machine-specific references'
 patterns=$work/machine-patterns
-# Split so this script does not flag itself when committed.
-printf '%s\n' '/home/'"drybreakfast" >"$patterns"
+# Derived at runtime so this script does not embed a machine-specific path.
+: >"$patterns"
+if [ -n "${HOME:-}" ]; then
+	printf '%s\n' "$HOME" >>"$patterns"
+fi
 host=$(uname -n 2>/dev/null || :)
 [ -z "$host" ] || printf '%s\n' "$host" >>"$patterns"
 

@@ -1,7 +1,7 @@
 # Release readiness audit: glibc2musl 0.1.0+
 
 - **Audit date:** 2026-12-07
-- **Repository:** `/home/drybreakfast/Projects/glibc2musl`
+- **Repository:** project checkout at `<project root>`
 - **Audited revision:** `1158e77` (`Extend native shim compatibility`), branch `main`
 - **Environment:** Gentoo Linux x86-64, musl 1.2.6, kernel `6.18.65-gentoo-dist-bin`,
   GCC 16.2.1, GNU Make, Bubblewrap, `unsquashfs`, `mksquashfs`
@@ -86,10 +86,10 @@ local debug paths.
 | ID | Severity | Finding | Evidence |
 |---|---|---|---|
 | REL-01 | **P0 Blocker** | `HEAD` is not the `v0.1.0` release commit and has not been version-bumped. | `git describe --tags` = `v0.1.0-3-g1158e77`; `git diff --shortstat v0.1.0..HEAD` = `28 files changed, 8325 insertions(+), 144 deletions(-)`; `Makefile:8`, both scripts, README and docs all still say `0.1.0`. |
-| REL-02 | **P0 Blocker** | The public remote cannot be read anonymously; the release tag's presence there is unverified. | Anonymous fetch of `https://github.com/tyronetheqt/glibc2musl` returned HTTP 404; `git ls-remote origin` prompted for credentials; no `gh` CLI is installed. |
+| REL-02 | **P0 Blocker** | The public remote cannot be read anonymously; the release tag's presence there is unverified. | Anonymous fetch of `https://github.com/<owner>/glibc2musl` returned HTTP 404; `git ls-remote origin` prompted for credentials; no `gh` CLI is installed. |
 | REL-03 | **P1** | `docs/RELEASE.md` is a `0.1.0`-only document and is stale relative to `HEAD`. | `docs/RELEASE.md:1-3,75`; post-tag features (libmvec, regex bridge, `_Float128`, fd/linux compat) have no release-note entry there; README instead has a separate "Development after 0.1.0" section (`README.md:197`). |
 | REL-04 | **P1** | The version literal is duplicated beyond the three places the release notes name; a version bump breaks `check-install` unless `tests/install.sh` is also edited. | `docs/RELEASE.md:9-11` names `Makefile` and two scripts; `tests/install.sh:46-47,72` hardcode `glibc2musl-0.1.0`; README, DESIGN and RELEASE also contain the literal. |
-| REL-05 | **P1** | There is no enforced source-archive target. `.gitignore` protects only git-aware commands. | No `dist`/`tarball` target in `Makefile`; a naive `tar` of the working tree would include ignored `build/` and `vendor/`; `strings build/lib/libglibc2musl.so.1` contains `/home/drybreakfast/Projects/glibc2musl` debug paths. |
+| REL-05 | **P1** | There is no enforced source-archive target. `.gitignore` protects only git-aware commands. | No `dist`/`tarball` target in `Makefile`; a naive `tar` of the working tree would include ignored `build/` and `vendor/`; `strings build/lib/libglibc2musl.so.1` contains `<project root>` debug paths. |
 | REL-06 | **P2** | The loader reports `0.1` while everything else reports `0.1.0`. | `src/loader/loader.c:188` prints `glibc2musl loader 0.1`; `Makefile:8` and both scripts say `0.1.0`. The difference is documented at `docs/RELEASE.md:13-14`, but remains a consistency trap. |
 | REL-07 | **P2** | The shim advertises glibc `2.36` to applications, which is undocumented and differs from the `2.41` test fixture. | `include/g2m.h:17-19` (HEAD); `src/lib/version.c:8-12`; the test sysroot is Debian trixie glibc `2.41` (`tests/run.sh:18`). |
 | REL-08 | **P2** | Native-shim AppImage coverage exists but is not wired into any Make target. | `tests/shim-appimage.sh:1-14` ("not wired into make check"); no Makefile target invokes it. It passes when run manually (section 10). |
@@ -115,8 +115,8 @@ local debug paths.
 | Commits | 5 total: `2385371`, `5878a3d` (`Release 0.1.0`), `f25a0b8`, `b8727df`, `1158e77` |
 | Tags | `v0.1.0` (annotated, unsigned) on `5878a3d` |
 | Other refs | `refs/remotes/origin/main` only; no other branches, tags or stashes |
-| Remote | `origin https://github.com/tyronetheqt/glibc2musl.git` (fetch and push) |
-| Author identity in history | `usomi <50047354+tyronetheqt@users.noreply.github.com>` for every commit and the tag |
+| Remote | `origin https://github.com/<owner>/glibc2musl.git` (fetch and push) |
+| Author identity in history | configured Git identity (redacted), for every commit and the tag |
 | `git fsck` | Clean; no dangling or corrupt objects reported |
 | Largest object in history | 54,747-byte `docs/RESEARCH-SYMBOLS.md`; no accidentally committed binaries |
 
@@ -132,8 +132,8 @@ local debug paths.
   repository (privacy-positive) or a renamed/absent one. It also means tag
   presence on the remote and the correctness of `origin/main` cannot be
   confirmed live.
-- **Risk:** the remote URL exposes the GitHub account name `tyronetheqt`.
-  That is normal for a public project, but it should be a deliberate choice.
+- **Risk:** the remote URL exposes a GitHub account name. That is normal for
+  a public project, but it should be a deliberate choice.
 
 ## 4. Version consistency
 
@@ -218,11 +218,11 @@ shim tests, plus the native, libmvec, install and clean checks.
 A plain `tar czf` of the checkout would include `build/` and `vendor/`
 (gigabytes of third-party binaries, AppImage fixtures and a nested git
 repository) and compiled objects whose debug info embeds the local checkout
-path (`/home/drybreakfast/Projects/glibc2musl`).
+path (`<project root>`).
 
 ## 7. Install manifest and file modes
 
-A staged `make install DESTDIR=/tmp/opencode/g2m-audit-stage PREFIX=/usr` was
+A staged `make install DESTDIR=<tmp>/g2m-audit-stage PREFIX=/usr` was
 inspected:
 
 | Path | Mode |
@@ -251,10 +251,9 @@ inspected:
 Searches covered the tracked tree, every commit's patch, and the source
 archive:
 
-- `git grep` for `drybreakfast`, `tsuvie` (hostname), `usomi`, `tyrone`,
-  `/home/`, `/Users/`, `/run/host`, `/tmp/opencode` and
-  `Projects/glibc2musl`: the only hit is a generic comment
-  `# /home/user would put tests in /home/user/tests` in
+- `git grep` for the local username, hostname, author identity, `/home/`,
+  `/Users/`, `/run/host`, `<tmp>` and the checkout path: the only hit is a
+  generic comment `# /home/user would put tests in /home/user/tests` in
   `scripts/validate-build-dir.sh:36`.
 - `git log -p --all` for home-directory paths, personal mail domains, private
   key markers, GitHub/Stripe/AWS token shapes and `api_key`/`password`
@@ -263,7 +262,7 @@ archive:
   `xox[baprs]-`, `sk-` and `password =`: no hits.
 - High-entropy long-token scan produced only symbol names, documented paths
   and prose.
-- Commit and tag identity use GitHub's noreply address for `tyronetheqt`.
+- Commit and tag identity use a GitHub noreply address (identity redacted).
 
 **Verified:** no personal path, hostname or secret was found in tracked
 content or published history.
@@ -493,7 +492,7 @@ git archive HEAD | tar -t | wc -l           # 89
 git archive HEAD | wc -c                    # 737280
 make check                                 # in extracted archive; exit 0 with skips
 make check                                 # in v0.1.0 archive with fixture; exit 0
-make install DESTDIR=/tmp/opencode/g2m-audit-stage PREFIX=/usr
+make install DESTDIR=<tmp>/g2m-audit-stage PREFIX=/usr
 ./scripts/glibc2musl-run --version          # glibc2musl-run 0.1.0
 ./scripts/glibc2musl-setup --version        # glibc2musl-setup 0.1.0
 ./build/ld-linux-x86-64.so.2 --version      # glibc2musl loader 0.1

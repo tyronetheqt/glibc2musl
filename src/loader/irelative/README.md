@@ -63,9 +63,9 @@ range, and glibc relocates dependencies before dependents.
 --- a/ldso/dynlink.c
 +++ b/ldso/dynlink.c
 @@ -475,6 +475,14 @@
- 		case REL_RELATIVE:
- 			*reloc_addr = (size_t)base + addend;
- 			break;
+                case REL_RELATIVE:
+                        *reloc_addr = (size_t)base + addend;
+                        break;
 +#ifdef REL_IRELATIVE
 +		case REL_IRELATIVE:
 +			/* IFUNC-style relocation: there is no symbol and
@@ -74,9 +74,9 @@ range, and glibc relocates dependencies before dependents.
 +			*reloc_addr = (size_t)((void *(*)(void))((size_t)base + addend))();
 +			break;
 +#endif
- 		case REL_SYM_OR_REL:
- 			if (sym) *reloc_addr = sym_val + addend;
- 			else *reloc_addr = (size_t)base + addend;
+                case REL_SYM_OR_REL:
+                        if (sym) *reloc_addr = sym_val + addend;
+                        else *reloc_addr = (size_t)base + addend;
 --- a/arch/x86_64/reloc.h
 +++ b/arch/x86_64/reloc.h
 @@ -10,6 +10,7 @@
@@ -84,9 +84,9 @@ range, and glibc relocates dependencies before dependents.
  #define REL_TPOFF       R_X86_64_TPOFF64
  #define REL_TLSDESC     R_X86_64_TLSDESC
 +#define REL_IRELATIVE   R_X86_64_IRELATIVE
- 
+
  #define CRTJMP(pc,sp) __asm__ __volatile__( \
- 	"mov %1,%%rsp ; jmp *%0" : : "r"(pc), "r"(sp) : "memory" )
+        "mov %1,%%rsp ; jmp *%0" : : "r"(pc), "r"(sp) : "memory" )
 ```
 
 How it fits musl's `do_relocs()` structure:
