@@ -12,7 +12,10 @@
 #include <errno.h>
 #include <langinfo.h>
 #include <regex.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 /* ---- rawmemchr ------------------------------------------------------- */
 
@@ -133,4 +136,42 @@ G2M_EXPORT const char *strerrorname_np(int errnum)
 	    || (size_t)errnum >= sizeof g2m_errornames / sizeof g2m_errornames[0])
 		return NULL;
 	return g2m_errornames[errnum];
+}
+
+/* ---- group_member ---------------------------------------------------- */
+
+/*
+ * Nonzero when GID is the real or effective group or one of the
+ * supplementary groups.  Linux getgroups() reports only the
+ * supplementary list, so getgid()/getegid() are checked explicitly.
+ * Returns 0 on error without clobbering the errno of the failing call;
+ * successful calls leave errno untouched, as glibc's does.
+ */
+G2M_EXPORT int group_member(gid_t gid)
+{
+	gid_t *groups;
+	int n, i;
+
+	if (gid == getgid() || gid == getegid())
+		return 1;
+
+	n = getgroups(0, NULL);
+	if (n <= 0)
+		return 0;
+	groups = malloc((size_t)n * sizeof *groups);
+	if (!groups)
+		return 0;
+	n = getgroups(n, groups);
+	if (n < 0) {
+		free(groups);
+		return 0;
+	}
+	for (i = 0; i < n; i++) {
+		if (groups[i] == gid) {
+			free(groups);
+			return 1;
+		}
+	}
+	free(groups);
+	return 0;
 }

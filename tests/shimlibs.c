@@ -1,0 +1,312 @@
+/*
+ * Test for the companion shims loaded by name:
+ *   libselinux.so.1, libutempter.so.0, libsigsegv.so.2
+ *
+ * The libraries are loaded with dlopen() so the same test works both as a
+ * glibc-linked shim test (through the loader's library path) and as a native
+ * musl test (check-shimlibs, with the build directory on the library path).
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int failures;
+
+#define CHECK(cond) do {						\
+	if (!(cond)) {							\
+		printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);	\
+		failures++;						\
+	}								\
+} while (0)
+
+#define LOAD(handle, name, fn) do {					\
+	void *sym_ = dlsym((handle), (name));				\
+	if (!sym_) {							\
+		printf("FAIL dlsym %s: %s\n", (name), dlerror());	\
+		failures++;						\
+	} else {							\
+		(fn) = (__typeof__(fn))sym_;				\
+	}								\
+} while (0)
+
+static void *open_library(const char *name)
+{
+	void *handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+
+	if (!handle) {
+		printf("FAIL dlopen %s: %s\n", name, dlerror());
+		failures++;
+	}
+	return handle;
+}
+
+static int (*is_selinux_enabled_fn)(void);
+static int (*getfilecon_fn)(const char *, char **);
+static int (*getfilecon_raw_fn)(const char *, char **);
+static int (*lgetfilecon_fn)(const char *, char **);
+static int (*lgetfilecon_raw_fn)(const char *, char **);
+static int (*fgetfilecon_fn)(int, char **);
+static int (*fgetfilecon_raw_fn)(int, char **);
+static void (*freecon_fn)(char *);
+static int (*setfilecon_fn)(const char *, const char *);
+static int (*lsetfilecon_fn)(const char *, const char *);
+static int (*setfscreatecon_fn)(const char *);
+static int (*matchpathcon_fn)(const char *, mode_t, char **);
+
+static int (*utempter_add_record_fn)(int, const char *);
+static int (*utempter_remove_record_fn)(int);
+static int (*utempter_remove_added_record_fn)(int);
+
+typedef void (*sigsegv_handler_t)(void *fault_address, int serious);
+typedef void (*stackoverflow_handler_t)(int emergency, void *context,
+				       void *extra);
+static int (*sigsegv_install_handler_fn)(sigsegv_handler_t);
+static int (*sigsegv_deinstall_handler_fn)(void);
+static int (*stackoverflow_install_handler_fn)(stackoverflow_handler_t,
+					       void *, size_t);
+static int (*stackoverflow_deinstall_handler_fn)(void);
+
+static void test_selinux(void)
+{
+	char *con;
+	int fd;
+
+	if (!is_selinux_enabled_fn || !getfilecon_fn)
+		return;
+	CHECK(is_selinux_enabled_fn() == 0);
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getfilecon_fn("/tmp", &con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(getfilecon_raw_fn("/tmp", &con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(lgetfilecon_fn("/tmp", &con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(lgetfilecon_raw_fn("/tmp", &con) == -1);
+	CHECK(errno == ENODATA);
+	CHECK(con == NULL);
+
+	fd = open("/tmp", O_RDONLY | O_DIRECTORY);
+	CHECK(fd >= 0);
+	if (fd >= 0) {
+		con = (char *)0x1;
+		errno = 0;
+		CHECK(fgetfilecon_fn(fd, &con) == -1);
+		CHECK(errno == ENODATA);
+		CHECK(con == NULL);
+		con = (char *)0x1;
+		errno = 0;
+		CHECK(fgetfilecon_raw_fn(fd, &con) == -1);
+		CHECK(errno == ENODATA);
+		CHECK(con == NULL);
+		close(fd);
+	}
+
+	freecon_fn(NULL);
+
+	errno = 0;
+	CHECK(setfilecon_fn("/tmp", "system_u:object_r:tmp_t:s0") == -1);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	CHECK(lsetfilecon_fn("/tmp", "system_u:object_r:tmp_t:s0") == -1);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	CHECK(setfscreatecon_fn("system_u:object_r:tmp_t:s0") == -1);
+	CHECK(errno == ENOTSUP);
+
+	con = (char *)0x1;
+	errno = 0;
+	CHECK(matchpathcon_fn("/tmp", S_IFDIR | 0755, &con) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(con == NULL);
+
+	printf("selinux: disabled, label queries fail with ENODATA, setters ENOTSUP\n");
+}
+
+/* A pty gives utempter a real tty name; /dev/null is the fallback. */
+static int open_test_tty(int *master)
+{
+	char *name;
+	int fd;
+
+	*master = posix_openpt(O_RDWR | O_NOCTTY);
+	if (*master < 0)
+		return open("/dev/null", O_RDWR);
+	if (grantpt(*master) != 0 || unlockpt(*master) != 0 ||
+	    !(name = ptsname(*master))) {
+		close(*master);
+		*master = -1;
+		return open("/dev/null", O_RDWR);
+	}
+	fd = open(name, O_RDWR | O_NOCTTY);
+	if (fd < 0) {
+		close(*master);
+		*master = -1;
+	}
+	return fd;
+}
+
+static void test_utempter(void)
+{
+	int master = -1;
+	int fd = open_test_tty(&master);
+	int r;
+
+	if (!utempter_add_record_fn)
+		return;
+	CHECK(fd >= 0);
+	if (fd < 0)
+		return;
+
+	errno = 0;
+	r = utempter_add_record_fn(fd, "g2m-test");
+	if (r == 0) {
+		CHECK(utempter_remove_added_record_fn(fd) == 0);
+		printf("utempter: add/remove_added_record succeeded\n");
+	} else {
+		CHECK(errno != 0);
+		printf("utempter: add_record -> -1/%s (real error, not faked success)\n",
+		       strerror(errno));
+		/* Nothing was added for this fd, so removal is a no-op success. */
+		errno = 0;
+		CHECK(utempter_remove_added_record_fn(fd) == 0);
+	}
+	close(fd);
+	if (master >= 0)
+		close(master);
+}
+
+static char overflow_stack[64 * 1024] __attribute__((aligned(16)));
+static volatile int recurse_stop;
+
+static void overflow_handler(int emergency, void *context, void *extra)
+{
+	(void)emergency;
+	(void)context;
+	(void)extra;
+	_exit(42);
+}
+
+static void segv_handler(void *fault_address, int serious)
+{
+	(void)fault_address;
+	(void)serious;
+	_exit(43);
+}
+
+__attribute__((noinline)) static int recurse(volatile char *prev, int depth)
+{
+	volatile char frame[4096];
+
+	if (recurse_stop)
+		return depth;
+	frame[0] = (char)depth;
+	frame[1] = prev ? *prev : 1;
+	return recurse(frame, depth + 1) + frame[0];
+}
+
+static void test_sigsegv(void)
+{
+	pid_t pid;
+	int status;
+
+	if (!sigsegv_install_handler_fn)
+		return;
+	CHECK(sigsegv_install_handler_fn(segv_handler) == 0);
+	pid = fork();
+	if (pid == 0) {
+		*(volatile int *)0 = 1;
+		_exit(99);
+	}
+	CHECK(pid > 0);
+	status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 43);
+	CHECK(sigsegv_deinstall_handler_fn() == 0);
+	printf("sigsegv: ordinary fault handler ran\n");
+
+	CHECK(stackoverflow_install_handler_fn(overflow_handler, overflow_stack,
+					       sizeof overflow_stack) == 0);
+	pid = fork();
+	if (pid == 0) {
+		recurse(NULL, 0);
+		_exit(98);
+	}
+	CHECK(pid > 0);
+	status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+	CHECK(stackoverflow_deinstall_handler_fn() == 0);
+	printf("sigsegv: stack overflow handler ran on the alternate stack\n");
+}
+
+int main(void)
+{
+	void *selinux = open_library("libselinux.so.1");
+	void *utempter = open_library("libutempter.so.0");
+	void *sigsegv = open_library("libsigsegv.so.2");
+
+	if (selinux) {
+		LOAD(selinux, "is_selinux_enabled", is_selinux_enabled_fn);
+		LOAD(selinux, "getfilecon", getfilecon_fn);
+		LOAD(selinux, "getfilecon_raw", getfilecon_raw_fn);
+		LOAD(selinux, "lgetfilecon", lgetfilecon_fn);
+		LOAD(selinux, "lgetfilecon_raw", lgetfilecon_raw_fn);
+		LOAD(selinux, "fgetfilecon", fgetfilecon_fn);
+		LOAD(selinux, "fgetfilecon_raw", fgetfilecon_raw_fn);
+		LOAD(selinux, "freecon", freecon_fn);
+		LOAD(selinux, "setfilecon", setfilecon_fn);
+		LOAD(selinux, "lsetfilecon", lsetfilecon_fn);
+		LOAD(selinux, "setfscreatecon", setfscreatecon_fn);
+		LOAD(selinux, "matchpathcon", matchpathcon_fn);
+		test_selinux();
+	}
+	if (utempter) {
+		LOAD(utempter, "utempter_add_record", utempter_add_record_fn);
+		LOAD(utempter, "utempter_remove_record", utempter_remove_record_fn);
+		LOAD(utempter, "utempter_remove_added_record",
+		     utempter_remove_added_record_fn);
+		test_utempter();
+	}
+	if (sigsegv) {
+		LOAD(sigsegv, "sigsegv_install_handler",
+		     sigsegv_install_handler_fn);
+		LOAD(sigsegv, "sigsegv_deinstall_handler",
+		     sigsegv_deinstall_handler_fn);
+		LOAD(sigsegv, "stackoverflow_install_handler",
+		     stackoverflow_install_handler_fn);
+		LOAD(sigsegv, "stackoverflow_deinstall_handler",
+		     stackoverflow_deinstall_handler_fn);
+		test_sigsegv();
+	}
+
+	if (failures) {
+		printf("shimlibs: %d failure(s)\n", failures);
+		return 1;
+	}
+	puts("shimlibs OK");
+	return 0;
+}

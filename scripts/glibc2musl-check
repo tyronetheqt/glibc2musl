@@ -1,0 +1,519 @@
+#!/bin/sh
+# glibc2musl-check - classify a glibc program's native-shim dependencies.
+#
+# Runs the checkout's musl loader stub with --list, so the libraries are
+# resolved without a glibc runtime, then classifies every resolved object.
+# Read-only: the target and the system are never modified.
+set -eu
+
+version=0.1.0
+prog=glibc2musl-check
+
+usage() {
+	cat <<'EOF'
+Usage: glibc2musl-check [--shim-dir DIR] [--json] PROGRAM
+       glibc2musl-check --help
+
+Classify the dependencies of an ELF PROGRAM for native shim mode
+(glibc2musl-run --shim) without starting a glibc runtime.
+
+The shim directory is --shim-dir, then G2M_LIBDIR, then the checkout's
+build/lib, then the installed lib/glibc2musl. The loader stub is the
+checkout's build/ld-linux-x86-64.so.2; G2M_MUSL_LOADER selects the musl
+loader it re-execs (default /lib/ld-musl-x86_64.so.1). LD_LIBRARY_PATH is
+searched after the shim directory, as glibc2musl-run does.
+
+Each resolved library is classified as:
+  musl          musl libc/loader (libc, libm, libpthread, ... are built in)
+  shim          under the shim directory
+  host          elsewhere on the host (outside the project/runtime)
+  glibc-runtime under a glibc runtime path (usr/lib/x86_64-linux-gnu, ...)
+  missing       not resolvable / load error
+
+A loaded shared object that declares NEEDED libc.so.6 is glibc-built and is
+reported as a risk when it is mixed into the musl process. A host object
+built for a different libc than the app is only a warning.
+
+Exit status: 0 = OK, 1 = RISK, 2 = FAIL.
+EOF
+}
+
+die() {
+	printf '%s: %s\n' "$prog" "$*" >&2
+	exit 2
+}
+
+# Locate this script like glibc2musl-run does, so a checkout's build/
+# directory is found even when the script is invoked through a symlink.
+self=$0
+case $self in
+	*/*) ;;
+	*)
+		self=$(command -v -- "$self" || :)
+		if [ -z "$self" ] && [ -f "$0" ]; then
+			self=./$0
+		fi
+		[ -n "$self" ] || die "cannot locate $0"
+		;;
+esac
+script_path=$(realpath -e -- "$self") || die "cannot resolve script path: $self"
+script_dir=$(dirname -- "$script_path")
+checkout_build=
+if [ "${script_dir##*/}" = scripts ]; then
+	checkout_build=$script_dir/../build
+fi
+
+json=false
+shim_dir=
+target=
+while [ "$#" -gt 0 ]; do
+	case $1 in
+		--help|-h) usage; exit 0 ;;
+		--json) json=true; shift ;;
+		--shim-dir)
+			[ "$#" -ge 2 ] && [ -n "$2" ] || die '--shim-dir requires a directory'
+			shim_dir=$2
+			shift 2
+			;;
+		--) shift; break ;;
+		-*) die "unknown option: $1" ;;
+		*) break ;;
+	esac
+done
+[ "$#" -eq 1 ] || die 'exactly one PROGRAM is required (see --help)'
+target=$1
+
+loader_name=ld-linux-x86-64.so.2
+if [ -z "$shim_dir" ]; then
+	if [ -n "$checkout_build" ] && [ -x "$checkout_build/$loader_name" ]; then
+		shim_dir=${G2M_LIBDIR:-$checkout_build/lib}
+	else
+		shim_dir=${G2M_LIBDIR:-$script_dir/../lib/glibc2musl}
+	fi
+fi
+[ -d "$shim_dir" ] || die "shim directory not found: $shim_dir"
+shim_dir=$(realpath -e -- "$shim_dir") || die "cannot resolve shim directory: $shim_dir"
+case $shim_dir in
+	*[[:space:]:]*) die "shim directory contains a library-list separator: $shim_dir" ;;
+esac
+if [ -n "$checkout_build" ] && [ -x "$checkout_build/$loader_name" ]; then
+	loader=$checkout_build/$loader_name
+elif [ -x "$shim_dir/$loader_name" ]; then
+	loader=$shim_dir/$loader_name
+else
+	die "loader stub not found; build it with make (looked for $checkout_build/$loader_name)"
+fi
+loader=$(realpath -e -- "$loader") || die "cannot resolve loader: $loader"
+musl_loader=${G2M_MUSL_LOADER:-/lib/ld-musl-x86_64.so.1}
+musl_real=$(realpath -e -- "$musl_loader" 2>/dev/null || :)
+
+target_ok=true
+if [ ! -e "$target" ] || [ -d "$target" ] || [ ! -r "$target" ]; then
+	target_ok=false
+fi
+
+tmpdir=${TMPDIR:-/tmp}
+[ -d "$tmpdir" ] && [ -w "$tmpdir" ] ||
+	die "temporary directory is not a directory or not writable: $tmpdir"
+work=$(mktemp -d "$tmpdir/glibc2musl-check.XXXXXXXX") || die 'cannot create temporary directory'
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+list_out=$work/list.out
+list_err=$work/list.err
+entries=$work/entries
+warns=$work/warnings
+risks=$work/risks
+fails=$work/failures
+missing=$work/missing
+: >"$list_out"
+: >"$list_err"
+: >"$entries"
+: >"$warns"
+: >"$risks"
+: >"$fails"
+: >"$missing"
+
+# --- reporting helpers ----------------------------------------------------
+
+json_escape() {
+	printf '%s' "$1" | tr -d '\000-\037' |
+		sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+# Fields are never empty: tab is IFS whitespace, so read would collapse
+# consecutive delimiters and shift the remaining fields.
+record() { # CLASS NAME PATH BUILD DETAIL
+	printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "${3:--}" "${4:-unknown}" "${5:--}" >>"$entries"
+}
+
+add_warning() {
+	printf '%s\n' "$*" >>"$warns"
+}
+
+add_risk() {
+	printf '%s\n' "$*" >>"$risks"
+}
+
+add_fail() {
+	printf '%s\n' "$*" >>"$fails"
+}
+
+add_missing() { # NAME DETAIL
+	if grep -qxF -e "$1" "$missing" 2>/dev/null; then
+		return 0
+	fi
+	printf '%s\n' "$1" >>"$missing"
+	record missing "$1" - unknown "$2"
+}
+
+# Print glibc, musl or unknown from an ELF object's DT_NEEDED entries.
+# The libc soname is the build marker used by the shim itself: glibc
+# objects need libc.so.6, musl objects need libc.so.
+elf_build() { # FILE
+	_eb_file=$1
+	_eb_build=unknown
+	if [ -f "$_eb_file" ] && command -v readelf >/dev/null 2>&1; then
+		_eb_needed=$(LC_ALL=C readelf -dW -- "$_eb_file" 2>/dev/null |
+			sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+		for _eb_name in $_eb_needed; do
+			case $_eb_name in
+				libc.so.6) _eb_build=glibc ;;
+				libc.so)
+					[ "$_eb_build" = glibc ] || _eb_build=musl
+					;;
+			esac
+		done
+	fi
+	printf '%s\n' "$_eb_build"
+}
+
+# musl's loader answers libc, libm, libpthread, libdl, librt, libutil and
+# libxnet from itself; for those it prints the interpreter path instead of
+# a real file. Anything resolving to the configured musl loader is also
+# musl-provided.
+is_musl_provided() { # NAME PATH
+	case $1 in
+		libc.so*|libpthread.so*|libm.so*|libdl.so*|librt.so*|libutil.so*|libxnet.so*)
+			return 0
+			;;
+	esac
+	[ -n "$musl_real" ] || return 1
+	_mp_real=$(realpath -e -- "$2" 2>/dev/null || :)
+	[ -n "$_mp_real" ] && [ "$_mp_real" = "$musl_real" ]
+}
+
+classify() { # NAME PATH -> musl|shim|host|glibc-runtime|missing
+	_c_name=$1
+	_c_path=$2
+	case $_c_path in
+		''|'not found') printf '%s\n' missing; return 0 ;;
+	esac
+	if is_musl_provided "$_c_name" "$_c_path"; then
+		printf '%s\n' musl
+		return 0
+	fi
+	_c_real=$(realpath -e -- "$_c_path" 2>/dev/null || :)
+	[ -n "$_c_real" ] || _c_real=$_c_path
+	case $_c_real in
+		"$shim_dir"|"$shim_dir"/*) printf '%s\n' shim; return 0 ;;
+	esac
+	case $_c_real in
+		*/usr/lib/x86_64-linux-gnu/*|*/lib/x86_64-linux-gnu/*|\
+		*/ld-linux-x86-64.so.2|*/ld-linux.so.2|*/libc.so.6|*/libc-*.so)
+			printf '%s\n' glibc-runtime
+			return 0
+			;;
+	esac
+	if [ -e "$_c_real" ]; then
+		printf '%s\n' host
+	else
+		printf '%s\n' missing
+	fi
+}
+
+handle_lib() { # NAME PATH
+	_h_name=$1
+	_h_path=$2
+	_h_class=$(classify "$_h_name" "$_h_path")
+	_h_build=unknown
+	case $_h_class in
+		musl)
+			record musl "$_h_name" "$_h_path" unknown 'musl self-provided'
+			;;
+		shim)
+			_h_build=$(elf_build "$_h_path")
+			record shim "$_h_name" "$_h_path" "$_h_build" -
+			if [ "$_h_build" = glibc ]; then
+				add_risk "$_h_name is glibc-built (NEEDED libc.so.6) but is loaded as a shim"
+			fi
+			;;
+		glibc-runtime)
+			_h_build=$(elf_build "$_h_path")
+			record glibc-runtime "$_h_name" "$_h_path" "$_h_build" -
+			add_risk "$_h_name resolves to a glibc runtime path: $_h_path"
+			;;
+		host)
+			_h_build=$(elf_build "$_h_path")
+			record host "$_h_name" "$_h_path" "$_h_build" -
+			case $_h_build in
+				glibc)
+					add_risk "$_h_name is glibc-built (NEEDED libc.so.6) and would be loaded into the musl process"
+					;;
+				musl)
+					if [ "$app_build" = glibc ]; then
+						add_warning "$_h_name is musl-built (NEEDED libc.so) but the app is glibc-built; ABI mismatch possible"
+					fi
+					;;
+			esac
+			;;
+		*)
+			if [ "$_h_path" = 'not found' ]; then
+				add_missing "$_h_name" 'not found'
+			else
+				add_missing "$_h_name" "resolved path not found: $_h_path"
+			fi
+			;;
+	esac
+}
+
+# --- resolve the dependency graph ----------------------------------------
+
+app_build=unknown
+interp=
+list_status=0
+
+if [ "$target_ok" = true ]; then
+	app_build=$(elf_build "$target")
+	libpath=$shim_dir
+	if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+		libpath=$libpath:$LD_LIBRARY_PATH
+	fi
+	set +e
+	G2M_LIBDIR=$shim_dir LC_ALL=C "$loader" --library-path "$libpath" \
+		--list -- "$target" >"$list_out" 2>"$list_err"
+	list_status=$?
+	set -e
+else
+	add_fail "target is not a readable file: $target"
+fi
+
+while IFS= read -r line || [ -n "$line" ]; do
+	rest=$line
+	case $rest in
+		"	"*) rest=${rest#	} ;;
+	esac
+	case $rest in
+		*' => '*)
+			name=${rest%% => *}
+			path=${rest#* => }
+			case $path in
+				*' ('*')') path=${path% (*} ;;
+			esac
+			handle_lib "$name" "$path"
+			;;
+		*' (0x'*')'|*' (nil)')
+			if [ -z "$interp" ]; then
+				interp=${rest% (*}
+			fi
+			;;
+		'Error loading shared library '*)
+			rest=${rest#Error loading shared library }
+			add_missing "${rest%%:*}" "${rest#*: }"
+			;;
+		'')
+			;;
+		*)
+			add_warning "loader output: $rest"
+			;;
+	esac
+done <"$list_out"
+
+while IFS= read -r line || [ -n "$line" ]; do
+	case $line in
+		'Error loading shared library '*)
+			rest=${line#Error loading shared library }
+			add_missing "${rest%%:*}" "${rest#*: }"
+			;;
+		'Error relocating '*)
+			add_risk "shim symbol gap: ${line#Error relocating }"
+			;;
+		*'Not a valid dynamic program'*)
+			add_fail "$line"
+			;;
+		'glibc2musl: '*)
+			add_fail "${line#glibc2musl: }"
+			;;
+		'musl libc '*)
+			add_fail "loader usage error: $line"
+			;;
+		*'cannot load'*|*'cannot execute'*|*'cannot read'*)
+			add_fail "$line"
+			;;
+		'')
+			;;
+		*)
+			add_warning "loader diagnostic: $line"
+			;;
+	esac
+done <"$list_err"
+
+if [ "$list_status" -ne 0 ] && [ ! -s "$risks" ] && [ ! -s "$fails" ] &&
+	[ ! -s "$missing" ]; then
+	add_risk "loader exited with status $list_status"
+fi
+if ! command -v readelf >/dev/null 2>&1; then
+	add_warning 'readelf not found; ELF build checks were skipped'
+fi
+
+# --- summary -------------------------------------------------------------
+
+count_class() {
+	grep -c "^$1	" "$entries" 2>/dev/null || :
+}
+
+n_musl=$(count_class musl)
+n_shim=$(count_class shim)
+n_host=$(count_class host)
+n_glibc=$(count_class glibc-runtime)
+n_missing=$(count_class missing)
+
+if [ -s "$fails" ] || [ -s "$missing" ]; then
+	verdict=FAIL
+	code=2
+elif [ -s "$risks" ]; then
+	verdict=RISK
+	code=1
+else
+	verdict=OK
+	code=0
+fi
+
+case $verdict in
+	OK) verdict_text='OK (shim-compatible enough to try)' ;;
+	RISK) verdict_text='RISK (mixed or incomplete shim; expect failures)' ;;
+	FAIL) verdict_text='FAIL (missing or unloadable dependency)' ;;
+esac
+
+case $app_build in
+	glibc) app_text='glibc-built (NEEDED libc.so.6) - shim target' ;;
+	musl) app_text='musl-built (NEEDED libc.so) - native' ;;
+	*) app_text='unknown or static build' ;;
+esac
+
+print_report() {
+	printf '%s %s\n' "$prog" "$version"
+	printf 'target:   %s\n' "$target"
+	printf 'shim dir: %s\n' "$shim_dir"
+	printf 'loader:   %s\n' "$loader"
+	printf 'musl:     %s\n' "$musl_loader"
+	if [ -n "$interp" ]; then
+		printf 'interp:   %s (requested by the ELF; served by musl in shim mode)\n' "$interp"
+	fi
+	printf 'app:      %s\n' "$app_text"
+	printf '\nlibraries:\n'
+	for class in musl shim host glibc-runtime missing; do
+		grep "^$class	" "$entries" 2>/dev/null |
+			while IFS='	' read -r cls name path build detail; do
+				case $cls in
+					musl) tag=MUSL ;;
+					shim) tag=SHIM ;;
+					host) tag=HOST ;;
+					glibc-runtime) tag=GLIBC-RUNTIME ;;
+					*) tag=MISSING ;;
+				esac
+				if [ "$path" != - ]; then
+					printf '  %-13s %s -> %s' "$tag" "$name" "$path"
+				else
+					printf '  %-13s %s' "$tag" "$name"
+				fi
+				if [ "$build" != unknown ]; then
+					printf ' [%s-built]' "$build"
+				fi
+				if [ "$detail" != - ]; then
+					printf ' (%s)' "$detail"
+				fi
+				printf '\n'
+			done
+	done
+	if [ -s "$warns" ]; then
+		printf '\nwarnings:\n'
+		sed 's/^/  - /' "$warns"
+	fi
+	if [ -s "$risks" ]; then
+		printf '\nrisks:\n'
+		sed 's/^/  - /' "$risks"
+	fi
+	if [ -s "$fails" ]; then
+		printf '\nerrors:\n'
+		sed 's/^/  - /' "$fails"
+	fi
+	printf '\nsummary: %s musl, %s shim, %s host, %s glibc-runtime, %s missing\n' \
+		"$n_musl" "$n_shim" "$n_host" "$n_glibc" "$n_missing"
+	printf 'verdict: %s\n' "$verdict_text"
+}
+
+print_json_array() { # FILE
+	_pj_first=true
+	printf '['
+	while IFS= read -r _pj_line || [ -n "$_pj_line" ]; do
+		if [ "$_pj_first" = true ]; then
+			_pj_first=false
+		else
+			printf ', '
+		fi
+		printf '"%s"' "$(json_escape "$_pj_line")"
+	done <"$1"
+	printf ']'
+}
+
+print_json() {
+	printf '{\n'
+	printf '  "target": "%s",\n' "$(json_escape "$target")"
+	printf '  "shim_dir": "%s",\n' "$(json_escape "$shim_dir")"
+	printf '  "loader": "%s",\n' "$(json_escape "$loader")"
+	printf '  "musl_loader": "%s",\n' "$(json_escape "$musl_loader")"
+	printf '  "interpreter": "%s",\n' "$(json_escape "$interp")"
+	printf '  "app_build": "%s",\n' "$app_build"
+	printf '  "libraries": ['
+	_json_first=true
+	while IFS='	' read -r cls name path build detail; do
+		if [ "$path" = - ]; then path=; fi
+		if [ "$detail" = - ]; then detail=; fi
+		if [ "$_json_first" = true ]; then
+			_json_first=false
+			printf '\n'
+		else
+			printf ',\n'
+		fi
+		printf '    {"name": "%s", "path": "%s", "class": "%s", "build": "%s", "detail": "%s"}' \
+			"$(json_escape "$name")" "$(json_escape "$path")" \
+			"$(json_escape "$cls")" "$(json_escape "$build")" \
+			"$(json_escape "$detail")"
+	done <"$entries"
+	if [ "$_json_first" = true ]; then
+		printf '],\n'
+	else
+		printf '\n  ],\n'
+	fi
+	printf '  "missing": '
+	print_json_array "$missing"
+	printf ',\n  "warnings": '
+	print_json_array "$warns"
+	printf ',\n  "risks": '
+	print_json_array "$risks"
+	printf ',\n  "errors": '
+	print_json_array "$fails"
+	printf ',\n  "verdict": "%s",\n' "$verdict"
+	printf '  "exit": %s\n' "$code"
+	printf '}\n'
+}
+
+if [ "$json" = true ]; then
+	print_json
+else
+	print_report
+fi
+exit "$code"

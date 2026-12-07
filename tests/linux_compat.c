@@ -652,10 +652,15 @@ static void test_cleanup_cancel(void)
 static void *exit_thread(void *arg)
 {
 	struct cleanup_log *log = arg;
-	struct cleanup_rec r = { log, 7 };
+	struct cleanup_rec a = { log, 7 }, b = { log, 8 };
 
-	pthread_cleanup_push(record_cleanup, &r);
+	/* Two registered glibc buffers: the first unwind_next re-enters
+	 * pthread_exit, which must keep running the older cleanup and must
+	 * keep the caller's exit value. */
+	pthread_cleanup_push(record_cleanup, &a);
+	pthread_cleanup_push(record_cleanup, &b);
 	pthread_exit((void *)0x1234);
+	pthread_cleanup_pop(0);
 	pthread_cleanup_pop(0);
 	return NULL;
 }
@@ -670,7 +675,8 @@ static void test_cleanup_exit(void)
 	CHECK(pthread_create(&t, NULL, exit_thread, &log) == 0);
 	CHECK(pthread_join(t, &ret) == 0);
 	CHECK(ret == (void *)0x1234);
-	CHECK(log.n == 1 && log.order[0] == 7);
+	CHECK(log.n == 2);
+	CHECK(log.order[0] == 8 && log.order[1] == 7);
 }
 
 static void test_cleanup_defer(void)

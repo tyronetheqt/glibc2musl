@@ -1,0 +1,241 @@
+.TH GLIBC2MUSL-RUN 1 "December 2026" "glibc2musl 0.2.0" "User Commands"
+.SH NAME
+glibc2musl\-run \- run glibc-linked programs and AppImages on an x86-64 musl host
+.SH SYNOPSIS
+.B glibc2musl\-run
+.RB [ \-\-runtime
+.IR LIBDIR ]
+.RB [ \-\-appimage ]
+.RB [ \-\- ]
+.I PROGRAM
+.RI [ ARG ...]
+.br
+.B glibc2musl\-run
+.B \-\-shim
+.RB [ \-\- ]
+.I PROGRAM
+.RI [ ARG ...]
+.br
+.B glibc2musl\-run
+.B \-\-setup
+.RB [ \-\-desktop ]
+.RB [ \-\-runtime
+.IR LIBDIR ]
+.br
+.B glibc2musl\-run
+.B \-\-version
+.SH DESCRIPTION
+.B glibc2musl\-run
+starts a glibc-linked Linux program on an x86-64 musl host in one of two
+modes.
+.PP
+The default
+.B runtime
+mode mounts a real Debian-style glibc runtime and glibc's own loader where
+the executable expects them, inside a private Bubblewrap mount namespace.
+Glibc handles symbol versions, IFUNC, TLS, constructors and
+.BR dlopen (3)
+normally.  The runtime replaces only
+.I /usr/lib/x86_64\-linux\-gnu
+and the ELF interpreter path.  Libraries the runtime does not provide may
+fall back to host libraries, which are incompatible with glibc on a musl
+host; every required glibc-built dependency must be added to the runtime
+explicitly.
+.PP
+.B \-\-shim
+mode instead runs the program on musl's loader with
+.B libglibc2musl.so.1
+preloaded.  It supplies a selected subset of glibc symbols and is
+.B experimental
+and incomplete; it is not a full glibc ABI and does not enforce glibc
+symbol versions.  Mixing glibc and musl shared objects in one process is
+unsupported.
+.PP
+.I PROGRAM
+may be an executable path, a command on
+.BR PATH ,
+or a Type 2 AppImage in the current directory.  Type 2 AppImages are
+detected automatically and run without a FUSE mount.  In shim mode a Type 2
+AppImage is extracted to a temporary directory and its
+.B AppRun
+is started through the shim when it requests GNU's loader.
+.SH OPTIONS
+.TP
+.BI \-\-runtime " LIBDIR"
+Use the glibc runtime in
+.IR LIBDIR .
+This overrides
+.B G2M_RUNTIME
+and the default search.  It cannot be combined with
+.BR \-\-shim .
+.TP
+.B \-\-appimage
+Treat
+.I PROGRAM
+as an AppImage even when its name does not end in
+.BR .AppImage .
+.TP
+.B \-\-shim
+Use the musl-backed compatibility shim instead of a glibc runtime.
+AppImages are still supported in this mode.
+.TP
+.B \-\-setup
+Run
+.BR glibc2musl\-setup (1),
+which must be installed next to this launcher, passing it the remaining
+arguments.  Use
+.B \-\-setup \-\-desktop
+for desktop libraries or
+.B \-\-setup \-\-runtime
+.I LIBDIR
+to choose the destination.
+.TP
+.B \-\-version
+Print the launcher version and exit.
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.TP
+.B \-\-
+End option parsing.  The next argument is
+.IR PROGRAM .
+.SH RUNTIME DISCOVERY
+Without
+.B \-\-runtime
+or
+.BR G2M_RUNTIME ,
+the runtime is the first of:
+.IP 1. 4
+the checkout's
+.IR build/default\-runtime ,
+if it contains
+.BR libc.so.6 ;
+.IP 2.
+the per-user runtime,
+.I $XDG_DATA_HOME/glibc2musl/runtime
+or
+.IR $HOME/.local/share/glibc2musl/runtime ;
+.IP 3.
+the checkout's
+.IR build/runtime\-libs .
+.PP
+The runtime must contain a matched
+.B ld\-linux\-x86\-64.so.2
+and
+.B libc.so.6
+plus the glibc libraries the application needs.
+.SH ENVIRONMENT
+.TP
+.B G2M_RUNTIME
+Default glibc runtime directory.
+.TP
+.B G2M_LIBDIR
+Directory containing the shim and its loader in shim mode.  Defaults to the
+checkout's
+.I build/lib
+or the installed
+.IR /usr/lib/glibc2musl .
+.TP
+.B G2M_MUSL_LOADER
+Musl loader used by the shim.  Defaults to
+.IR /lib/ld\-musl\-x86_64.so.1 .
+.TP
+.B G2M_GLIBC_VERSION
+In shim mode, the glibc version reported to applications.  If unset, the
+shim reports its build-time default.
+.TP
+.B XDG_DATA_HOME
+Base for the per-user runtime.  If unset,
+.B HOME
+is used with
+.IR .local/share .
+.TP
+.B TMPDIR
+Parent for temporary AppImage extraction directories.
+.TP
+.B LD_LIBRARY_PATH
+In shim mode it is searched after the shim directory.  In runtime mode it is
+passed through to the application.
+.TP
+.B LD_PRELOAD
+Passed through; the shim is added ahead of it in shim mode.
+.TP
+.B APPIMAGE, APPDIR, ARGV0, OWD
+Set by the launcher for the extracted
+.B AppRun
+in AppImage mode.
+.SH EXIT STATUS
+With a successfully executed program, the exit status is that of
+.IR PROGRAM .
+.TP
+.B 0
+.BR \-\-help ,
+.B \-\-version
+or an AppImage metadata query such as
+.BR \-\-appimage\-offset .
+.TP
+.B 1
+Usage error, missing program or runtime, missing Bubblewrap, or an AppImage
+validation or extraction failure.
+.TP
+.B 127
+The musl loader in shim mode refuses secure execution, or an interpreter
+could not be executed.
+.SH FILES
+.TP
+.I $XDG_DATA_HOME/glibc2musl/runtime
+Per-user glibc runtime, or
+.I $HOME/.local/share/glibc2musl/runtime
+when
+.B XDG_DATA_HOME
+is unset.
+.TP
+.I build/default\-runtime
+Checkout-local runtime override.
+.TP
+.I build/runtime\-libs
+Checkout-local fallback runtime.
+.TP
+.I /usr/lib/glibc2musl
+Installed shim and loader directory.
+.TP
+.I /usr/bin/glibc2musl
+Alias for
+.B glibc2musl\-run
+after installation.
+.TP
+.I $TMPDIR/glibc2musl.XXXXXXXX
+Temporary AppImage extraction directory, removed on exit.
+.SH SECURITY AND TRUST
+This is a compatibility mechanism, not a sandbox.  Programs keep the invoking
+user's access to host files and devices.
+.PP
+Only trust runtimes, AppImages and programs from sources you trust.  An
+AppImage payload executes with your privileges; the launcher validates its
+ELF/SquashFS structure and entry names, but that is not a sandbox or a
+complete safety check.
+.PP
+The shim loader refuses secure execution.  When
+.B AT_SECURE
+is set, as for a setuid or file-capability program, it prints
+"secure execution is not supported" and exits 127 instead of re-executing
+into musl, because it cannot preserve secure-mode semantics across that
+re-exec.  Do not install the shim or its loader setuid.
+.SH EXAMPLES
+.nf
+# Create the per-user runtime on a Debian host or container:
+glibc2musl\-run \-\-setup
+# Run a glibc program and a Type 2 AppImage on the musl host:
+glibc2musl\-run ./program arg
+glibc2musl\-run ./application.AppImage
+# Use an explicit runtime:
+glibc2musl\-run \-\-runtime "$HOME/.local/share/glibc2musl/runtime" ./program
+# Use the experimental musl shim:
+glibc2musl\-run \-\-shim ./program arg
+glibc2musl\-run \-\-shim ./application.AppImage \-\-appimage\-offset
+.fi
+.SH SEE ALSO
+.BR glibc2musl\-setup (1),
+.BR bwrap (1),
+.BR ld.so (8),
+.BR libc (7)

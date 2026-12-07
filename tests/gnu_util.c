@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -152,11 +154,63 @@ static void test_strerrorname_np(void)
 		  "EOPNOTSUPP");
 }
 
+/* Whether GID appears in the process's group set, computed without
+ * group_member() so the test does not check the implementation against
+ * itself. */
+static int process_has_gid(gid_t gid)
+{
+	gid_t *groups;
+	int n, i;
+
+	if (gid == getgid() || gid == getegid())
+		return 1;
+	n = getgroups(0, NULL);
+	if (n <= 0)
+		return 0;
+	groups = malloc((size_t)n * sizeof *groups);
+	if (!groups)
+		return 0;
+	n = getgroups(n, groups);
+	for (i = 0; i < n; i++)
+		if (groups[i] == gid)
+			break;
+	free(groups);
+	return i < n;
+}
+
+static void test_group_member(void)
+{
+	gid_t groups[64];
+	gid_t candidate;
+	int n, i;
+
+	check_int("group_member(egid)", group_member(getegid()) != 0, 1);
+	check_int("group_member(gid)", group_member(getgid()) != 0, 1);
+
+	n = getgroups(64, groups);
+	if (n > 0) {
+		for (i = 0; i < n; i++)
+			check_int("group_member(supplementary)",
+				  group_member(groups[i]) != 0, 1);
+		/* A successful lookup leaves errno alone. */
+		errno = EDOM;
+		(void)group_member(groups[0]);
+		check_int("group_member preserves errno", errno, EDOM);
+	}
+
+	/* Find a gid the process is definitely not a member of. */
+	candidate = (gid_t)0x7ffffff0;
+	while (process_has_gid(candidate))
+		candidate--;
+	check_int("group_member(absent)", group_member(candidate), 0);
+}
+
 int main(void)
 {
 	test_rawmemchr();
 	test_rpmatch();
 	test_strerrorname_np();
+	test_group_member();
 
 	if (failures) {
 		printf("%d failure(s)\n", failures);

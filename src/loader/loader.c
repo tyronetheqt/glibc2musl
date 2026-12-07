@@ -35,6 +35,21 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
+
+/*
+ * The loader is x86-64 Linux LP64 only: it reads Elf64 program headers and
+ * passes x86-64 auxv/register assumptions to musl's loader.  Keep this
+ * check self-contained (this file does not include "g2m.h") and before any
+ * system header so a wrong-target build fails with this message.
+ */
+#if !defined(__linux__)
+# error "glibc2musl loader supports only Linux targets (__linux__ is not defined)"
+#elif !defined(__x86_64__)
+# error "glibc2musl loader supports only x86-64 targets (__x86_64__ is not defined)"
+#elif !defined(__LP64__)
+# error "glibc2musl loader supports only the LP64 data model (__LP64__ is not defined)"
+#endif
+
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
@@ -185,7 +200,7 @@ int main(int argc, char **argv)
 				usage(stdout, argv[0]);
 				return 0;
 			} else if (!strcmp(opt, "version")) {
-				puts("glibc2musl loader 0.1");
+				puts("glibc2musl loader 0.2");
 				return 0;
 			} else {
 				eprint("unsupported option: --%s", opt);

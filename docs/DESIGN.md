@@ -1,10 +1,10 @@
 # Design and limits
 
-> **Status (0.1.0):** the runtime launcher is the supported path. The musl
-> shim is experimental and covers only the APIs described below.
+> **Status (0.2.0):** the runtime launcher is the supported path. The native
+> musl shim is experimental and covers only the APIs described below.
 >
-> The 0.1.0 sections are kept as released. Development after the tag is
-> recorded at the end of this file.
+> The sections through "Musl shim" describe 0.1.0 as released. 0.2.0
+> additions are recorded at the end of this file.
 
 ## Real glibc runtime
 
@@ -50,6 +50,19 @@ The interpreter re-execs into musl, so `/proc/self/exe` then identifies
 musl's loader. Some software uses that path to find bundled resources or
 spawn children. Use the runtime launcher for those applications.
 
+The shim reports glibc version 2.36 by default through
+`gnu_get_libc_version()`. That is a conservative floor, not the version of the
+glibc 2.41 development fixture, and it does not mean glibc 2.36 is fully
+implemented. `G2M_GLIBC_VERSION` overrides the reported value at runtime; the
+default can also be set at build time.
+
+Secure execution is not supported. When `AT_SECURE` is set, as for a setuid
+or file-capability program, the loader exits with status 127 instead of
+re-executing into musl. `AT_SECURE` belongs to the loader's exec; the kernel
+recomputes it for musl's loader (which is not setuid), so musl would run with
+elevated credentials while honouring `LD_PRELOAD`/`LD_LIBRARY_PATH`. The shim
+and its loader must not be installed setuid.
+
 Shared-object dependencies must be compatible with the same process ABI.
 A matching symbol name does not make incompatible structures such as glibc
 `FILE`, POSIX AIO control blocks, or loader internals interchangeable.
@@ -63,14 +76,14 @@ The symbol counts and corpus results in
 baseline. They identify missing names and ABI mismatches; they don't
 measure end-to-end app compatibility.
 
-## Development after 0.1.0
+## 0.2.0 additions
 
-These descriptions cover the working tree after the 0.1.0 tag, not the
-release scope above. They are narrow ABI additions; the shim is still
-experimental. The native shim is assembled from focused modules under
-`src/lib` (`fd_compat`, `glibc_extras`, `gnu_util`, `gnu_misc2`,
-`float128_math`, `linux_compat`, `regex_compat`) plus `src/libmvec/libmvec.c`;
-the sections below describe behavior, not a promise of glibc compatibility.
+These descriptions cover 0.2.0, not the 0.1.0 release scope above. They are
+narrow ABI additions; the shim is still experimental. The native shim is
+assembled from focused modules under `src/lib` (`fd_compat`, `glibc_extras`,
+`gnu_misc2`, `gnu_util`, `float128_math`, `linux_compat`, `locale_compat`,
+`regex_compat`) plus `src/libmvec/libmvec.c`; the sections below describe
+behavior, not a promise of glibc compatibility.
 
 ### Native shim AppImages
 
@@ -79,8 +92,9 @@ Bubblewrap namespace. Shim mode has no glibc runtime, so
 `scripts/glibc2musl-run` performs the extraction itself:
 
 - It recognizes a Type 2 image from the ELF `EI_PAD` magic and validates the
-  x86-64 runtime, its ELF section and program headers, the payload offset and
-  the SquashFS superblock.
+  x86-64 runtime, its ELF section and program headers, and the payload offset.
+  Before host `unsquashfs` extraction it also validates the SquashFS
+  superblock and payload entry names.
 - It extracts into a private temporary directory. When the embedded runtime
   is statically linked and advertises `--appimage-extract`, that runtime
   extracts the payload; otherwise host `unsquashfs` is required. Payload
@@ -95,7 +109,8 @@ Bubblewrap namespace. Shim mode has no glibc runtime, so
   first on `LD_LIBRARY_PATH`, `libglibc2musl.so.1` preloaded, and musl bound
   over the resolved interpreter path: the kernel then loads the program
   through musl itself, so there is no re-exec, `/proc/self/exe` keeps the
-  program's identity, and child execs use the same interpreter. Without
+  program's identity, and child execs use the same interpreter. The shim
+  directory leads `LD_LIBRARY_PATH`; the caller's entries follow it. Without
   Bubblewrap the launcher warns that child execs may use the system
   interpreter.
 
@@ -167,6 +182,33 @@ consistent for aligned and unaligned objects. The
 cancellation cleanup buffers onto musl's per-thread cleanup list; it allocates
 per registration, so it is not async-signal-safe, and it relies on glibc's
 x86-64 buffer layout.
+
+### Locale ctype bridge
+
+`src/lib/locale_compat.c` bridges the ctype pointers embedded in glibc's
+`locale_t`. A glibc-compiled program treats `locale_t` as
+`struct __locale_struct *` and may expand `isdigit_l(c, l)` to
+`l->__ctype_b[c]`. Glibc 2.41's structure is 232 bytes on x86-64 with
+`__ctype_b` at offset 0x68; musl's is 48 bytes and holds only `cat[LC_ALL]`.
+Reading glibc's field from a musl handle walks past the object and
+dereferences garbage.
+
+The shim interposes the four locale-object entry points and maintains a
+glibc-shaped wrapper for each musl handle, so the embedded ctype, tolower and
+toupper pointers are valid. This covers those ctype fields only; glibc's
+other locale internals (`__locales[]`, `__names[]`) are not reproduced, and
+the wrapper layout is x86-64 glibc-specific.
+
+### Architecture guards
+
+The supported target is pinned at compile time. `src/loader/loader.c` and the
+shim headers reject anything that is not Linux, x86-64 and LP64, and
+`Makefile`'s `validate-toolchain` additionally rejects glibc, Bionic and
+uClibc toolchains. `scripts/glibc2musl-setup` checks `uname -m` and refuses to
+fetch the amd64 Debian runtime on another architecture. Architecture-specific
+shim sources fail loudly instead of compiling into a wrong-ABI library.
+`tests/arch-guards.sh` is the opt-in test for these paths; cross-compiler and
+multilib probes skip when the toolchain is absent.
 
 ### C23 integer parsing
 

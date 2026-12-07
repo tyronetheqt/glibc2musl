@@ -1,0 +1,230 @@
+/* GNU regex API through the public re_* interface: compile, match, search,
+   registers and fastmap.  Expected values follow glibc semantics.  */
+
+#define _GNU_SOURCE
+#include <regex.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+static void check_int(const char *what, int got, int want)
+{
+	if (got == want)
+		return;
+	printf("FAIL %s: got %d, want %d\n", what, got, want);
+	failures++;
+}
+
+static void check_true(const char *what, int condition)
+{
+	if (condition)
+		return;
+	printf("FAIL %s\n", what);
+	failures++;
+}
+
+static void check_match(const char *what, regoff_t got_so, regoff_t got_eo,
+			regoff_t want_so, regoff_t want_eo)
+{
+	if (got_so == want_so && got_eo == want_eo)
+		return;
+	printf("FAIL %s: got [%d,%d), want [%d,%d)\n", what,
+	       (int)got_so, (int)got_eo, (int)want_so, (int)want_eo);
+	failures++;
+}
+
+int main(void)
+{
+	struct re_pattern_buffer buf;
+	struct re_registers regs;
+	char fastmap[256];
+	const char *err;
+	regoff_t pos;
+	int i;
+
+	/* re_syntax_options must be the same object the caller writes: it is
+	   subject to a copy relocation in typical non-PIE executables.  */
+	re_set_syntax(RE_SYNTAX_EMACS);
+	check_int("re_set_syntax round trip",
+		  (int)re_set_syntax(RE_SYNTAX_POSIX_EXTENDED),
+		  (int)RE_SYNTAX_EMACS);
+
+	/* Anchored matching and subexpressions.  */
+	memset(&buf, 0, sizeof buf);
+	memset(&regs, 0, sizeof regs);
+	buf.fastmap = fastmap;
+	err = re_compile_pattern("^(foo)(bar)?$", strlen("^(foo)(bar)?$"),
+				 &buf);
+	check_true("compile anchored", err == NULL);
+	if (err == NULL) {
+		check_int("anchored re_nsub", (int)buf.re_nsub, 2);
+		check_int("compile fastmap", re_compile_fastmap(&buf), 0);
+		for (i = 0; i < 256; i++)
+			if (fastmap[i] == 0)
+				break;
+		check_int("fastmap conservative", i, 256);
+
+		pos = re_match(&buf, "foobar", 6, 0, NULL);
+		check_int("re_match full", (int)pos, 6);
+		pos = re_match(&buf, "xfoobar", 7, 1, NULL);
+		check_int("re_match caret at offset", (int)pos, -1);
+
+		memset(&regs, 0, sizeof regs);
+		pos = re_match(&buf, "foobar", 6, 0, &regs);
+		check_int("re_match with regs", (int)pos, 6);
+		check_true("regs allocated", regs.start != NULL && regs.end != NULL);
+		if (regs.start && regs.end) {
+			check_match("regs[0]", regs.start[0], regs.end[0], 0, 6);
+			check_match("regs[1]", regs.start[1], regs.end[1], 0, 3);
+			check_match("regs[2]", regs.start[2], regs.end[2], 3, 6);
+		}
+		free(regs.start);
+		free(regs.end);
+		regfree((regex_t *)&buf);
+	}
+
+	/* Forward searching, range limits and register allocation.  */
+	memset(&buf, 0, sizeof buf);
+	memset(&regs, 0, sizeof regs);
+	err = re_compile_pattern("(foo)(bar)?", strlen("(foo)(bar)?"), &buf);
+	check_true("compile search", err == NULL);
+	if (err == NULL) {
+		check_int("search from zero",
+			  (int)re_search(&buf, "xxfoobar", 8, 0, 8, NULL), 2);
+		check_int("search range too short",
+			  (int)re_search(&buf, "xxfoobar", 8, 0, 1, NULL), -1);
+		check_int("search at match",
+			  (int)re_search(&buf, "xxfoobar", 8, 2, 0, NULL), 2);
+		check_int("search no match",
+			  (int)re_search(&buf, "zzzz", 4, 0, 4, NULL), -1);
+
+		memset(&regs, 0, sizeof regs);
+		pos = re_search(&buf, "xxfoobar", 8, 0, 8, &regs);
+		check_int("search with regs", (int)pos, 2);
+		if (regs.start && regs.end) {
+			check_match("search regs[0]", regs.start[0], regs.end[0],
+				    2, 8);
+			check_match("search regs[1]", regs.start[1], regs.end[1],
+				    2, 5);
+			check_match("search regs[2]", regs.start[2], regs.end[2],
+				    5, 8);
+		}
+		free(regs.start);
+		free(regs.end);
+
+		/* Caller-provided fixed register arrays.  */
+		{
+			int starts[4] = { 0 }, ends[4] = { 0 };
+
+			memset(&regs, 0, sizeof regs);
+			re_set_registers(&buf, &regs, 4, starts, ends);
+			pos = re_search(&buf, "xxfoobar", 8, 0, 8, &regs);
+			check_int("fixed regs search", (int)pos, 2);
+			check_match("fixed regs[0]", starts[0], ends[0], 2, 8);
+			check_match("fixed regs[1]", starts[1], ends[1], 2, 5);
+			check_match("fixed regs[2]", starts[2], ends[2], 5, 8);
+			check_int("fixed regs sentinel", starts[3], -1);
+		}
+		regfree((regex_t *)&buf);
+	}
+
+	/* Word-boundary context at a non-zero match position.  */
+	memset(&buf, 0, sizeof buf);
+	err = re_compile_pattern("\\bfoo", strlen("\\bfoo"), &buf);
+	check_true("compile word boundary", err == NULL);
+	if (err == NULL) {
+		check_int("word boundary at offset",
+			  (int)re_match(&buf, "x foo", 5, 2, NULL), 3);
+		regfree((regex_t *)&buf);
+	}
+
+	/* A leftmost match before the requested position must not hide a
+	   match at it.  */
+	memset(&buf, 0, sizeof buf);
+	err = re_compile_pattern("a*", strlen("a*"), &buf);
+	check_true("compile empty-capable", err == NULL);
+	if (err == NULL) {
+		check_int("empty match at end",
+			  (int)re_match(&buf, "bbb", 3, 3, NULL), 0);
+		check_int("empty search at end",
+			  (int)re_search(&buf, "bbb", 3, 3, 0, NULL), 3);
+		regfree((regex_t *)&buf);
+	}
+	memset(&buf, 0, sizeof buf);
+	err = re_compile_pattern("()", strlen("()"), &buf);
+	check_true("compile empty group", err == NULL);
+	if (err == NULL) {
+		check_int("empty group search",
+			  (int)re_search(&buf, "abc", 3, 1, 2, NULL), 1);
+		regfree((regex_t *)&buf);
+	}
+
+	/* BRE syntax.  */
+	memset(&buf, 0, sizeof buf);
+	re_set_syntax(RE_SYNTAX_POSIX_BASIC);
+	err = re_compile_pattern("a\\(b\\)c", strlen("a\\(b\\)c"), &buf);
+	check_true("compile BRE", err == NULL);
+	if (err == NULL) {
+		check_int("BRE re_nsub", (int)buf.re_nsub, 1);
+		check_int("BRE match", (int)re_match(&buf, "abc", 3, 0, NULL), 3);
+		regfree((regex_t *)&buf);
+	}
+
+	/* RE_NO_SUB suppresses register reporting but not matching.  */
+	memset(&buf, 0, sizeof buf);
+	memset(&regs, 0, sizeof regs);
+	re_set_syntax(RE_SYNTAX_POSIX_EXTENDED | RE_NO_SUB);
+	err = re_compile_pattern("(a)", strlen("(a)"), &buf);
+	check_true("compile no_sub", err == NULL);
+	if (err == NULL) {
+		check_int("no_sub match", (int)re_match(&buf, "a", 1, 0, &regs), 1);
+		check_int("no_sub registers untouched", (int)regs.num_regs, 0);
+		check_true("no_sub registers null",
+			   regs.start == NULL && regs.end == NULL);
+		regfree((regex_t *)&buf);
+	}
+	re_set_syntax(RE_SYNTAX_POSIX_EXTENDED);
+
+	/* Constructs the bridge cannot represent must fail closed.  */
+	memset(&buf, 0, sizeof buf);
+	{
+		unsigned char translate[256];
+
+		memset(translate, 0, sizeof translate);
+		buf.translate = translate;
+		err = re_compile_pattern("abc", 3, &buf);
+		check_true("translate rejected", err != NULL);
+		buf.translate = NULL;
+	}
+
+	memset(&buf, 0, sizeof buf);
+	err = re_compile_pattern("a\\db", 4, &buf);
+	check_true("musl-only macro rejected", err != NULL);
+
+	memset(&buf, 0, sizeof buf);
+	err = re_compile_pattern("a.c", 3, &buf);
+	check_true("dot pattern compiles", err == NULL);
+	if (err == NULL) {
+		check_int("dot without newline",
+			  (int)re_search(&buf, "abc", 3, 0, 3, NULL), 0);
+		check_int("dot with newline fails closed",
+			  (int)re_search(&buf, "a\nc", 3, 0, 3, NULL), -2);
+		check_int("backward search fails closed",
+			  (int)re_search(&buf, "abc", 3, 2, -1, NULL), -2);
+		check_int("embedded NUL fails closed",
+			  (int)re_search(&buf, "a\0b", 3, 0, 3, NULL), -2);
+		regfree((regex_t *)&buf);
+	}
+
+	/* regfree on an untouched buffer must not reach musl with garbage.  */
+	memset(&buf, 0, sizeof buf);
+	regfree((regex_t *)&buf);
+
+	if (failures != 0) {
+		printf("%d failure(s)\n", failures);
+		return 1;
+	}
+	return 0;
+}

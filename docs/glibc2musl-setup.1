@@ -1,0 +1,120 @@
+.TH GLIBC2MUSL-SETUP 1 "December 2026" "glibc2musl 0.2.0" "User Commands"
+.SH NAME
+glibc2musl\-setup \- install a user-local glibc runtime for glibc2musl
+.SH SYNOPSIS
+.B glibc2musl\-setup
+.RB [ \-\-desktop ]
+.RB [ \-\-runtime
+.IR DIRECTORY ]
+.br
+.B glibc2musl\-setup
+.B \-\-version
+.SH DESCRIPTION
+.B glibc2musl\-setup
+downloads Debian amd64 packages with
+.BR apt\-get (8)
+and extracts a glibc runtime into a new directory with
+.BR dpkg\-deb (1).
+It needs no administrator access: the runtime is installed under the
+invoking user's home directory by default.
+.PP
+The command must run on Debian or a Debian-based system (or a Debian
+container that shares the destination filesystem).  It requires
+.BR apt\-get ,
+.BR dpkg\-deb
+and the Debian archive keyring.  It is restricted to x86-64 because the
+downloaded runtime is amd64.
+.PP
+An isolated APT configuration is created in a temporary directory next to
+the destination and is used to download from
+.IR deb.debian.org
+(Debian trixie, main).  Packages are extracted into a staging directory and
+published with an atomic rename.  An existing runtime directory or symlink
+is never replaced.
+.SH OPTIONS
+.TP
+.B \-\-desktop
+Also install common desktop libraries: GTK, NSS/NSPR, X11/GBM, ALSA, udev,
+OpenGL/EGL, Mesa DRI and Vulkan drivers, PulseAudio, libnotify and
+libsecret.  Vulkan manifests are moved under the runtime's multiarch
+directory.
+.TP
+.BI \-\-runtime " DIRECTORY"
+Install into
+.IR DIRECTORY .
+The path must not already exist.  The default is
+.I $XDG_DATA_HOME/glibc2musl/runtime
+or
+.IR $HOME/.local/share/glibc2musl/runtime .
+.TP
+.B \-\-version
+Print the setup script version and exit.
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.SH ENVIRONMENT
+.TP
+.B XDG_DATA_HOME
+Base for the default runtime directory.
+.TP
+.B HOME
+Used with
+.I .local/share
+when
+.B XDG_DATA_HOME
+is unset.
+.SH EXIT STATUS
+.TP
+.B 0
+The runtime was installed successfully.  Its path is printed on standard
+output.
+.TP
+.B 1
+An error occurred: unsupported architecture, missing tools or keyring,
+existing destination, failed download or extraction, or an incomplete
+runtime.
+.TP
+.B 129, 130, 143
+Interrupted by SIGHUP, SIGINT or SIGTERM while the temporary directory was
+being cleaned up.
+.SH FILES
+.TP
+.I $XDG_DATA_HOME/glibc2musl/runtime
+Default runtime, or
+.I $HOME/.local/share/glibc2musl/runtime
+when
+.B XDG_DATA_HOME
+is unset.
+.TP
+.I DIRECTORY/.glibc2musl\-setup.XXXXXXXX
+Temporary APT and extraction directory next to the destination; removed on
+exit.
+.TP
+.I /usr/share/keyrings/debian\-archive\-keyring.gpg
+Debian archive keyring used to authenticate downloaded packages.
+.SH SECURITY AND TRUST
+The command does not use
+.BR sudo
+and does not modify system packages.  Trust comes from APT's verification
+against the Debian archive keyring plus HTTPS to
+.IR deb.debian.org .
+The extracted runtime contains executable glibc libraries and should be
+protected like any other code you run; keep it writable only by its owner.
+.PP
+The runtime is only a library set.  It is not a sandbox, and programs run with
+it keep your user's access to files and devices.
+.SH EXAMPLES
+.nf
+# Minimal runtime in the default per-user location:
+glibc2musl\-setup
+# Desktop runtime:
+glibc2musl\-setup \-\-desktop
+# A second profile in an explicit directory:
+glibc2musl\-setup \-\-runtime "$HOME/.local/share/glibc2musl/desktop"
+# The same through the launcher:
+glibc2musl\-run \-\-setup \-\-desktop
+.fi
+.SH SEE ALSO
+.BR glibc2musl\-run (1),
+.BR apt\-get (8),
+.BR dpkg\-deb (1)

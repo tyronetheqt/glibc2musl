@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  musl:
+    name: musl build and fixture-free checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Build and test in Alpine (musl)
+        run: |
+          docker run --rm -i -v "$PWD:/src" -w /src alpine:3.20 sh -eu <<'EOF'
+          apk add --no-cache build-base make binutils coreutils
+          cc --version
+          make --version
+          make all BUILD=build
+          make check-native BUILD=build
+          make check-clean
+          make check-install BUILD=build
+          ./scripts/glibc2musl-run --version
+          ./scripts/glibc2musl-setup --version
+          EOF
+
+      - name: Shell syntax checks with musl sh
+        run: |
+          docker run --rm -i -v "$PWD:/src" -w /src alpine:3.20 sh -eu <<'EOF'
+          for f in scripts/*.sh scripts/glibc2musl-run scripts/glibc2musl-setup \
+                   tests/*.sh tests/libmvec/*.sh; do
+            printf 'sh -n %s\n' "$f"
+            sh -n "$f"
+          done
+          EOF
+
+  glibc:
+    name: documentation and POSIX shell checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: POSIX shell syntax with dash
+        run: |
+          docker run --rm -i -v "$PWD:/src" -w /src debian:bookworm-slim sh -eu <<'EOF'
+          for f in scripts/*.sh scripts/glibc2musl-run scripts/glibc2musl-setup \
+                   tests/*.sh tests/libmvec/*.sh; do
+            printf 'sh -n %s\n' "$f"
+            sh -n "$f"
+          done
+          EOF
+
+      - name: Documentation checks
+        run: |
+          docker run --rm -i -v "$PWD:/src" -w /src debian:bookworm-slim sh -eu <<'EOF'
+          status=0
+          docs="README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md THIRD_PARTY_NOTICES.md"
+          for f in docs/*.md; do
+            docs="$docs $f"
+          done
+
+          # Every Markdown file must have balanced code fences.
+          for f in $docs; do
+            n=$(grep -c '^```' "$f" || true)
+            if [ $((n % 2)) -ne 0 ]; then
+              echo "unbalanced code fences: $f ($n)"
+              status=1
+            fi
+          done
+
+          # Relative links must resolve inside the checkout.
+          broken=$(mktemp)
+          for f in $docs; do
+            grep -o ']([^)]*)' "$f" | sed 's/^](//; s/)$//' |
+              while IFS= read -r link; do
+                case $link in
+                  http://*|https://*|mailto:*|'#'*) continue ;;
+                esac
+                path=${link%%#*}
+                [ -n "$path" ] || continue
+                case $path in
+                  /*) printf 'absolute link in %s: %s\n' "$f" "$link" ;;
+                  *) [ -e "$(dirname "$f")/$path" ] ||
+                       printf 'broken link in %s: %s\n' "$f" "$link" ;;
+                esac
+              done
+          done > "$broken"
+          if [ -s "$broken" ]; then
+            cat "$broken"
+            status=1
+          fi
+          rm -f "$broken"
+
+          # No machine-specific paths in published documents.  Audit reports
+          # are excluded because they quote host paths as findings.
+          path_docs="README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md THIRD_PARTY_NOTICES.md docs/DESIGN.md docs/RELEASE.md docs/RESEARCH-SYMBOLS.md"
+          if grep -nE '/home/[A-Za-z0-9._-]+|/Users/|/run/host|/tmp/opencode' $path_docs; then
+            echo "machine-specific path in documentation"
+            status=1
+          fi
+
+          exit $status
+          EOF

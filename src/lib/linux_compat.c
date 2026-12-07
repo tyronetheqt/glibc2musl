@@ -37,22 +37,22 @@
  * musl instead walks a per-thread __ptcb list from pthread_exit.  The bridge
  * below registers one musl __ptcb node per glibc buffer (using musl's
  * exported _pthread_cleanup_push/pop), longjmps into the glibc buffer when
- * musl runs the node, and implements __pthread_unwind_next so the glibc
- * cleanup routine can return to musl's list walk.  Because the glibc
- * buffers are nodes in musl's own LIFO list, ordering between glibc and
- * musl cleanup handlers is preserved.  The defer variants are provided for
- * pthread_cleanup_push_defer_np/pop_restore_np.  The bridge allocates one
- * node per registration, so unlike glibc's few stores it is not
- * async-signal-safe; the buffer layout it relies on is x86-64 glibc's.
+ * musl runs the node, and implements __pthread_unwind_next by re-entering
+ * pthread_exit so musl continues with the remaining list.  Because the
+ * glibc buffers are nodes in musl's own LIFO list, ordering between glibc
+ * and musl cleanup handlers is preserved.  The defer variants are provided
+ * for pthread_cleanup_push_defer_np/pop_restore_np.  The bridge allocates
+ * one node per registration, so unlike glibc's few stores it is not
+ * async-signal-safe, and the buffer layout it relies on is x86-64 glibc's.
  */
 #include "g2m.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
-#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -357,12 +357,15 @@ struct g2m_unwind_buf {
 struct g2m_cancel_node {
 	struct __ptcb cb;
 	struct g2m_unwind_buf *buf;
-	jmp_buf back;
-	struct g2m_cancel_node *prev_ctx;
 };
 
-/* Innermost glibc cleanup currently being unwound on this thread. */
-static __thread struct g2m_cancel_node *g2m_cancel_ctx;
+/*
+ * The exit value captured by the pthread_exit interposer below.  musl's
+ * cancellation path calls pthread_exit inside libc, so if that call is not
+ * interposed the defaults (not captured -> PTHREAD_CANCELED) are right.
+ */
+static __thread void *g2m_exit_result;
+static __thread int g2m_exit_captured;
 
 #define G2M_CANCEL_NODE(buf) \
 	((struct g2m_cancel_node *)(buf)->priv.pad[3])
@@ -375,20 +378,19 @@ extern void g2m_longjmp(void *env, int val)
 
 /*
  * Runs from musl's cleanup walk (pthread_exit or cancellation).  musl has
- * already unlinked the node, so jump into the glibc buffer: its macro
- * branch calls the cleanup routine and then __pthread_unwind_next, which
- * jumps back here so musl can continue with the next older handler.
+ * already unlinked the node, so jump into the glibc buffer; its macro
+ * branch calls the cleanup routine and then __pthread_unwind_next.
+ *
+ * This is deliberately a one-way jump.  Returning here would mean resuming
+ * this frame after the older glibc frame ran: calls made from that older
+ * frame reuse the stack below its SP, which overlaps this suspended frame
+ * (under ASan the return address and locals are observably overwritten).
  */
 static void g2m_cancel_bridge(void *arg)
 {
 	struct g2m_cancel_node *node = arg;
 
-	node->prev_ctx = g2m_cancel_ctx;
-	g2m_cancel_ctx = node;
-	if (setjmp(node->back) == 0)
-		g2m_longjmp(node->buf->cancel_jmp_buf, 1);
-	g2m_cancel_ctx = node->prev_ctx;
-	free(node);
+	g2m_longjmp(node->buf->cancel_jmp_buf, 1);
 }
 
 G2M_EXPORT void __pthread_register_cancel(struct g2m_unwind_buf *buf)
@@ -415,13 +417,48 @@ G2M_EXPORT void __pthread_unregister_cancel(struct g2m_unwind_buf *buf)
 	free(node);
 }
 
+/*
+ * musl has already unlinked this node, so thread exit will continue with the
+ * next (older) cleanup handler -- exactly what glibc's unwind_next does by
+ * unwinding to the previous buffer.  Re-entering pthread_exit instead of
+ * resuming the bridge keeps the suspended frame suspended forever.
+ */
 G2M_EXPORT void __pthread_unwind_next(struct g2m_unwind_buf *buf)
 {
-	struct g2m_cancel_node *node = g2m_cancel_ctx;
+	struct g2m_cancel_node *node = G2M_CANCEL_NODE(buf);
+	void *result;
 
-	if (!node || node->buf != buf)
+	if (!node)
 		abort();
-	longjmp(node->back, 1);
+	result = g2m_exit_captured ? g2m_exit_result : PTHREAD_CANCELED;
+	buf->priv.pad[3] = NULL;
+	free(node);
+	pthread_exit(result);
+}
+
+/*
+ * pthread_exit interposer: remember the caller's result so the re-entrant
+ * exit from __pthread_unwind_next keeps pthread_join's return value.
+ */
+G2M_EXPORT void pthread_exit(void *result)
+	__attribute__((__noreturn__));
+
+G2M_EXPORT void pthread_exit(void *result)
+{
+	static void (*real_exit)(void *);
+	void (*p)(void *);
+
+	g2m_exit_result = result;
+	g2m_exit_captured = 1;
+	p = real_exit;
+	if (!p) {
+		p = (void (*)(void *))dlsym(RTLD_NEXT, "pthread_exit");
+		if (!p)
+			abort();
+		real_exit = p;
+	}
+	p(result);
+	abort(); /* pthread_exit never returns */
 }
 
 G2M_EXPORT void __pthread_register_cancel_defer(struct g2m_unwind_buf *buf)

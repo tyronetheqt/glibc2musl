@@ -8,9 +8,13 @@ projects require.
 
 It is a provenance record, not a legal opinion.
 
-> **Status snapshot (2026-12-06):** the audited source files now carry their
-> upstream notices and SPDX identifiers. Re-check the actual headers before
-> release; this file records an audit, not a permanent guarantee.
+> **Status snapshot (2026-12-06):** the files in the summary table carry
+> their upstream notices. Nine source files in the tree carry an SPDX
+> identifier (the six glibc-derived files, `src/loader/loader.c`,
+> `src/libmvec/libmvec.c` and `tests/libmvec/consumer.c`); most project files
+> have no per-file SPDX line and rely on the top-level LICENSE. Re-check the
+> actual headers before release; this file records an audit, not a permanent
+> guarantee.
 
 ## Summary
 

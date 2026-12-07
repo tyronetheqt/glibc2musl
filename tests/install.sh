@@ -19,11 +19,15 @@ fail() {
 	exit 1
 }
 
+# make check-install passes VERSION; for direct runs, read it from the Makefile.
+VERSION=${VERSION:-$(sed -n 's/^VERSION[[:space:]]*:=[[:space:]]*//p' "$ROOT/Makefile" | head -n 1)}
+[ -n "$VERSION" ] || fail "cannot determine VERSION; pass VERSION=x.y.z"
+
 run_make() {
 	if [ -n "${BUILD:-}" ]; then
-		MAKEFLAGS= "$MAKE" -s -C "$ROOT" "$@" BUILD="$BUILD"
+		MAKEFLAGS= "$MAKE" -s -C "$ROOT" "$@" BUILD="$BUILD" VERSION="$VERSION"
 	else
-		MAKEFLAGS= "$MAKE" -s -C "$ROOT" "$@"
+		MAKEFLAGS= "$MAKE" -s -C "$ROOT" "$@" VERSION="$VERSION"
 	fi
 }
 
@@ -43,8 +47,8 @@ for f in \
 	"$stage/usr/lib/glibc2musl/libglibc2musl.so.1" \
 	"$stage/usr/lib/glibc2musl/libresolv.so.2" \
 	"$stage/usr/lib/glibc2musl/libmvec.so.1" \
-	"$stage/usr/share/doc/glibc2musl-0.1.0/README.md" \
-	"$stage/usr/share/doc/glibc2musl-0.1.0/LICENSE"
+	"$stage/usr/share/doc/glibc2musl-$VERSION/README.md" \
+	"$stage/usr/share/doc/glibc2musl-$VERSION/LICENSE"
 do
 	[ -f "$f" ] || fail "missing staged file: $f"
 done
@@ -63,13 +67,23 @@ done
 [ "$(readlink "$stage/usr/bin/glibc2musl")" = glibc2musl-run ] ||
 	fail "glibc2musl points at $(readlink "$stage/usr/bin/glibc2musl")"
 
+for page in glibc2musl-run.1 glibc2musl-setup.1; do
+	man=$stage/usr/share/man/man1/$page
+	[ -f "$man" ] || fail "missing staged man page: $page"
+	[ -s "$man" ] || fail "empty staged man page: $page"
+	grep -q '^\.TH ' "$man" || fail "man page has no .TH header: $page"
+	grep -q '^\.SH NAME' "$man" || fail "man page has no NAME section: $page"
+	[ -r "$man" ] || fail "man page is not readable: $page"
+	[ ! -x "$man" ] || fail "man page must not be executable: $page"
+done
+
 for notice in \
 	"$ROOT/NOTICE" "$ROOT/NOTICE.md" "$ROOT/NOTICE.txt" \
 	"$ROOT/THIRD_PARTY_NOTICES" "$ROOT/THIRD_PARTY_NOTICES.md" \
 	"$ROOT/THIRD_PARTY_NOTICES.txt"
 do
 	[ -f "$notice" ] || continue
-	[ -f "$stage/usr/share/doc/glibc2musl-0.1.0/$(basename "$notice")" ] ||
+	[ -f "$stage/usr/share/doc/glibc2musl-$VERSION/$(basename "$notice")" ] ||
 		fail "third-party notice not staged: $(basename "$notice")"
 done
 

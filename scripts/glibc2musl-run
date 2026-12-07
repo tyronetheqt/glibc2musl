@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-version=0.1.0
+version=0.2.0
 
 die() {
 	printf 'glibc2musl-run: %s\n' "$*" >&2
