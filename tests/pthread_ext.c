@@ -71,6 +71,24 @@ static void *shim_symbol(const char *name)
 	return p;
 }
 
+/*
+ * Sanitized shim builds are instrumented at -O1, which turns the one-line
+ * aliases in pthread_ext.c into call/ret pairs instead of tail jumps.
+ * pthread_object.c identifies a glibc caller from the immediate return
+ * address, and the extra shim frame is classified as musl, so the
+ * interposer forwards those calls to plain musl semantics (adaptive kind
+ * rejected, robust state not tracked).  The runtimes are dependencies of the
+ * instrumented shim; look them up in the loaded objects at runtime (a weak
+ * reference in this glibc-linked executable would be bound to zero by the
+ * static linker).
+ */
+static const char *sanitizer_runtime(void)
+{
+	if (dlsym(RTLD_DEFAULT, "__asan_init")) return "address";
+	if (dlsym(RTLD_DEFAULT, "__ubsan_handle_add_overflow")) return "ubsan";
+	return NULL;
+}
+
 static void test_rwlockattr(void)
 {
 	static const int kinds[] = {
@@ -246,6 +264,7 @@ static void test_mutexattr(void)
 	getrobust_fn getrobust_np = (getrobust_fn)shim_symbol("pthread_mutexattr_getrobust_np");
 	setrobust_fn setrobust_np = (setrobust_fn)shim_symbol("pthread_mutexattr_setrobust_np");
 	pthread_mutexattr_t attr;
+	const char *san = sanitizer_runtime();
 	int v;
 
 	note("mutexattr");
@@ -274,8 +293,18 @@ static void test_mutexattr(void)
 	 * glibc accepts ADAPTIVE and keeps it in the attribute.  The shim
 	 * gives it normal locking semantics (spinning is a performance hint
 	 * only) but gettype/getkind still round-trip the requested kind.
+	 * In a sanitized shim the alias's extra frame is not classified as a
+	 * glibc caller, so call the interposed entry point directly.
 	 */
-	CHECK_ERR(setkind_np(&attr, PTHREAD_MUTEX_ADAPTIVE_NP), 0);
+	if (san) {
+		fprintf(stderr, "pthread_ext: %s sanitizer: adaptive setkind "
+			"goes through pthread_mutexattr_settype directly "
+			"(the alias frame is not classified as glibc)\n", san);
+		CHECK_ERR(pthread_mutexattr_settype(&attr,
+						   PTHREAD_MUTEX_ADAPTIVE_NP), 0);
+	} else {
+		CHECK_ERR(setkind_np(&attr, PTHREAD_MUTEX_ADAPTIVE_NP), 0);
+	}
 	v = -1;
 	CHECK_ERR(getkind_np(&attr, &v), 0);
 	CHECK(v == PTHREAD_MUTEX_ADAPTIVE_NP);
@@ -333,6 +362,7 @@ static void test_mutex_consistent(void)
 		(consistent_np_fn)shim_symbol("pthread_mutex_consistent_np");
 	pthread_mutexattr_t attr;
 	struct timespec ts;
+	const char *san = sanitizer_runtime();
 	pthread_t t;
 	void *ret;
 	int r;
@@ -354,7 +384,20 @@ static void test_mutex_consistent(void)
 	r = pthread_mutex_timedlock(&robust_mutex, &ts);
 	CHECK(r == EOWNERDEAD);
 	if (r == EOWNERDEAD) {
-		CHECK_ERR(consistent_np(&robust_mutex), 0);
+		/*
+		 * The alias frame is not classified as a glibc caller in a
+		 * sanitized shim, so the interposed base entry point is
+		 * called directly (the alias is exactly its bridge).
+		 */
+		if (san) {
+			fprintf(stderr, "pthread_ext: %s sanitizer: robust "
+				"consistency goes through "
+				"pthread_mutex_consistent directly (the alias "
+				"frame is not classified as glibc)\n", san);
+			CHECK_ERR(pthread_mutex_consistent(&robust_mutex), 0);
+		} else {
+			CHECK_ERR(consistent_np(&robust_mutex), 0);
+		}
 		CHECK_ERR(pthread_mutex_unlock(&robust_mutex), 0);
 		CHECK_ERR(pthread_mutex_lock(&robust_mutex), 0);
 		CHECK_ERR(pthread_mutex_unlock(&robust_mutex), 0);

@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -99,13 +100,36 @@ static void test_object_untouched(void)
 {
 	note("test_object_untouched");
 	struct glibc_mutex_view v;
+	int tid = (int)syscall(SYS_gettid);
 
+	/* The lock word and kind stay as the initializer left them, but the
+	 * owner is mirrored so glibc-layout introspectors see the truth. */
 	CHECK(pthread_mutex_lock(&recursive_static) == 0);
 	memcpy(&v, &recursive_static, sizeof v);
 	CHECK(v.lock == 0);
-	CHECK(v.owner == 0);
+	CHECK(v.owner == tid);
 	CHECK(v.kind == PTHREAD_MUTEX_RECURSIVE_NP);
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+	memcpy(&v, &recursive_static, sizeof v);
+	CHECK(v.owner == 0);
+}
+
+/* Chromium's MaybeUpdateGlibcTidCache(): it locks a local
+ * PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP and reads glibc's __owner field to
+ * learn the tid glibc has cached.  If that reads 0 it branches into glibc's
+ * pthread_self() layout, which does not exist under musl. */
+static void test_glibc_tid_cache(void)
+{
+	note("test_glibc_tid_cache");
+	pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+	int cached = -1;
+	int real = (int)syscall(SYS_gettid);
+
+	CHECK(pthread_mutex_lock(&lock) == 0);
+	memcpy(&cached, (char *)&lock + 8, sizeof cached);
+	CHECK(pthread_mutex_unlock(&lock) == 0);
+	CHECK(pthread_mutex_destroy(&lock) == 0);
+	CHECK(cached == real);
 }
 
 /* ---- cross-thread behaviour ------------------------------------------ */
@@ -193,6 +217,168 @@ static void test_recursive_exclusive(void)
 	CHECK(c.timed_out);
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+	CHECK(pthread_mutex_trylock(&recursive_static) == 0);
+	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+}
+
+/* ---- condition variables waiting on a shadowed mutex ---------------- */
+
+static pthread_cond_t shadow_cond = PTHREAD_COND_INITIALIZER;
+static volatile int cond_ready, cond_done;
+
+static void deadline_from_now(struct timespec *ts, long ms)
+{
+	clock_gettime(CLOCK_REALTIME, ts);
+	ts->tv_nsec += ms * 1000000L;
+	while (ts->tv_nsec >= 1000000000L) {
+		ts->tv_nsec -= 1000000000L;
+		ts->tv_sec++;
+	}
+}
+
+/* Waiter holds the recursive shadow mutex and sleeps on the cond.  It
+ * returns the first failing code (NULL means everything worked). */
+static void *recursive_cond_waiter(void *arg)
+{
+	struct timespec ts;
+	int rc;
+
+	(void)arg;
+	deadline_from_now(&ts, 5000);
+	rc = pthread_mutex_lock(&recursive_static);
+	if (rc)
+		return (void *)(long)rc;
+	cond_ready = 1;
+	while (!cond_done) {
+		rc = pthread_cond_timedwait(&shadow_cond, &recursive_static,
+					   &ts);
+		if (rc)
+			break;
+	}
+	if (!rc) {
+		/* Recursion must still work after the wake. */
+		rc = pthread_mutex_lock(&recursive_static);
+		if (!rc)
+			rc = pthread_mutex_unlock(&recursive_static);
+	}
+	pthread_mutex_unlock(&recursive_static);
+	return (void *)(long)rc;
+}
+
+static void test_cond_recursive(void)
+{
+	note("test_cond_recursive");
+	pthread_t t;
+	struct timespec dl;
+	void *ret;
+
+	cond_ready = 0;
+	cond_done = 0;
+	CHECK(pthread_create(&t, NULL, recursive_cond_waiter, NULL) == 0);
+	while (!cond_ready)
+		sleep_ms(5);
+
+	/* Decisive: the waiter is asleep, so its shadow mutex must be
+	 * released and this lock immediate (it used to block forever
+	 * because cond wait unlocked the glibc-layout original). */
+	deadline_from_now(&dl, 1000);
+	CHECK(pthread_mutex_timedlock(&recursive_static, &dl) == 0);
+	cond_done = 1;
+	CHECK(pthread_cond_signal(&shadow_cond) == 0);
+	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == NULL);
+}
+
+/* The same dance on a plain (forwarded) mutex must not change behaviour. */
+static pthread_cond_t normal_cond = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t normal_cond_mutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile int normal_ready, normal_done;
+
+static void *normal_cond_waiter(void *arg)
+{
+	struct timespec ts;
+	int rc;
+
+	(void)arg;
+	deadline_from_now(&ts, 5000);
+	rc = pthread_mutex_lock(&normal_cond_mutex);
+	if (rc)
+		return (void *)(long)rc;
+	normal_ready = 1;
+	while (!normal_done) {
+		rc = pthread_cond_timedwait(&normal_cond, &normal_cond_mutex,
+					   &ts);
+		if (rc)
+			break;
+	}
+	pthread_mutex_unlock(&normal_cond_mutex);
+	return (void *)(long)rc;
+}
+
+static void test_cond_normal(void)
+{
+	note("test_cond_normal");
+	pthread_t t;
+	struct timespec dl;
+	void *ret;
+
+	normal_ready = 0;
+	normal_done = 0;
+	CHECK(pthread_create(&t, NULL, normal_cond_waiter, NULL) == 0);
+	while (!normal_ready)
+		sleep_ms(5);
+	deadline_from_now(&dl, 1000);
+	CHECK(pthread_mutex_timedlock(&normal_cond_mutex, &dl) == 0);
+	normal_done = 1;
+	CHECK(pthread_cond_signal(&normal_cond) == 0);
+	CHECK(pthread_mutex_unlock(&normal_cond_mutex) == 0);
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == NULL);
+}
+
+/* Cancellation during a cond wait: the mutex must be re-acquired before
+ * the cleanup handler runs, so the handler can unlock it. */
+struct cond_cancel_ctx {
+	pthread_mutex_t *mutex;
+	int unlock_rc;
+};
+
+static void cond_cancel_cleanup(void *arg)
+{
+	struct cond_cancel_ctx *c = arg;
+
+	c->unlock_rc = pthread_mutex_unlock(c->mutex);
+}
+
+static void *cond_cancel_waiter(void *arg)
+{
+	struct cond_cancel_ctx *c = arg;
+	struct timespec ts;
+
+	deadline_from_now(&ts, 10000);
+	pthread_cleanup_push(cond_cancel_cleanup, c);
+	if (pthread_mutex_lock(c->mutex) == 0)
+		pthread_cond_timedwait(&shadow_cond, c->mutex, &ts);
+	pthread_cleanup_pop(1);
+	return NULL;
+}
+
+static void test_cond_cancel(void)
+{
+	note("test_cond_cancel");
+	pthread_t t;
+	struct cond_cancel_ctx c;
+	void *ret;
+
+	c.mutex = &recursive_static;
+	c.unlock_rc = -1;
+	CHECK(pthread_create(&t, NULL, cond_cancel_waiter, &c) == 0);
+	sleep_ms(50);
+	CHECK(pthread_cancel(t) == 0);
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == PTHREAD_CANCELED);
+	CHECK(c.unlock_rc == 0);
 	CHECK(pthread_mutex_trylock(&recursive_static) == 0);
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
 }
@@ -369,8 +555,12 @@ int main(void)
 	test_recursive_static();
 	test_errorcheck_static();
 	test_object_untouched();
+	test_glibc_tid_cache();
 	test_normal_blocking();
 	test_recursive_exclusive();
+	test_cond_recursive();
+	test_cond_normal();
+	test_cond_cancel();
 	test_init_attr();
 	test_adaptive();
 	test_destroy();

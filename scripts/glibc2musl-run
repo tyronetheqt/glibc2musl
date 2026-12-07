@@ -11,7 +11,7 @@ die() {
 usage() {
 	cat <<'EOF'
 Usage: glibc2musl-run [--runtime LIBDIR] [--appimage] [--bind SRC[:DEST]] [--] PROGRAM [ARG ...]
-       glibc2musl-run --shim [--lib-path DIR] [--native] [--bind SRC[:DEST]] [--] PROGRAM [ARG ...]
+       glibc2musl-run --shim [--lib-path DIR] [--native] [--check [--check-strict]] [--bind SRC[:DEST]] [--] PROGRAM [ARG ...]
        glibc2musl-run --setup [--desktop] [--runtime LIBDIR]
        glibc2musl-run --version
 
@@ -42,6 +42,15 @@ Bubblewrap sandbox; DEST defaults to SRC. It requires a mode that uses
 Bubblewrap: runtime mode, --shim with a program when bwrap is available, or
 --shim with an AppImage whose AppRun is a glibc program. A missing DEST is
 created only inside the sandbox, never on the host.
+
+--check runs glibc2musl-check as a preflight for --shim launches, with the
+same shim directory and application library path. Its report is printed.
+FAIL (checker exit 2) stops the launch with status 2. RISK (exit 1) prints a
+warning and continues, unless --check-strict is also given, which exits 1.
+For a Type 2 AppImage, AppRun is checked after extraction when it is an
+ELF; if AppRun is not an ELF only the outer AppImage runtime is checked,
+because the AppDir's own library layout is application-defined.
+--check-strict requires --check.
 
 --native (with --shim) runs the program or the AppImage AppRun under
 Bubblewrap with musl as its real ELF interpreter and the shim preloaded.
@@ -86,6 +95,8 @@ runtime=
 appimage=false
 shim=false
 native=false
+check=false
+check_strict=false
 lib_path=
 bind_specs=
 while [ "$#" -gt 0 ]; do
@@ -126,6 +137,8 @@ while [ "$#" -gt 0 ]; do
 		--appimage) appimage=true; shift ;;
 		--shim) shim=true; shift ;;
 		--native) native=true; shift ;;
+		--check) check=true; shift ;;
+		--check-strict) check_strict=true; shift ;;
 		--version) printf 'glibc2musl-run %s\n' "$version"; exit 0 ;;
 		--help|-h) usage; exit 0 ;;
 		--) shift; break ;;
@@ -343,6 +356,48 @@ exec_bwrap() {
 	exec bwrap --bind / / --dev-bind /dev /dev "$@"
 }
 
+# Run glibc2musl-check as a preflight.  The checker reads the application
+# library path from LD_LIBRARY_PATH and puts the shim directory before it,
+# matching the shim loader's order.  EXTRA, when given, precedes the app
+# libraries (an AppImage AppRun uses its AppDir's usr/lib first).
+run_check() { # TARGET [EXTRA-LIB-DIR]
+	g2m_check_target=$1
+	g2m_check_path=${2-}
+	if [ -n "$app_libs" ]; then
+		if [ -n "$g2m_check_path" ]; then
+			g2m_check_path=$g2m_check_path:$app_libs
+		else
+			g2m_check_path=$app_libs
+		fi
+	fi
+	if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+		if [ -n "$g2m_check_path" ]; then
+			g2m_check_path=$g2m_check_path:$LD_LIBRARY_PATH
+		else
+			g2m_check_path=$LD_LIBRARY_PATH
+		fi
+	fi
+	[ -x "$script_dir/glibc2musl-check" ] ||
+		die 'glibc2musl-check not found next to the launcher'
+	g2m_check_status=0
+	LD_LIBRARY_PATH=$g2m_check_path \
+		"$script_dir/glibc2musl-check" --shim-dir "$shim_dir" -- "$g2m_check_target" ||
+		g2m_check_status=$?
+	case $g2m_check_status in
+		0) ;;
+		1)
+			printf 'glibc2musl-run: warning: --check reported RISK\n' >&2
+			if "$check_strict"; then
+				exit 1
+			fi
+			;;
+		*)
+			printf 'glibc2musl-run: --check reported FAIL; not launching\n' >&2
+			exit 2
+			;;
+	esac
+}
+
 # Execute a program with musl as its actual ELF interpreter inside
 # Bubblewrap.  The kernel then loads glibc programs directly through musl
 # (rather than re-execing through the loader stub), so /proc/self/exe keeps
@@ -497,6 +552,16 @@ shim_appimage() {
 	apprun=$appdir/AppRun
 	[ -f "$apprun" ] || die 'extracted AppRun is missing or not a regular file'
 	[ -x "$apprun" ] || die 'extracted AppRun is not executable'
+	if "$check"; then
+		if elf_program_interp "$apprun" 2>/dev/null; then
+			g2m_apprun_libs=
+			[ -d "$appdir/usr/lib" ] && g2m_apprun_libs=$appdir/usr/lib
+			run_check "$apprun" "$g2m_apprun_libs"
+		else
+			printf 'glibc2musl-run: note: AppRun is not an ELF; checking only the outer AppImage runtime\n' >&2
+			run_check "$image"
+		fi
+	fi
 	export APPIMAGE="$image" APPDIR="$appdir" ARGV0="$original_argv0" OWD="$PWD"
 	if "$native"; then
 		# Explicit opt-in: run any AppRun (script or ELF) with the shim
@@ -562,6 +627,12 @@ fi
 if ! "$shim" && "$native"; then
 	die '--native requires --shim'
 fi
+if ! "$shim" && "$check"; then
+	die '--check requires --shim'
+fi
+if "$check_strict" && ! "$check"; then
+	die '--check-strict requires --check'
+fi
 if "$shim"; then
 	app_libs=$lib_path
 	if [ -z "$app_libs" ]; then
@@ -583,6 +654,9 @@ if "$shim"; then
 		die '--native requires a glibc ELF program (ld-linux-x86-64.so.2)'
 	fi
 	set_shim_loader
+	if "$check"; then
+		run_check "$candidate"
+	fi
 	shift
 	# The shim directory must lead the search path so companion shims
 	# (libresolv.so.2, libmvec.so.1) resolve for the program and for

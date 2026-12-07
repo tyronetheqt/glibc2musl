@@ -333,6 +333,9 @@ struct g2m_real_pthread {
 	int (*attr_getpshared)(const pthread_mutexattr_t *, int *);
 	int (*attr_setprotocol)(pthread_mutexattr_t *, int);
 	int (*attr_getprotocol)(const pthread_mutexattr_t *, int *);
+	int (*cond_wait)(pthread_cond_t *, pthread_mutex_t *);
+	int (*cond_timedwait)(pthread_cond_t *, pthread_mutex_t *,
+			      const struct timespec *);
 };
 
 static struct g2m_real_pthread g2m_real_fns;
@@ -372,6 +375,8 @@ static struct g2m_real_pthread *g2m_real(void)
 		G2M_RESOLVE(attr_getpshared, "pthread_mutexattr_getpshared");
 		G2M_RESOLVE(attr_setprotocol, "pthread_mutexattr_setprotocol");
 		G2M_RESOLVE(attr_getprotocol, "pthread_mutexattr_getprotocol");
+		G2M_RESOLVE(cond_wait, "pthread_cond_wait");
+		G2M_RESOLVE(cond_timedwait, "pthread_cond_timedwait");
 #undef G2M_RESOLVE
 		__atomic_store_n(&g2m_real_state, 2, __ATOMIC_RELEASE);
 		return &g2m_real_fns;
@@ -601,6 +606,93 @@ static int g2m_shadow_busy(const pthread_mutex_t *m)
 	return lock != 0 || waiters != 0;
 }
 
+/*
+ * glibc keeps the owning tid at byte 8 of pthread_mutex_t (__data.__owner).
+ * glibc-layout introspectors read it: Chromium's MaybeUpdateGlibcTidCache()
+ * locks a local PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP and reads __owner to
+ * learn glibc's cached tid; a zero there sends it into glibc's pthread_self
+ * layout, which does not exist under musl.  Mirror the shadow's owner into
+ * that field.  __kind is never touched, so lazy kind detection stays valid.
+ */
+
+static void g2m_mirror_owner(pthread_mutex_t *m, int owned)
+{
+	int tid = owned ? (int)syscall(SYS_gettid) : 0;
+
+	memcpy((char *)m + 8, &tid, sizeof tid);
+}
+
+/* Has the shadow's lock word been fully released?  (For a recursive mutex a
+ * partial unlock keeps the owner in place.) */
+static int g2m_shadow_released(const pthread_mutex_t *shadow)
+{
+	int lock;
+
+	memcpy(&lock, (const char *)shadow + 4, sizeof lock);
+	return lock == 0;
+}
+
+/*
+ * Helpers shared with pthread_clock.c (same DSO, hidden symbols).  The
+ * caller passes the classification of *its own* return address, because a
+ * helper's return address would point into the shim.
+ */
+__attribute__((visibility("hidden")))
+int g2m_caller_is_glibc_at(uintptr_t address)
+{
+	return g2m_caller_is_glibc_cached(address);
+}
+
+__attribute__((visibility("hidden")))
+pthread_mutex_t *g2m_mutex_backing(pthread_mutex_t *m, int caller_glibc,
+				  int *errp)
+{
+	struct g2m_mutex_slot *slot;
+	int forward;
+
+	*errp = 0;
+	if (!caller_glibc)
+		return m;
+	slot = g2m_slot_for(m, errp, &forward);
+	if (slot)
+		return &slot->shadow;
+	if (forward)
+		return m;
+	return NULL;
+}
+
+/* musl's pthread_cond_t: _c_shared at 0, _c_clock at 16. */
+__attribute__((visibility("hidden")))
+int g2m_cond_shared(const pthread_cond_t *c)
+{
+	void *shared;
+
+	memcpy(&shared, c, sizeof shared);
+	return shared != NULL;
+}
+
+__attribute__((visibility("hidden")))
+int g2m_cond_clock(const pthread_cond_t *c)
+{
+	int clock;
+
+	memcpy(&clock, (const char *)c + 16, sizeof clock);
+	return clock;
+}
+
+__attribute__((visibility("hidden")))
+int g2m_musl_cond_wait(pthread_cond_t *c, pthread_mutex_t *m)
+{
+	return g2m_real()->cond_wait(c, m);
+}
+
+__attribute__((visibility("hidden")))
+int g2m_musl_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
+			   const struct timespec *ts)
+{
+	return g2m_real()->cond_timedwait(c, m, ts);
+}
+
 /* Remove a shadow if it exists and is not in use. */
 static int g2m_drop_shadow(pthread_mutex_t *m)
 {
@@ -694,7 +786,13 @@ G2M_EXPORT int pthread_mutex_lock(pthread_mutex_t *m)
 	slot = g2m_slot_for(m, &err, &forward);
 	if (!slot)
 		return forward ? r->mutex_lock(m) : err;
-	return r->mutex_lock(&slot->shadow);
+	{
+		int ret = r->mutex_lock(&slot->shadow);
+
+		if (ret == 0)
+			g2m_mirror_owner(m, 1);
+		return ret;
+	}
 }
 
 G2M_EXPORT int pthread_mutex_trylock(pthread_mutex_t *m)
@@ -708,7 +806,13 @@ G2M_EXPORT int pthread_mutex_trylock(pthread_mutex_t *m)
 	slot = g2m_slot_for(m, &err, &forward);
 	if (!slot)
 		return forward ? r->mutex_trylock(m) : err;
-	return r->mutex_trylock(&slot->shadow);
+	{
+		int ret = r->mutex_trylock(&slot->shadow);
+
+		if (ret == 0)
+			g2m_mirror_owner(m, 1);
+		return ret;
+	}
 }
 
 G2M_EXPORT int pthread_mutex_timedlock(pthread_mutex_t *m,
@@ -723,7 +827,13 @@ G2M_EXPORT int pthread_mutex_timedlock(pthread_mutex_t *m,
 	slot = g2m_slot_for(m, &err, &forward);
 	if (!slot)
 		return forward ? r->mutex_timedlock(m, abstime) : err;
-	return r->mutex_timedlock(&slot->shadow, abstime);
+	{
+		int ret = r->mutex_timedlock(&slot->shadow, abstime);
+
+		if (ret == 0)
+			g2m_mirror_owner(m, 1);
+		return ret;
+	}
 }
 
 G2M_EXPORT int pthread_mutex_unlock(pthread_mutex_t *m)
@@ -737,7 +847,13 @@ G2M_EXPORT int pthread_mutex_unlock(pthread_mutex_t *m)
 	slot = g2m_slot_for(m, &err, &forward);
 	if (!slot)
 		return forward ? r->mutex_unlock(m) : err;
-	return r->mutex_unlock(&slot->shadow);
+	{
+		int ret = r->mutex_unlock(&slot->shadow);
+
+		if (ret == 0 && g2m_shadow_released(&slot->shadow))
+			g2m_mirror_owner(m, 0);
+		return ret;
+	}
 }
 
 G2M_EXPORT int pthread_mutex_destroy(pthread_mutex_t *m)
@@ -797,6 +913,53 @@ G2M_EXPORT int pthread_mutex_setprioceiling(pthread_mutex_t *m, int ceiling,
 	if (!G2M_CALLER_IS_GLIBC())
 		return r->mutex_setprioceiling(m, ceiling, old);
 	return ENOTSUP;
+}
+
+/* ---- condition-variable waits --------------------------------------- */
+
+/*
+ * musl's cond wait unlocks and relocks the mutex it is given directly, so
+ * with a shadowed mutex it must be given the shadow (the glibc-layout
+ * original is never live state).  The cond itself stays musl's.
+ */
+static pthread_mutex_t *g2m_cond_backing_at(pthread_mutex_t *m, uintptr_t ra,
+					    int *errp)
+{
+	return g2m_mutex_backing(m, g2m_caller_is_glibc_cached(ra), errp);
+}
+
+G2M_EXPORT int pthread_cond_wait(pthread_cond_t *cond,
+				pthread_mutex_t *mutex)
+{
+	pthread_mutex_t *backing;
+	int err;
+
+	backing = g2m_cond_backing_at(mutex,
+				      (uintptr_t)__builtin_return_address(0),
+				      &err);
+	if (!backing)
+		return err;
+	/* A process-shared cond cannot be paired with a per-process shadow. */
+	if (g2m_cond_shared(cond) && backing != mutex)
+		return ENOTSUP;
+	return g2m_musl_cond_wait(cond, backing);
+}
+
+G2M_EXPORT int pthread_cond_timedwait(pthread_cond_t *cond,
+				     pthread_mutex_t *mutex,
+				     const struct timespec *abstime)
+{
+	pthread_mutex_t *backing;
+	int err;
+
+	backing = g2m_cond_backing_at(mutex,
+				      (uintptr_t)__builtin_return_address(0),
+				      &err);
+	if (!backing)
+		return err;
+	if (g2m_cond_shared(cond) && backing != mutex)
+		return ENOTSUP;
+	return g2m_musl_cond_timedwait(cond, backing, abstime);
 }
 
 /* ---- mutex attribute entry points ------------------------------------ */
@@ -998,4 +1161,3 @@ static void g2m_pthread_object_init(void)
 	pthread_atfork(g2m_atfork_prepare, g2m_atfork_parent,
 		       g2m_atfork_child);
 }
-

@@ -1,0 +1,481 @@
+#!/bin/sh
+# shim-gap-scan - mine missing shim symbols and libraries from a corpus.
+#
+# Every readable regular file under CORPUS (default: vendor/corpus) that is
+# an x86-64 ELF object is handed to the glibc2musl loader in dependency-listing
+# mode:
+#
+#   G2M_LIBDIR=build/lib build/ld-linux-x86-64.so.2 --list FILE
+#
+# The loader maps and relocates the file, but --list makes musl's loader exit
+# before constructors and before the program's main(), so nothing from the
+# corpus is ever executed and no glibc interpreter is used.  Stderr is mined
+# for
+#
+#   Error relocating PATH: SYMBOL: symbol not found
+#   Error loading shared library LIBRARY: ...
+#
+# and the failures are aggregated per symbol and per library, together with
+# the binaries that need them.
+#
+# Usage: shim-gap-scan [OPTION]...
+#
+#   --corpus DIR      corpus directory to scan (default: vendor/corpus)
+#   --lib-path DIRS   extra loader library search path (colon separated)
+#   --top N           rows per table ranking (default 20; 0 shows everything)
+#                     (JSON output always contains every entry)
+#   --json            machine readable output
+#   --keep-going      continue after a timeout or a loader crash
+#   --timeout SEC     per-file timeout in seconds (default 10)
+#   -h, --help        show this help
+#
+# Counts are the number of distinct binaries that need a symbol or library.
+#
+# Environment: G2M_GAP_CORPUS, G2M_GAP_LIB_PATH, G2M_GAP_TIMEOUT,
+# G2M_GAP_TOP, BUILD, TMPDIR.  LD_PRELOAD is cleared for the scan so the host
+# cannot change the result; use --lib-path to add libraries.
+#
+# File names may contain spaces.  File names containing newlines or tabs are
+# not supported.  Symlinks and non-ELF files are skipped.  Temporary files are
+# removed on exit.
+#
+# POSIX sh.
+set -u
+
+prog=${0##*/}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+BUILD=${BUILD:-$ROOT/build}
+case $BUILD in
+	/*) ;;
+	*) BUILD=$PWD/$BUILD ;;
+esac
+
+loader=$BUILD/ld-linux-x86-64.so.2
+shim_libdir=$BUILD/lib
+corpus=${G2M_GAP_CORPUS:-$ROOT/vendor/corpus}
+lib_path=${G2M_GAP_LIB_PATH:-}
+top=${G2M_GAP_TOP:-20}
+timeout_secs=${G2M_GAP_TIMEOUT:-10}
+keep_going=0
+json=0
+
+usage() {
+	cat <<EOF
+Usage: $prog [OPTION]...
+
+Scan a corpus with the glibc2musl loader (--list only) and rank missing
+shim symbols and libraries.
+
+  --corpus DIR      corpus directory to scan (default: vendor/corpus)
+  --lib-path DIRS   extra loader library search path (colon separated)
+  --top N           rows per table ranking (default 20; 0 shows everything;
+                    JSON output always contains every entry)
+  --json            machine readable output
+  --keep-going      continue after a timeout or a loader crash
+  --timeout SEC     per-file timeout in seconds (default 10)
+  -h, --help        show this help
+
+Counts are the number of distinct binaries that need a symbol or library.
+EOF
+}
+
+die() {
+	printf '%s: %s\n' "$prog" "$*" >&2
+	exit 1
+}
+
+need_arg() {
+	[ "$#" -ge 2 ] || die "option $1 needs an argument"
+}
+
+while [ "$#" -gt 0 ]; do
+	case $1 in
+		--json) json=1 ;;
+		--keep-going) keep_going=1 ;;
+		--top) need_arg "$@"; top=$2; shift ;;
+		--top=*) top=${1#*=} ;;
+		--corpus) need_arg "$@"; corpus=$2; shift ;;
+		--corpus=*) corpus=${1#*=} ;;
+		--lib-path) need_arg "$@"; lib_path=$2; shift ;;
+		--lib-path=*) lib_path=${1#*=} ;;
+		--timeout) need_arg "$@"; timeout_secs=$2; shift ;;
+		--timeout=*) timeout_secs=${1#*=} ;;
+		-h|--help) usage; exit 0 ;;
+		--) shift; break ;;
+		-*) die "unknown option: $1 (try --help)" ;;
+		*) die "unexpected argument: $1 (try --help)" ;;
+	esac
+	shift
+done
+[ "$#" -eq 0 ] || die "unexpected argument: $1 (try --help)"
+
+case $top in
+	''|*[!0-9]*) die "--top needs a non-negative integer: $top" ;;
+esac
+case $timeout_secs in
+	''|-*|.|*[!0-9.]*|*.*.*)
+		die "--timeout needs a number of seconds: $timeout_secs" ;;
+esac
+[ -n "$corpus" ] || die "empty corpus path"
+[ -d "$corpus" ] || die "corpus directory not found: $corpus"
+[ -r "$corpus" ] || die "corpus directory is not readable: $corpus"
+[ -f "$loader" ] && [ -x "$loader" ] ||
+	die "loader not found or not executable: $loader (run make)"
+[ -d "$shim_libdir" ] || die "shim directory not found: $shim_libdir (run make)"
+[ -r "$shim_libdir/libglibc2musl.so.1" ] ||
+	die "shim library not found: $shim_libdir/libglibc2musl.so.1 (run make)"
+
+LC_ALL=C
+export LC_ALL
+G2M_LIBDIR=$shim_libdir
+export G2M_LIBDIR
+LD_PRELOAD=
+export LD_PRELOAD
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/g2m-gap-scan.XXXXXX") ||
+	die "cannot create a temporary directory"
+cleanup() { rm -rf -- "$tmp"; }
+trap cleanup 0
+trap 'exit 130' 1 2 15
+
+tab=$(printf '\t')
+
+# True for ELF64, little endian, x86-64 regular files.
+# The first 20 header bytes are: magic, class, data, then e_type..e_phoff,
+# with e_machine (EM_X86_64 = 62 = 3e 00) at offset 18.
+is_x86_64_elf() {
+	hdr=
+	set -- $(od -An -tx1 -N20 <"$1" 2>/dev/null)
+	[ "$#" -ge 20 ] || return 1
+	for byte in "$@"; do
+		hdr=$hdr$byte
+	done
+	case $hdr in
+		7f454c460201????????????????????????3e00*) return 0 ;;
+	esac
+	return 1
+}
+
+if command -v timeout >/dev/null 2>&1; then
+	run_timeout() {
+		rt_secs=$1
+		shift
+		timeout "$rt_secs" "$@"
+	}
+else
+	# Fallback for systems without timeout(1).
+	run_timeout() {
+		rt_secs=$1
+		shift
+		rm -f -- "$tmp/timedout"
+		"$@" &
+		rt_pid=$!
+		(
+			sleep "$rt_secs"
+			: >"$tmp/timedout"
+			kill -TERM "$rt_pid" 2>/dev/null || exit 0
+			sleep 1
+			kill -KILL "$rt_pid" 2>/dev/null
+		) &
+		rt_watch=$!
+		rt_status=0
+		wait "$rt_pid" || rt_status=$?
+		kill "$rt_watch" 2>/dev/null || :
+		wait "$rt_watch" 2>/dev/null || :
+		if [ -e "$tmp/timedout" ]; then
+			rt_status=124
+		fi
+		rm -f -- "$tmp/timedout"
+		return "$rt_status"
+	}
+fi
+
+find "$corpus" -type f -print >"$tmp/files" 2>"$tmp/find.err" || :
+if [ -s "$tmp/find.err" ]; then
+	while IFS= read -r line; do
+		printf '%s: %s\n' "$prog" "$line" >&2
+	done <"$tmp/find.err"
+fi
+
+: >"$tmp/sym.pairs"
+: >"$tmp/lib.pairs"
+
+files_seen=0
+elf_files=0
+scanned=0
+skipped=0
+timed_out=0
+hard_failures=0
+other_failures=0
+
+while IFS= read -r file; do
+	files_seen=$((files_seen + 1))
+	[ -f "$file" ] || continue
+	is_x86_64_elf "$file" || continue
+	elf_files=$((elf_files + 1))
+	if [ ! -r "$file" ]; then
+		skipped=$((skipped + 1))
+		continue
+	fi
+
+	# Always pass --library-path (even when empty) so the loader does
+	# not fall back to the caller's LD_LIBRARY_PATH.
+	set -- --library-path "$lib_path" --list "$file"
+	status=0
+	run_timeout "$timeout_secs" "$loader" "$@" >/dev/null 2>"$tmp/err" ||
+		status=$?
+
+	if [ "$status" -eq 124 ]; then
+		timed_out=$((timed_out + 1))
+		if [ "$keep_going" -eq 0 ]; then
+			printf '%s: timed out after %s seconds: %s\n' \
+				"$prog" "$timeout_secs" "$file" >&2
+			exit 1
+		fi
+	fi
+	if [ "$status" -ge 128 ] && [ "$status" -ne 127 ] &&
+		[ "$status" -ne 124 ]; then
+		hard_failures=$((hard_failures + 1))
+		if [ "$keep_going" -eq 0 ]; then
+			printf '%s: loader died with status %d: %s\n' \
+				"$prog" "$status" "$file" >&2
+			exit 1
+		fi
+	fi
+
+	gaps=0
+	while IFS= read -r line; do
+		case $line in
+			"Error relocating "*": symbol not found")
+				rest=${line#Error relocating }
+				rest=${rest%: symbol not found}
+				sym=${rest##*: }
+				if [ -n "$sym" ]; then
+					printf '%s\t%s\n' "$sym" "$file" \
+						>>"$tmp/sym.pairs"
+					gaps=$((gaps + 1))
+				fi
+				;;
+			"Error loading shared library "*)
+				rest=${line#Error loading shared library }
+				lib=${rest%%: *}
+				if [ -n "$lib" ]; then
+					printf '%s\t%s\n' "$lib" "$file" \
+						>>"$tmp/lib.pairs"
+					gaps=$((gaps + 1))
+				fi
+				;;
+		esac
+	done <"$tmp/err"
+
+	scanned=$((scanned + 1))
+	if [ "$gaps" -eq 0 ] && [ "$status" -ne 0 ] &&
+		[ "$status" -ne 124 ] && [ "$status" -lt 128 ]; then
+		other_failures=$((other_failures + 1))
+	fi
+done <"$tmp/files"
+
+sort -u -- "$tmp/sym.pairs" >"$tmp/sym.uniq"
+sort -u -- "$tmp/lib.pairs" >"$tmp/lib.uniq"
+
+# One line per name: COUNT<TAB>NAME<TAB>BINARY...
+aggregate() {
+	awk -F '\t' '
+		{
+			count[$1]++
+			bins[$1] = bins[$1] "\t" $2
+		}
+		END {
+			for (name in count)
+				printf "%d\t%s%s\n", count[name], name, bins[name]
+		}
+	' "$1" | sort -t "$tab" -k1,1nr -k2,2
+}
+aggregate "$tmp/sym.uniq" >"$tmp/sym.rank"
+aggregate "$tmp/lib.uniq" >"$tmp/lib.rank"
+
+# One line per binary: GAPS<TAB>BINARY
+cat "$tmp/sym.uniq" "$tmp/lib.uniq" | cut -f2 | sort | uniq -c |
+	awk '{ n = $1; sub(/^ *[0-9]+ /, ""); printf "%d\t%s\n", n, $0 }' |
+	sort -t "$tab" -k1,1nr -k2,2 >"$tmp/bin.rank"
+
+with_gaps=0
+if [ -s "$tmp/bin.rank" ]; then
+	with_gaps=$(wc -l <"$tmp/bin.rank")
+	with_gaps=${with_gaps##* }
+fi
+
+rank_lines() {
+	wc -l <"$1" | tr -d ' '
+}
+
+show_rank() {
+	sr_file=$1
+	sr_label=$2
+	sr_total=$(rank_lines "$sr_file")
+	sr_hits=$(awk -F '\t' '{ n += $1 } END { print n + 0 }' "$sr_file")
+	if [ "$top" -eq 0 ] || [ "$top" -gt "$sr_total" ]; then
+		sr_shown=$sr_total
+	else
+		sr_shown=$top
+	fi
+	printf '%s (%d of %d' "$sr_label" "$sr_shown" "$sr_total"
+	if [ "$sr_hits" -ne "$sr_total" ]; then
+		printf ', %d hits' "$sr_hits"
+	fi
+	printf ')\n'
+	if [ "$sr_total" -eq 0 ]; then
+		printf '  (none)\n\n'
+		return
+	fi
+	awk -F '\t' -v limit="$top" '
+		limit > 0 && NR > limit { exit }
+		{
+			printf "  %6d  %s\n", $1, $2
+			shown = 0
+			for (i = 3; i <= NF; i++) {
+				if (shown >= 2) break
+				printf "          %s\n", $i
+				shown++
+			}
+			if (NF - 2 > shown)
+				printf "          ... and %d more binaries\n",
+					NF - 2 - shown
+		}
+	' "$sr_file"
+	printf '\n'
+}
+
+show_bins() {
+	sb_file=$1
+	sb_total=$(rank_lines "$sb_file")
+	if [ "$top" -eq 0 ] || [ "$top" -gt "$sb_total" ]; then
+		sb_shown=$sb_total
+	else
+		sb_shown=$top
+	fi
+	printf 'BINARIES WITH GAPS (%d of %d)\n' "$sb_shown" "$sb_total"
+	if [ "$sb_total" -eq 0 ]; then
+		printf '  (none)\n\n'
+		return
+	fi
+	awk -F '\t' -v limit="$top" '
+		limit > 0 && NR > limit { exit }
+		{ printf "  %6d  %s\n", $1, $2 }
+	' "$sb_file"
+	printf '\n'
+}
+
+json_rank() {
+	awk -F '\t' '
+		function esc(s,   out, i, c) {
+			out = ""
+			for (i = 1; i <= length(s); i++) {
+				c = substr(s, i, 1)
+				if (c == "\\") out = out "\\\\"
+				else if (c == "\"") out = out "\\\""
+				else if (c == "\t") out = out "\\t"
+				else if (c == "\r") out = out "\\r"
+				else out = out c
+			}
+			return out
+		}
+		BEGIN { first = 1 }
+		{
+			if (first) { printf "[\n"; first = 0 }
+			else printf ",\n"
+			printf "    {\"name\": \"%s\", \"count\": %d, \"binaries\": [",
+				esc($2), $1
+			for (i = 3; i <= NF; i++)
+				printf "%s\"%s\"", (i > 3 ? ", " : ""), esc($i)
+			printf "]}"
+		}
+		END {
+			if (first) printf "[]"
+			else printf "\n  ]"
+		}
+	' "$1"
+}
+
+json_bins() {
+	awk -F '\t' '
+		function esc(s,   out, i, c) {
+			out = ""
+			for (i = 1; i <= length(s); i++) {
+				c = substr(s, i, 1)
+				if (c == "\\") out = out "\\\\"
+				else if (c == "\"") out = out "\\\""
+				else if (c == "\t") out = out "\\t"
+				else if (c == "\r") out = out "\\r"
+				else out = out c
+			}
+			return out
+		}
+		BEGIN { first = 1 }
+		{
+			if (first) { printf "[\n"; first = 0 }
+			else printf ",\n"
+			printf "    {\"path\": \"%s\", \"gaps\": %d}", esc($2), $1
+		}
+		END {
+			if (first) printf "[]"
+			else printf "\n  ]"
+		}
+	' "$1"
+}
+
+json_str() {
+	printf '%s' "$1" | awk '
+		function esc(s,   out, i, c) {
+			out = ""
+			for (i = 1; i <= length(s); i++) {
+				c = substr(s, i, 1)
+				if (c == "\\") out = out "\\\\"
+				else if (c == "\"") out = out "\\\""
+				else if (c == "\t") out = out "\\t"
+				else if (c == "\r") out = out "\\r"
+				else out = out c
+			}
+			return out
+		}
+		{ printf "%s%s", (NR > 1 ? "\\n" : ""), esc($0) }
+	'
+}
+
+if [ "$json" -eq 1 ]; then
+	printf '{\n'
+	printf '  "corpus": "%s",\n' "$(json_str "$corpus")"
+	printf '  "loader": "%s",\n' "$(json_str "$loader")"
+	printf '  "shim_libdir": "%s",\n' "$(json_str "$shim_libdir")"
+	printf '  "library_path": "%s",\n' "$(json_str "$lib_path")"
+	printf '  "files_seen": %d,\n' "$files_seen"
+	printf '  "elf_files": %d,\n' "$elf_files"
+	printf '  "scanned": %d,\n' "$scanned"
+	printf '  "skipped": %d,\n' "$skipped"
+	printf '  "timed_out": %d,\n' "$timed_out"
+	printf '  "hard_failures": %d,\n' "$hard_failures"
+	printf '  "other_failures": %d,\n' "$other_failures"
+	printf '  "binaries_with_gaps": %d,\n' "$with_gaps"
+	printf '  "symbols": '
+	json_rank "$tmp/sym.rank"
+	printf ',\n  "libraries": '
+	json_rank "$tmp/lib.rank"
+	printf ',\n  "binaries": '
+	json_bins "$tmp/bin.rank"
+	printf '\n}\n'
+else
+	printf 'corpus: %s\n' "$corpus"
+	printf 'loader: %s\n' "$loader"
+	printf 'shim:   %s\n' "$shim_libdir"
+	if [ -n "$lib_path" ]; then
+		printf 'libs:   %s\n' "$lib_path"
+	fi
+	printf '%d regular files, %d x86-64 ELF, %d scanned, %d skipped, %d timed out, %d loader crashes, %d other failures\n' \
+		"$files_seen" "$elf_files" "$scanned" "$skipped" "$timed_out" \
+		"$hard_failures" "$other_failures"
+	printf '%d binaries with gaps\n\n' "$with_gaps"
+	show_rank "$tmp/sym.rank" 'SYMBOLS'
+	show_rank "$tmp/lib.rank" 'LIBRARIES'
+	show_bins "$tmp/bin.rank"
+fi
+exit 0
