@@ -11,19 +11,23 @@
  */
 #include "g2m.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <grp.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
 #include <netdb.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <wchar.h>
 
@@ -121,6 +125,31 @@ G2M_EXPORT long double jnl(int n, long double x)
 G2M_EXPORT long double ynl(int n, long double x)
 {
 	return (long double)yn(n, (double)x);
+}
+
+/* ------------------------------------------------------------------ */
+/* Profiling hooks                                                     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * glibc's loader exposes _dl_mcount_wrapper_check() for profiled shared
+ * objects (gconv modules among them) that call a function obtained via
+ * dlsym.  When LD_PROFILE is inactive it does nothing; musl has no
+ * mcount-based profiling at all, so the disabled behavior is the whole
+ * truthful implementation.  glibc declares it as void (void *).
+ *
+ * The gmon entry points are deliberately not provided:
+ *   _mcount/mcount, _dl_mcount, _dl_mcount_wrapper
+ *	would have to record call arcs into a profiling buffer;
+ *   __monstartup/monstartup, _mcleanup
+ *	would have to initialize that buffer and write gmon.out.
+ * Returning success from no-op stubs would silently discard the profile
+ * the caller asked for, so profiling output is documented as unsupported
+ * instead.
+ */
+G2M_EXPORT void _dl_mcount_wrapper_check(void *selfpc)
+{
+	(void)selfpc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1026,3 +1055,918 @@ G2M_EXPORT size_t __wcstombs_chk(char *dst, const wchar_t *src, size_t len,
 	memset(&state, 0, sizeof state);
 	return wcsrtombs(dst, &src, len, &state);
 }
+
+/* ------------------------------------------------------------------ */
+/* Reentrant database enumeration                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The _r variants return 0 and fill *RESULT on success, ENOENT with
+ * *RESULT == NULL at the end of the database, and ERANGE when the caller's
+ * buffer cannot hold the entry.  Lookup functions return 0 with
+ * *RESULT == NULL when nothing matches.  These conventions were checked
+ * against glibc 2.41.
+ *
+ * musl only exports the non-reentrant enumerators for passwd/group; the
+ * hosts/networks/services ones are stubs.  passwd/group are wrapped under a
+ * lock so they serialize with musl's set*ent()/end*ent() stream state.
+ * The others keep a private stream because musl has no state to share;
+ * musl's set*ent()/end*ent() are no-ops, so re-enumeration after EOF is not
+ * possible (documented limitation, matching glibc's EOF behavior).
+ */
+
+/* A small bump allocator over the caller's buffer. */
+struct g2m_pool {
+	char *p;
+	size_t left;
+};
+
+static char *g2m_pool_put(struct g2m_pool *pool, const char *s)
+{
+	size_t l = strlen(s) + 1;
+	char *r;
+
+	if (l > pool->left)
+		return NULL;
+	r = pool->p;
+	memcpy(r, s, l);
+	pool->p += l;
+	pool->left -= l;
+	return r;
+}
+
+static void *g2m_pool_take(struct g2m_pool *pool, size_t n, size_t align)
+{
+	uintptr_t a = (uintptr_t)pool->p;
+	size_t pad = (align - a % align) % align;
+	void *r;
+
+	if (pad > pool->left || n > pool->left - pad)
+		return NULL;
+	r = pool->p + pad;
+	pool->p += pad + n;
+	pool->left -= pad + n;
+	return r;
+}
+
+/*
+ * Copy NAME (when non-NULL) and the NULL-terminated LIST into POOL, and
+ * build a NULL-terminated pointer vector for LIST.  Either output may be
+ * NULL when the caller does not need it.
+ */
+static int g2m_pack_strlist(struct g2m_pool *pool, const char *name,
+			    char *const *list, char **name_out,
+			    char ***vec_out)
+{
+	size_t n = 0, i;
+	char **vec;
+
+	if (name_out) {
+		*name_out = g2m_pool_put(pool, name ? name : "");
+		if (!*name_out)
+			return ERANGE;
+	}
+	if (!vec_out)
+		return 0;
+	while (list && list[n])
+		n++;
+	vec = g2m_pool_take(pool, (n + 1) * sizeof(char *), sizeof(char *));
+	if (!vec)
+		return ERANGE;
+	for (i = 0; i < n; i++) {
+		vec[i] = g2m_pool_put(pool, list[i]);
+		if (!vec[i])
+			return ERANGE;
+	}
+	vec[n] = NULL;
+	*vec_out = vec;
+	return 0;
+}
+
+G2M_EXPORT int getpwent_r(struct passwd *result_buf, char *buf,
+			  size_t buflen, struct passwd **result)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	struct passwd *pw;
+	struct g2m_pool pool;
+	char *name, *passwd, *gecos, *dir, *shell;
+	int rc = 0;
+
+	if (!result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	*result = NULL;
+	pthread_mutex_lock(&lock);
+	pw = getpwent();
+	if (!pw) {
+		pthread_mutex_unlock(&lock);
+		return ENOENT;
+	}
+	pool.p = buf;
+	pool.left = buflen;
+	name = g2m_pool_put(&pool, pw->pw_name ? pw->pw_name : "");
+	passwd = g2m_pool_put(&pool, pw->pw_passwd ? pw->pw_passwd : "");
+	gecos = g2m_pool_put(&pool, pw->pw_gecos ? pw->pw_gecos : "");
+	dir = g2m_pool_put(&pool, pw->pw_dir ? pw->pw_dir : "");
+	shell = g2m_pool_put(&pool, pw->pw_shell ? pw->pw_shell : "");
+	if (!name || !passwd || !gecos || !dir || !shell) {
+		rc = ERANGE;
+	} else {
+		result_buf->pw_name = name;
+		result_buf->pw_passwd = passwd;
+		result_buf->pw_uid = pw->pw_uid;
+		result_buf->pw_gid = pw->pw_gid;
+		result_buf->pw_gecos = gecos;
+		result_buf->pw_dir = dir;
+		result_buf->pw_shell = shell;
+		*result = result_buf;
+	}
+	pthread_mutex_unlock(&lock);
+	if (rc)
+		errno = rc;
+	return rc;
+}
+
+G2M_EXPORT int getgrent_r(struct group *result_buf, char *buf,
+			  size_t buflen, struct group **result)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	struct group *gr;
+	struct g2m_pool pool;
+	char *name, *passwd, **members;
+	size_t nmem = 0, i;
+	int rc = 0;
+
+	if (!result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	*result = NULL;
+	pthread_mutex_lock(&lock);
+	gr = getgrent();
+	if (!gr) {
+		pthread_mutex_unlock(&lock);
+		return ENOENT;
+	}
+	while (gr->gr_mem && gr->gr_mem[nmem])
+		nmem++;
+	pool.p = buf;
+	pool.left = buflen;
+	name = g2m_pool_put(&pool, gr->gr_name ? gr->gr_name : "");
+	passwd = g2m_pool_put(&pool, gr->gr_passwd ? gr->gr_passwd : "");
+	members = g2m_pool_take(&pool, (nmem + 1) * sizeof(char *),
+			       sizeof(char *));
+	if (!name || !passwd || !members) {
+		rc = ERANGE;
+	} else {
+		for (i = 0; i < nmem; i++) {
+			members[i] = g2m_pool_put(&pool, gr->gr_mem[i]);
+			if (!members[i]) {
+				rc = ERANGE;
+				break;
+			}
+		}
+		if (!rc) {
+			members[nmem] = NULL;
+			result_buf->gr_name = name;
+			result_buf->gr_passwd = passwd;
+			result_buf->gr_gid = gr->gr_gid;
+			result_buf->gr_mem = members;
+			*result = result_buf;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	if (rc)
+		errno = rc;
+	return rc;
+}
+
+/* Split LINE on whitespace, dropping a trailing # comment.  Returns the
+ * number of fields stored (at most MAX). */
+static size_t g2m_split_fields(char *line, char **fields, size_t max)
+{
+	char *p = line;
+	size_t n = 0;
+
+	while (*p) {
+		while (isspace((unsigned char)*p))
+			p++;
+		if (!*p || *p == '#')
+			break;
+		if (n == max)
+			break;
+		fields[n++] = p;
+		while (*p && !isspace((unsigned char)*p))
+			p++;
+		if (*p)
+			*p++ = 0;
+	}
+	return n;
+}
+
+/* Read one logical line (joining trailing-backslash continuations) into
+ * *BUF.  Returns the length, 0 at EOF, or -1 on allocation failure. */
+static ssize_t g2m_read_logical_line(FILE *fp, char **buf, size_t *cap)
+{
+	size_t used = 0;
+	char *line = NULL;
+	size_t linecap = 0;
+	ssize_t n;
+
+	while ((n = getline(&line, &linecap, fp)) > 0) {
+		size_t l = (size_t)n;
+
+		if (used + l + 1 > *cap) {
+			size_t ncap = used + l + 1024;
+			char *p = realloc(*buf, ncap);
+
+			if (!p) {
+				free(line);
+				return -1;
+			}
+			*buf = p;
+			*cap = ncap;
+		}
+		if (l >= 2 && line[l - 1] == '\n' && line[l - 2] == '\\') {
+			memcpy(*buf + used, line, l - 2);
+			used += l - 2;
+			(*buf)[used++] = ' ';
+			continue;
+		}
+		memcpy(*buf + used, line, l);
+		used += l;
+		break;
+	}
+	free(line);
+	if (used == 0)
+		return 0;
+	(*buf)[used] = 0;
+	return (ssize_t)used;
+}
+
+/* ---- services -------------------------------------------------------- */
+
+static FILE *g2m_serv_fp;
+static pthread_mutex_t g2m_serv_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int g2m_parse_service_line(char *line, char **name, int *port,
+				  char **proto, char **aliases,
+				  size_t max_aliases)
+{
+	char *p = line, *end;
+	size_t n = 0;
+	long value;
+
+	while (isspace((unsigned char)*p))
+		p++;
+	if (!*p || *p == '#')
+		return 0;
+	*name = p;
+	while (*p && !isspace((unsigned char)*p))
+		p++;
+	if (!*p)
+		return -1;
+	*p++ = 0;
+	while (isspace((unsigned char)*p))
+		p++;
+	if (!isdigit((unsigned char)*p))
+		return -1;
+	errno = 0;
+	value = strtol(p, &end, 10);
+	if (end == p || value < 0 || value > 65535 || *end != '/')
+		return -1;
+	*port = (int)value;
+	p = end + 1;
+	if (!*p || isspace((unsigned char)*p))
+		return -1;
+	*proto = p;
+	while (*p && !isspace((unsigned char)*p))
+		p++;
+	if (*p)
+		*p++ = 0;
+	while (*p && n < max_aliases - 1) {
+		while (isspace((unsigned char)*p))
+			p++;
+		if (!*p || *p == '#')
+			break;
+		aliases[n++] = p;
+		while (*p && !isspace((unsigned char)*p))
+			p++;
+		if (*p)
+			*p++ = 0;
+	}
+	aliases[n] = NULL;
+	return 1;
+}
+
+G2M_EXPORT int getservent_r(struct servent *result_buf, char *buf,
+			    size_t buflen, struct servent **result)
+{
+	char *line = NULL, *name, *proto, *aliases[64];
+	size_t cap = 0;
+	int port, rc = ENOENT;
+	struct g2m_pool pool;
+
+	if (!result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	*result = NULL;
+	pthread_mutex_lock(&g2m_serv_lock);
+	if (!g2m_serv_fp)
+		g2m_serv_fp = fopen("/etc/services", "r");
+	if (!g2m_serv_fp)
+		goto out;
+	while (getline(&line, &cap, g2m_serv_fp) >= 0) {
+		if (g2m_parse_service_line(line, &name, &port, &proto, aliases,
+					   64) != 1)
+			continue;
+		pool.p = buf;
+		pool.left = buflen;
+		if (g2m_pack_strlist(&pool, name, aliases,
+				     &result_buf->s_name,
+				     &result_buf->s_aliases) != 0
+		    || !(result_buf->s_proto =
+			 g2m_pool_put(&pool, proto))) {
+			rc = ERANGE;
+		} else {
+			result_buf->s_port = htons((unsigned short)port);
+			*result = result_buf;
+			rc = 0;
+		}
+		break;
+	}
+out:
+	free(line);
+	pthread_mutex_unlock(&g2m_serv_lock);
+	if (rc)
+		errno = rc;
+	return rc;
+}
+
+/* ---- networks -------------------------------------------------------- */
+
+/* Convert a /etc/networks address to the host-order n_net value.  Short
+ * forms are padded to four components, like glibc's files parser. */
+static uint32_t g2m_network_number(const char *addr)
+{
+	char padded[64];
+	size_t l = strlen(addr);
+	int dots = 0;
+	const char *p;
+
+	for (p = addr; *p; p++)
+		if (*p == '.')
+			dots++;
+	if (l + (size_t)(3 - dots) * 2 + 1 > sizeof padded)
+		return (uint32_t)-1;
+	memcpy(padded, addr, l);
+	padded[l] = 0;
+	while (dots++ < 3)
+		strcat(padded, ".0");
+	return (uint32_t)inet_network(padded);
+}
+
+static int g2m_parse_network_line(char *line, char **name, uint32_t *net,
+				 char **aliases, size_t max_aliases)
+{
+	char *fields[64];
+	size_t n = g2m_split_fields(line, fields, 64), i;
+	size_t naliases = 0;
+
+	if (n == 0)
+		return 0;
+	if (n < 2)
+		return -1;
+	*name = fields[0];
+	*net = g2m_network_number(fields[1]);
+	for (i = 2; i < n && naliases < max_aliases - 1; i++)
+		aliases[naliases++] = fields[i];
+	aliases[naliases] = NULL;
+	return 1;
+}
+
+static FILE *g2m_net_fp;
+static pthread_mutex_t g2m_net_lock = PTHREAD_MUTEX_INITIALIZER;
+
+G2M_EXPORT int getnetent_r(struct netent *result_buf, char *buf,
+			   size_t buflen, struct netent **result,
+			   int *h_errnop)
+{
+	char *line = NULL, *name, *aliases[64];
+	size_t cap = 0;
+	uint32_t net;
+	int rc = ENOENT;
+	struct g2m_pool pool;
+	(void)h_errnop;
+
+	if (!result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	*result = NULL;
+	pthread_mutex_lock(&g2m_net_lock);
+	if (!g2m_net_fp)
+		g2m_net_fp = fopen("/etc/networks", "r");
+	if (!g2m_net_fp)
+		goto out;
+	while (getline(&line, &cap, g2m_net_fp) >= 0) {
+		if (g2m_parse_network_line(line, &name, &net, aliases, 64) != 1)
+			continue;
+		pool.p = buf;
+		pool.left = buflen;
+		if (g2m_pack_strlist(&pool, name, aliases,
+				     &result_buf->n_name,
+				     &result_buf->n_aliases) != 0) {
+			rc = ERANGE;
+		} else {
+			result_buf->n_net = net;
+			result_buf->n_addrtype = AF_INET;
+			*result = result_buf;
+			rc = 0;
+		}
+		break;
+	}
+out:
+	free(line);
+	pthread_mutex_unlock(&g2m_net_lock);
+	if (rc)
+		errno = rc;
+	return rc;
+}
+
+/* Shared by getnetbyname_r and getnetbyaddr_r: scan /etc/networks for the
+ * first entry satisfying BY_NUMBER (n_net == NET) or matching NAME. */
+static int g2m_lookup_network(const char *name, uint32_t net, int by_number,
+			     int type, struct netent *result_buf, char *buf,
+			     size_t buflen, struct netent **result,
+			     int *h_errnop)
+{
+	FILE *fp;
+	char *line = NULL;
+	size_t cap = 0;
+	int rc = 0;
+
+	*result = NULL;
+	fp = fopen("/etc/networks", "r");
+	if (!fp) {
+		if (h_errnop)
+			*h_errnop = HOST_NOT_FOUND;
+		return 0;
+	}
+	while (getline(&line, &cap, fp) >= 0) {
+		char *entry_name, *aliases[64];
+		uint32_t entry_net;
+		struct g2m_pool pool;
+		int i, matched;
+
+		if (g2m_parse_network_line(line, &entry_name, &entry_net,
+					   aliases, 64) != 1)
+			continue;
+		if (by_number) {
+			matched = (type == AF_UNSPEC || type == AF_INET)
+				&& entry_net == net;
+		} else {
+			matched = !strcmp(name, entry_name);
+			for (i = 0; !matched && aliases[i]; i++)
+				matched = !strcmp(name, aliases[i]);
+		}
+		if (!matched)
+			continue;
+		pool.p = buf;
+		pool.left = buflen;
+		if (g2m_pack_strlist(&pool, entry_name, aliases,
+				     &result_buf->n_name,
+				     &result_buf->n_aliases) != 0) {
+			rc = ERANGE;
+		} else {
+			result_buf->n_net = entry_net;
+			result_buf->n_addrtype = AF_INET;
+			*result = result_buf;
+		}
+		break;
+	}
+	free(line);
+	fclose(fp);
+	if (rc)
+		errno = rc;
+	else if (!*result && h_errnop)
+		*h_errnop = HOST_NOT_FOUND;
+	return rc;
+}
+
+G2M_EXPORT int getnetbyname_r(const char *name, struct netent *result_buf,
+			      char *buf, size_t buflen,
+			      struct netent **result, int *h_errnop)
+{
+	if (!name || !result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	return g2m_lookup_network(name, 0, 0, AF_INET, result_buf, buf,
+				 buflen, result, h_errnop);
+}
+
+G2M_EXPORT int getnetbyaddr_r(uint32_t net, int type,
+			      struct netent *result_buf, char *buf,
+			      size_t buflen, struct netent **result,
+			      int *h_errnop)
+{
+	if (!result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	return g2m_lookup_network(NULL, net, 1, type, result_buf, buf,
+				 buflen, result, h_errnop);
+}
+
+/* ---- hosts ----------------------------------------------------------- */
+
+static FILE *g2m_host_fp;
+static pthread_mutex_t g2m_host_lock = PTHREAD_MUTEX_INITIALIZER;
+
+G2M_EXPORT int gethostent_r(struct hostent *result_buf, char *buf,
+			    size_t buflen, struct hostent **result,
+			    int *h_errnop)
+{
+	char *line = NULL, *fields[64];
+	size_t cap = 0;
+	int rc = ENOENT;
+	struct g2m_pool pool;
+	(void)h_errnop;
+
+	if (!result_buf || !buf || !result) {
+		errno = EINVAL;
+		return EINVAL;
+	}
+	*result = NULL;
+	pthread_mutex_lock(&g2m_host_lock);
+	if (!g2m_host_fp)
+		g2m_host_fp = fopen("/etc/hosts", "r");
+	if (!g2m_host_fp)
+		goto out;
+	while (getline(&line, &cap, g2m_host_fp) >= 0) {
+		size_t n = g2m_split_fields(line, fields, 64);
+		unsigned char addr[16];
+		int af, alen;
+		char *name, **aliases, *addrp, **addrvec;
+
+		if (n < 2)
+			continue;
+		if (inet_pton(AF_INET, fields[0], addr) == 1) {
+			af = AF_INET;
+			alen = 4;
+		} else if (inet_pton(AF_INET6, fields[0], addr) == 1) {
+			af = AF_INET6;
+			alen = 16;
+		} else {
+			continue;
+		}
+		pool.p = buf;
+		pool.left = buflen;
+		if (g2m_pack_strlist(&pool, fields[1], &fields[2], &name,
+				     &aliases) != 0) {
+			rc = ERANGE;
+			break;
+		}
+		addrp = g2m_pool_take(&pool, (size_t)alen, 4);
+		addrvec = g2m_pool_take(&pool, 2 * sizeof(char *),
+				       sizeof(char *));
+		if (!addrp || !addrvec) {
+			rc = ERANGE;
+			break;
+		}
+		memcpy(addrp, addr, (size_t)alen);
+		addrvec[0] = addrp;
+		addrvec[1] = NULL;
+		result_buf->h_name = name;
+		result_buf->h_aliases = aliases;
+		result_buf->h_addrtype = af;
+		result_buf->h_length = alen;
+		result_buf->h_addr_list = addrvec;
+		*result = result_buf;
+		rc = 0;
+		break;
+	}
+out:
+	free(line);
+	pthread_mutex_unlock(&g2m_host_lock);
+	if (rc)
+		errno = rc;
+	return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* innetgr                                                             */
+/* ------------------------------------------------------------------ */
+
+static int g2m_ng_match_field(const char *pattern, const char *value,
+			      int fold_case)
+{
+	if (!pattern || !value)
+		return 1;	/* empty field or NULL argument: wildcard */
+	if (fold_case)
+		return strcasecmp(pattern, value) == 0;
+	return strcmp(pattern, value) == 0;
+}
+
+struct g2m_ng_ctx {
+	const char *path;
+	const char *host, *user, *domain;
+	char *seen[32];
+	int nseen;
+};
+
+static char *g2m_ng_trim(char *s)
+{
+	char *end;
+
+	while (isspace((unsigned char)*s))
+		s++;
+	if (!*s)
+		return NULL;
+	end = s + strlen(s) - 1;
+	while (end > s && isspace((unsigned char)*end))
+		*end-- = 0;
+	return s;
+}
+
+/* Test the members of one netgroup line. */
+static int g2m_ng_line(struct g2m_ng_ctx *ctx, char *p);
+
+static int g2m_ng_group(struct g2m_ng_ctx *ctx, const char *group)
+{
+	FILE *fp;
+	char *logical = NULL;
+	size_t cap = 0;
+	ssize_t n;
+	int i, found = 0;
+
+	if (!group || !*group || ctx->nseen >= 32)
+		return 0;
+	for (i = 0; i < ctx->nseen; i++)
+		if (!strcmp(ctx->seen[i], group))
+			return 0;
+	ctx->seen[ctx->nseen] = strdup(group);
+	if (!ctx->seen[ctx->nseen])
+		return 0;
+	ctx->nseen++;
+
+	fp = fopen(ctx->path, "r");
+	if (!fp)
+		goto out;
+	while (!found
+	       && (n = g2m_read_logical_line(fp, &logical, &cap)) > 0) {
+		char *p = logical, *name;
+
+		(void)n;
+		if (!*p || *p == '#')
+			continue;
+		name = p;
+		while (*p && !isspace((unsigned char)*p))
+			p++;
+		if (!*p)
+			continue;
+		*p++ = 0;
+		if (!strcmp(name, group))
+			found = g2m_ng_line(ctx, p);
+	}
+	fclose(fp);
+out:
+	free(logical);
+	ctx->nseen--;
+	free(ctx->seen[ctx->nseen]);
+	return found;
+}
+
+/* Parse "(host,user,domain)" at P; returns the position after ')' or NULL. */
+static char *g2m_ng_triple(struct g2m_ng_ctx *ctx, char *p, int *matched)
+{
+	char *field[3];
+	int i;
+
+	if (*p == '(')
+		p++;
+	for (i = 0; i < 3; i++) {
+		field[i] = p;
+		while (*p && *p != ',' && *p != ')')
+			p++;
+		if (!*p)
+			return NULL;
+		*p++ = 0;
+		field[i] = g2m_ng_trim(field[i]);
+	}
+	*matched = g2m_ng_match_field(field[0], ctx->host, 1)
+		&& g2m_ng_match_field(field[1], ctx->user, 0)
+		&& g2m_ng_match_field(field[2], ctx->domain, 1);
+	return p;
+}
+
+static int g2m_ng_line(struct g2m_ng_ctx *ctx, char *p)
+{
+	while (*p) {
+		int matched = 0;
+
+		while (isspace((unsigned char)*p))
+			p++;
+		if (!*p || *p == '#')
+			break;
+		if (*p == '(') {
+			p = g2m_ng_triple(ctx, p, &matched);
+			if (!p)
+				return 0;
+			if (matched)
+				return 1;
+		} else {
+			char *name = p;
+
+			while (*p && !isspace((unsigned char)*p))
+				p++;
+			if (*p)
+				*p++ = 0;
+			if (g2m_ng_group(ctx, name))
+				return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Internal seam so the test suite can exercise matching without writing
+ * /etc/netgroup.  innetgr() uses the real database path.
+ */
+int g2m_innetgr_file(const char *path, const char *netgroup, const char *host,
+		     const char *user, const char *domain)
+{
+	struct g2m_ng_ctx ctx = { path, host, user, domain, { 0 }, 0 };
+	int r;
+
+	if (!path || !netgroup || !*netgroup)
+		return 0;
+	r = g2m_ng_group(&ctx, netgroup);
+	return r;
+}
+
+G2M_EXPORT int innetgr(const char *netgroup, const char *host,
+		       const char *user, const char *domain)
+{
+	return g2m_innetgr_file("/etc/netgroup", netgroup, host, user,
+				domain);
+}
+
+/* ------------------------------------------------------------------ */
+/* Base64                                                              */
+/* ------------------------------------------------------------------ */
+
+static const char g2m_b64_alphabet[] =
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+G2M_EXPORT int __b64_ntop(const unsigned char *src, size_t srclen,
+			  char *target, size_t targsize)
+{
+	size_t i = 0, out = 0;
+
+	while (srclen >= 3) {
+		if (out + 4 >= targsize)
+			return -1;
+		target[out++] = g2m_b64_alphabet[src[i] >> 2];
+		target[out++] = g2m_b64_alphabet[((src[i] & 0x03) << 4)
+					       | (src[i + 1] >> 4)];
+		target[out++] = g2m_b64_alphabet[((src[i + 1] & 0x0f) << 2)
+					       | (src[i + 2] >> 6)];
+		target[out++] = g2m_b64_alphabet[src[i + 2] & 0x3f];
+		i += 3;
+		srclen -= 3;
+	}
+	if (srclen) {
+		if (out + 4 >= targsize)
+			return -1;
+		target[out++] = g2m_b64_alphabet[src[i] >> 2];
+		target[out++] = g2m_b64_alphabet[((src[i] & 0x03) << 4)
+					       | (srclen > 1
+						  ? src[i + 1] >> 4 : 0)];
+		target[out++] = srclen > 1
+			? g2m_b64_alphabet[(src[i + 1] & 0x0f) << 2] : '=';
+		target[out++] = '=';
+	}
+	if (out >= targsize)
+		return -1;
+	target[out] = 0;
+	return (int)out;
+}
+
+static int g2m_b64_value(int ch)
+{
+	if (ch >= 'A' && ch <= 'Z')
+		return ch - 'A';
+	if (ch >= 'a' && ch <= 'z')
+		return ch - 'a' + 26;
+	if (ch >= '0' && ch <= '9')
+		return ch - '0' + 52;
+	if (ch == '+')
+		return 62;
+	if (ch == '/')
+		return 63;
+	return -1;
+}
+
+G2M_EXPORT int __b64_pton(const char *src, unsigned char *target,
+			  size_t targsize)
+{
+	size_t out = 0;
+	int state = 0, ch, v, padded = 0;
+
+	while ((ch = (unsigned char)*src++) != 0) {
+		if (isspace(ch))
+			continue;
+		if (ch == '=') {
+			padded = 1;
+			break;
+		}
+		v = g2m_b64_value(ch);
+		if (v < 0)
+			return -1;
+		switch (state) {
+		case 0:
+			if (target) {
+				if (out >= targsize)
+					return -1;
+				target[out] = (unsigned char)(v << 2);
+			}
+			state = 1;
+			break;
+		case 1:
+			if (target) {
+				if (out + 1 >= targsize)
+					return -1;
+				target[out] |= (unsigned char)(v >> 4);
+				target[out + 1] = (unsigned char)((v & 0x0f) << 4);
+			}
+			out++;
+			state = 2;
+			break;
+		case 2:
+			if (target) {
+				if (out + 1 >= targsize)
+					return -1;
+				target[out] |= (unsigned char)(v >> 2);
+				target[out + 1] = (unsigned char)((v & 0x03) << 6);
+			}
+			out++;
+			state = 3;
+			break;
+		default:
+			if (target) {
+				if (out >= targsize)
+					return -1;
+				target[out] |= (unsigned char)v;
+			}
+			out++;
+			state = 0;
+			break;
+		}
+	}
+
+	if (padded) {
+		ch = (unsigned char)*src++;
+		switch (state) {
+		case 0:
+		case 1:
+			return -1;
+		case 2:
+			while (ch && isspace(ch))
+				ch = (unsigned char)*src++;
+			if (ch != '=')
+				return -1;
+			ch = (unsigned char)*src++;
+			/* fall through */
+		default:
+			while (ch) {
+				if (!isspace(ch))
+					return -1;
+				ch = (unsigned char)*src++;
+			}
+			if (target && target[out] != 0)
+				return -1;
+			break;
+		}
+	} else if (state != 0) {
+		return -1;
+	}
+	return (int)out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Message catalog counter                                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * glibc's gettext implementation watches this counter to notice that a
+ * catalog was rebound.  musl has no message catalogs, and the shim
+ * implements none of the functions that would bump it (bindtextdomain,
+ * textdomain, or setlocale's catalog side effects), so it stays zero.
+ * Programs that need catalog reloads use their own libintl, which keeps
+ * its own counter; there is nothing truthful to bump here.
+ */
+G2M_EXPORT int _nl_msg_cat_cntr;

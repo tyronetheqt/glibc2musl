@@ -6,16 +6,19 @@
  * compared with glibc behavior, not with itself.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <error.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <printf.h>
+#include <pwd.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -23,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -277,6 +281,19 @@ static void test_classifiers(void)
 	check_int("isinfl -inf", p_isinfl(-linf), -1);
 	check_int("isinfl number", p_isinfl(1.0L), 0);
 	check_int("isinfl NaN", p_isinfl(lnan), 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* profiling hook                                                      */
+/* ------------------------------------------------------------------ */
+
+static void test_profiling_hook(void)
+{
+	/* Forcing the import is the test: the binary only loads and runs
+	 * when _dl_mcount_wrapper_check resolves.  With profiling disabled
+	 * (musl never enables it) the call must be a harmless no-op. */
+	_dl_mcount_wrapper_check((void *)&test_profiling_hook);
+	_dl_mcount_wrapper_check(NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -572,6 +589,326 @@ static void test_getprotoent_r(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* reentrant database enumeration                                      */
+/* ------------------------------------------------------------------ */
+
+static void test_pwent_grent_r(void)
+{
+	struct passwd pw, *pwres;
+	struct group gr, *grres;
+	char buf[1024];
+	int rc, n;
+
+	setpwent();
+	rc = getpwent_r(&pw, buf, sizeof buf, &pwres);
+	check_int("getpwent_r first rc", rc, 0);
+	check_true("getpwent_r first result", pwres == &pw);
+	if (pwres) {
+		check_true("getpwent_r name", pw.pw_name && pw.pw_name[0]);
+		check_true("getpwent_r name in buf",
+			   pw.pw_name >= buf && pw.pw_name < buf + sizeof buf);
+	}
+	n = 0;
+	while (n++ < 100000
+	       && (rc = getpwent_r(&pw, buf, sizeof buf, &pwres)) == 0
+	       && pwres)
+		;
+	check_int("getpwent_r eof rc", rc, ENOENT);
+	check_true("getpwent_r eof result", pwres == NULL);
+	setpwent();
+	rc = getpwent_r(&pw, buf, 2, &pwres);
+	check_int("getpwent_r small rc", rc, ERANGE);
+	check_true("getpwent_r small result", pwres == NULL);
+	endpwent();
+
+	setgrent();
+	rc = getgrent_r(&gr, buf, sizeof buf, &grres);
+	check_int("getgrent_r first rc", rc, 0);
+	check_true("getgrent_r first result", grres == &gr);
+	if (grres) {
+		check_true("getgrent_r name", gr.gr_name && gr.gr_name[0]);
+		check_true("getgrent_r members", gr.gr_mem != NULL);
+		check_true("getgrent_r name in buf",
+			   gr.gr_name >= buf && gr.gr_name < buf + sizeof buf);
+	}
+	n = 0;
+	while (n++ < 100000
+	       && (rc = getgrent_r(&gr, buf, sizeof buf, &grres)) == 0
+	       && grres)
+		;
+	check_int("getgrent_r eof rc", rc, ENOENT);
+	check_true("getgrent_r eof result", grres == NULL);
+	setgrent();
+	rc = getgrent_r(&gr, buf, 2, &grres);
+	check_int("getgrent_r small rc", rc, ERANGE);
+	check_true("getgrent_r small result", grres == NULL);
+	endgrent();
+}
+
+static void test_servent_r(void)
+{
+	struct servent se, *res;
+	char buf[1024];
+	int rc, n = 0;
+
+	setservent(0);
+	rc = getservent_r(&se, buf, sizeof buf, &res);
+	check_int("getservent_r first rc", rc, 0);
+	check_true("getservent_r first result", res == &se);
+	if (res) {
+		check_true("getservent_r name", se.s_name && se.s_name[0]);
+		check_true("getservent_r proto",
+			   se.s_proto && (!strcmp(se.s_proto, "tcp")
+					  || !strcmp(se.s_proto, "udp")));
+		check_true("getservent_r aliases", se.s_aliases != NULL);
+	}
+	while (n++ < 5
+	       && (rc = getservent_r(&se, buf, sizeof buf, &res)) == 0 && res)
+		;
+	rc = getservent_r(&se, buf, 1, &res);
+	check_int("getservent_r small rc", rc, ERANGE);
+	check_true("getservent_r small result", res == NULL);
+	endservent();
+}
+
+static void test_netent_r(void)
+{
+	struct netent ne, *res;
+	char buf[512];
+	int herr, rc, n = 0;
+
+	setnetent(0);
+	rc = getnetent_r(&ne, buf, sizeof buf, &res, &herr);
+	check_int("getnetent_r first rc", rc, 0);
+	check_true("getnetent_r first result", res == &ne);
+	if (res) {
+		check_true("getnetent_r name", ne.n_name && ne.n_name[0]);
+		check_int("getnetent_r type", ne.n_addrtype, AF_INET);
+	}
+	rc = getnetent_r(&ne, buf, 1, &res, &herr);
+	check_int("getnetent_r small rc", rc, ERANGE);
+	check_true("getnetent_r small result", res == NULL);
+	while (n++ < 100
+	       && (rc = getnetent_r(&ne, buf, sizeof buf, &res, &herr)) == 0
+	       && res)
+		;
+	check_int("getnetent_r eof rc", rc, ENOENT);
+	check_true("getnetent_r eof result", res == NULL);
+	endnetent();
+
+	herr = -99;
+	rc = getnetbyname_r("loopback", &ne, buf, sizeof buf, &res, &herr);
+	check_int("getnetbyname_r rc", rc, 0);
+	check_true("getnetbyname_r result", res == &ne);
+	if (res) {
+		check_str("getnetbyname_r name", ne.n_name, "loopback");
+		check_uint("getnetbyname_r net", ne.n_net, 0x7f000000U);
+	}
+	herr = -99;
+	rc = getnetbyname_r("no-such-network", &ne, buf, sizeof buf, &res,
+			    &herr);
+	check_int("getnetbyname_r missing rc", rc, 0);
+	check_true("getnetbyname_r missing result", res == NULL);
+	check_int("getnetbyname_r missing herr", herr, HOST_NOT_FOUND);
+	herr = -99;
+	rc = getnetbyaddr_r(0x7f000000U, AF_INET, &ne, buf, sizeof buf, &res,
+			    &herr);
+	check_int("getnetbyaddr_r rc", rc, 0);
+	check_str("getnetbyaddr_r name", res ? ne.n_name : "", "loopback");
+	herr = -99;
+	rc = getnetbyaddr_r(0x0a000000U, AF_INET, &ne, buf, sizeof buf, &res,
+			    &herr);
+	check_int("getnetbyaddr_r missing rc", rc, 0);
+	check_true("getnetbyaddr_r missing result", res == NULL);
+}
+
+static void test_hostent_r(void)
+{
+	struct hostent he, *res;
+	char buf[1024];
+	int herr, rc, n = 0;
+
+	sethostent(0);
+	rc = gethostent_r(&he, buf, sizeof buf, &res, &herr);
+	check_int("gethostent_r first rc", rc, 0);
+	check_true("gethostent_r first result", res == &he);
+	if (res) {
+		check_true("gethostent_r name", he.h_name && he.h_name[0]);
+		check_true("gethostent_r family",
+			   he.h_addrtype == AF_INET
+			   || he.h_addrtype == AF_INET6);
+		check_true("gethostent_r addr", he.h_addr_list[0] != NULL);
+		check_int("gethostent_r addr len",
+			  he.h_length,
+			  he.h_addrtype == AF_INET ? 4 : 16);
+	}
+	rc = gethostent_r(&he, buf, 1, &res, &herr);
+	check_int("gethostent_r small rc", rc, ERANGE);
+	check_true("gethostent_r small result", res == NULL);
+	while (n++ < 100000
+	       && (rc = gethostent_r(&he, buf, sizeof buf, &res, &herr)) == 0
+	       && res)
+		;
+	check_int("gethostent_r eof rc", rc, ENOENT);
+	check_true("gethostent_r eof result", res == NULL);
+	endhostent();
+}
+
+/* ------------------------------------------------------------------ */
+/* base64                                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * __b64_* are libresolv entry points on glibc, and the test link line has
+ * no -lresolv, so resolve them at run time: the shim provides them.
+ */
+typedef int (*b64_ntop_fn)(const unsigned char *, size_t, char *, size_t);
+typedef int (*b64_pton_fn)(const char *, unsigned char *, size_t);
+
+static b64_ntop_fn b64_ntop;
+static b64_pton_fn b64_pton;
+
+static void check_b64(const char *what, const char *plain,
+		      const char *encoded)
+{
+	unsigned char back[64];
+	char out[128];
+	int n, m;
+
+	n = b64_ntop((const unsigned char *)plain, strlen(plain), out,
+		     sizeof out);
+	check_int(what, n, (int)strlen(encoded));
+	check_str(what, out, encoded);
+	if (n < 0)
+		return;
+	m = b64_pton(encoded, back, sizeof back);
+	check_int(what, m, (int)strlen(plain));
+	back[m > 0 ? m : 0] = 0;
+	check_str(what, (char *)back, plain);
+}
+
+static void test_base64(void)
+{
+	unsigned char raw[16];
+	char out[32];
+
+	b64_ntop = (b64_ntop_fn)dlsym(RTLD_DEFAULT, "__b64_ntop");
+	b64_pton = (b64_pton_fn)dlsym(RTLD_DEFAULT, "__b64_pton");
+	if (!b64_ntop || !b64_pton) {
+		puts("SKIP __b64_ntop/__b64_pton (not provided)");
+		return;
+	}
+
+	check_b64("b64 empty", "", "");
+	check_b64("b64 f", "f", "Zg==");
+	check_b64("b64 fo", "fo", "Zm8=");
+	check_b64("b64 foo", "foo", "Zm9v");
+	check_b64("b64 foob", "foob", "Zm9vYg==");
+	check_b64("b64 fooba", "fooba", "Zm9vYmE=");
+	check_b64("b64 foobar", "foobar", "Zm9vYmFy");
+
+	/* Whitespace is skipped while decoding. */
+	check_int("b64 pton whitespace",
+		  b64_pton(" Zm9v YmFy\n", raw, sizeof raw), 6);
+	check_true("b64 pton whitespace value",
+		   memcmp(raw, "foobar", 6) == 0);
+	/* Target size checks. */
+	check_int("b64 ntop short",
+		  b64_ntop((const unsigned char *)"abc", 3, out, 4), -1);
+	check_int("b64 ntop exact",
+		  b64_ntop((const unsigned char *)"abc", 3, out, 5), 4);
+	check_int("b64 pton short", b64_pton("Zm9vYmFy", raw, 5), -1);
+	/* Counting mode with a NULL target. */
+	check_int("b64 pton count", b64_pton("Zm9vYmFy", NULL, 0), 6);
+	/* Malformed input. */
+	check_int("b64 pton bad char", b64_pton("Zm9v!mFy", raw, sizeof raw),
+		  -1);
+	check_int("b64 pton incomplete", b64_pton("Zm9vY", raw, sizeof raw),
+		  -1);
+	check_int("b64 pton bad pad", b64_pton("Z===", raw, sizeof raw), -1);
+	check_int("b64 pton leftover bits", b64_pton("Zh==", raw, sizeof raw),
+		  -1);
+	check_int("b64 pton junk after pad", b64_pton("Zg==x", raw, sizeof raw),
+		  -1);
+}
+
+/* ------------------------------------------------------------------ */
+/* innetgr                                                             */
+/* ------------------------------------------------------------------ */
+
+typedef int (*innetgr_file_fn)(const char *, const char *, const char *,
+			       const char *, const char *);
+
+static void test_innetgr(void)
+{
+	innetgr_file_fn ng =
+		(innetgr_file_fn)dlsym(RTLD_DEFAULT, "g2m_innetgr_file");
+	char path[] = "/tmp/g2m-netgroup-XXXXXX";
+	int fd;
+	static const char data[] =
+		"admins (host1,alice,example.com) (host2,bob,example.com)\n"
+		"everyone admins (host3, , )\n"
+		"loop loop\n"
+		"multi (h, u, d) \\\n"
+		"      (h2, u2, d2)\n";
+
+	check_int("innetgr public no group", innetgr("g2m-no-such-group",
+						    "h", "u", "d"), 0);
+
+	/* The seam lets the test exercise matching without writing
+	 * /etc/netgroup; it is only present in the shim. */
+	if (!ng) {
+		puts("SKIP g2m_innetgr_file (not provided)");
+		return;
+	}
+	fd = mkstemp(path);
+	if (fd < 0) {
+		puts("FAIL mkstemp netgroup");
+		failures++;
+		return;
+	}
+	if (write(fd, data, sizeof data - 1) != (ssize_t)(sizeof data - 1)) {
+		puts("FAIL write netgroup");
+		failures++;
+	}
+	close(fd);
+
+	check_int("innetgr triple",
+		  ng(path, "admins", "host1", "alice", "example.com"), 1);
+	check_int("innetgr host case",
+		  ng(path, "admins", "HOST1", "alice", "EXAMPLE.COM"), 1);
+	check_int("innetgr user case",
+		  ng(path, "admins", "host1", "Alice", "example.com"), 0);
+	check_int("innetgr wildcard arg",
+		  ng(path, "admins", "host1", "alice", NULL), 1);
+	check_int("innetgr empty field wildcard",
+		  ng(path, "everyone", "host3", "anyone", "anywhere"), 1);
+	check_int("innetgr nested",
+		  ng(path, "everyone", "host1", "alice", "example.com"), 1);
+	check_int("innetgr no match",
+		  ng(path, "admins", "nohost", "alice", "example.com"), 0);
+	check_int("innetgr cycle", ng(path, "loop", "h", "u", "d"), 0);
+	check_int("innetgr continuation",
+		  ng(path, "multi", "h2", "u2", "d2"), 1);
+	check_int("innetgr missing group",
+		  ng(path, "nogroup", "h", "u", "d"), 0);
+	unlink(path);
+}
+
+/* ------------------------------------------------------------------ */
+/* _nl_msg_cat_cntr                                                    */
+/* ------------------------------------------------------------------ */
+
+extern int _nl_msg_cat_cntr;
+
+static void test_msg_cat_cntr(void)
+{
+	/* Exported for gettext implementations; the shim has no catalog
+	 * machinery to bump it, but it must exist and be readable. */
+	check_true("_nl_msg_cat_cntr readable", _nl_msg_cat_cntr >= 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* parse_printf_format                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -864,10 +1201,18 @@ int main(void)
 	test_gnu_dev();
 	test_bessel();
 	test_classifiers();
+	test_profiling_hook();
 	test_error();
 	test_getprotobyname_r();
 	test_getprotobynumber_r();
 	test_getprotoent_r();
+	test_pwent_grent_r();
+	test_servent_r();
+	test_netent_r();
+	test_hostent_r();
+	test_base64();
+	test_innetgr();
+	test_msg_cat_cntr();
 	test_parse_printf_format();
 	test_random_r();
 	test_fortify();

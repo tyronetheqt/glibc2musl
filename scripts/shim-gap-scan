@@ -22,6 +22,12 @@
 #
 #   --corpus DIR      corpus directory to scan (default: vendor/corpus)
 #   --lib-path DIRS   extra loader library search path (colon separated)
+#   --executables-only
+#                     only scan ELF files with a PT_INTERP program header
+#                     (main programs), not plugin/shared-library DSOs
+#   --exclude-prefix DIR
+#                     drop files under DIR (repeatable); useful for plugin
+#                     trees
 #   --top N           rows per table ranking (default 20; 0 shows everything)
 #                     (JSON output always contains every entry)
 #   --json            machine readable output
@@ -30,6 +36,7 @@
 #   -h, --help        show this help
 #
 # Counts are the number of distinct binaries that need a symbol or library.
+# The JSON output records the selected mode and filters.
 #
 # Environment: G2M_GAP_CORPUS, G2M_GAP_LIB_PATH, G2M_GAP_TIMEOUT,
 # G2M_GAP_TOP, BUILD, TMPDIR.  LD_PRELOAD is cleared for the scan so the host
@@ -58,6 +65,8 @@ top=${G2M_GAP_TOP:-20}
 timeout_secs=${G2M_GAP_TIMEOUT:-10}
 keep_going=0
 json=0
+executables_only=0
+exclude_list=
 
 usage() {
 	cat <<EOF
@@ -68,6 +77,10 @@ shim symbols and libraries.
 
   --corpus DIR      corpus directory to scan (default: vendor/corpus)
   --lib-path DIRS   extra loader library search path (colon separated)
+  --executables-only
+                    only scan ELF files with a PT_INTERP program header
+  --exclude-prefix DIR
+                    drop files under DIR (repeatable)
   --top N           rows per table ranking (default 20; 0 shows everything;
                     JSON output always contains every entry)
   --json            machine readable output
@@ -76,6 +89,7 @@ shim symbols and libraries.
   -h, --help        show this help
 
 Counts are the number of distinct binaries that need a symbol or library.
+The JSON output records the selected mode and filters.
 EOF
 }
 
@@ -88,10 +102,20 @@ need_arg() {
 	[ "$#" -ge 2 ] || die "option $1 needs an argument"
 }
 
+# Keep repeatable prefixes newline separated; newlines are already
+# unsupported in scanned file names.
+add_exclude() {
+	exclude_list="${exclude_list}${1}
+"
+}
+
 while [ "$#" -gt 0 ]; do
 	case $1 in
 		--json) json=1 ;;
 		--keep-going) keep_going=1 ;;
+		--executables-only) executables_only=1 ;;
+		--exclude-prefix) need_arg "$@"; add_exclude "$2"; shift ;;
+		--exclude-prefix=*) add_exclude "${1#*=}" ;;
 		--top) need_arg "$@"; top=$2; shift ;;
 		--top=*) top=${1#*=} ;;
 		--corpus) need_arg "$@"; corpus=$2; shift ;;
@@ -119,6 +143,7 @@ esac
 [ -n "$corpus" ] || die "empty corpus path"
 [ -d "$corpus" ] || die "corpus directory not found: $corpus"
 [ -r "$corpus" ] || die "corpus directory is not readable: $corpus"
+corpus=$(cd "$corpus" && pwd) || die "cannot resolve corpus path: $corpus"
 [ -f "$loader" ] && [ -x "$loader" ] ||
 	die "loader not found or not executable: $loader (run make)"
 [ -d "$shim_libdir" ] || die "shim directory not found: $shim_libdir (run make)"
@@ -140,6 +165,38 @@ trap 'exit 130' 1 2 15
 
 tab=$(printf '\t')
 
+# Normalize the repeatable --exclude-prefix values against the same absolute
+# paths that find reports.
+: >"$tmp/excludes"
+if [ -n "$exclude_list" ]; then
+	printf '%s' "$exclude_list" | while IFS= read -r p; do
+		[ -n "$p" ] || continue
+		case $p in
+			/*) ;;
+			*) p=$PWD/$p ;;
+		esac
+		while [ "${p%/}" != "$p" ]; do
+			p=${p%/}
+		done
+		[ -n "$p" ] || p=/
+		if [ -d "$p" ]; then
+			p=$(cd "$p" && pwd) || continue
+		fi
+		printf '%s\n' "$p"
+	done >"$tmp/excludes"
+fi
+
+excluded_by_prefix() {
+	[ -s "$tmp/excludes" ] || return 1
+	while IFS= read -r prefix; do
+		[ "$prefix" = / ] && return 0
+		case $1 in
+			"$prefix"|"$prefix"/*) return 0 ;;
+		esac
+	done <"$tmp/excludes"
+	return 1
+}
+
 # True for ELF64, little endian, x86-64 regular files.
 # The first 20 header bytes are: magic, class, data, then e_type..e_phoff,
 # with e_machine (EM_X86_64 = 62 = 3e 00) at offset 18.
@@ -154,6 +211,57 @@ is_x86_64_elf() {
 		7f454c460201????????????????????????3e00*) return 0 ;;
 	esac
 	return 1
+}
+
+# True when the ELF file has a PT_INTERP program header, i.e. it is a main
+# program rather than a plain shared library/plugin DSO.
+elf_has_pt_interp() {
+	f=$1
+	fields=$(
+		od -An -tx1 -v -N64 <"$f" 2>/dev/null | awk '
+			function hexval(h,   i, v, c, d) {
+				v = 0
+				for (i = 1; i <= length(h); i++) {
+					c = tolower(substr(h, i, 1))
+					d = index("0123456789abcdef", c) - 1
+					v = v * 16 + d
+				}
+				return v
+			}
+			{ for (i = 1; i <= NF; i++) b[n++] = $i }
+			END {
+				if (n < 64) exit 1
+				# Elf64_Ehdr: e_phoff at 32, e_phentsize at 54,
+				# e_phnum at 56, all little endian.
+				phoff = 0
+				for (i = 39; i >= 32; i--)
+					phoff = phoff * 256 + hexval(b[i])
+				entsize = hexval(b[55]) * 256 + hexval(b[54])
+				phnum = hexval(b[57]) * 256 + hexval(b[56])
+				if (entsize < 32 || entsize > 1024 ||
+				    phnum < 1 || phnum > 4096)
+					exit 1
+				printf "%.0f %d %d\n", phoff, entsize, phnum
+			}
+		'
+	) || return 1
+	[ -n "$fields" ] || return 1
+	set -- $fields
+	phoff=$1
+	entsize=$2
+	phnum=$3
+	od -An -tx1 -v -j "$phoff" -N "$((entsize * phnum))" <"$f" \
+		2>/dev/null | awk -v es="$entsize" '
+		{ for (i = 1; i <= NF; i++) b[n++] = $i }
+		END {
+			# PT_INTERP == 3, little-endian 32-bit p_type.
+			for (o = 0; o + 3 < n; o += es)
+				if (b[o] == "03" && b[o+1] == "00" &&
+				    b[o+2] == "00" && b[o+3] == "00")
+					exit 0
+			exit 1
+		}
+	'
 }
 
 if command -v timeout >/dev/null 2>&1; then
@@ -204,6 +312,8 @@ files_seen=0
 elf_files=0
 scanned=0
 skipped=0
+excluded_files=0
+non_executables=0
 timed_out=0
 hard_failures=0
 other_failures=0
@@ -211,10 +321,18 @@ other_failures=0
 while IFS= read -r file; do
 	files_seen=$((files_seen + 1))
 	[ -f "$file" ] || continue
+	if excluded_by_prefix "$file"; then
+		excluded_files=$((excluded_files + 1))
+		continue
+	fi
 	is_x86_64_elf "$file" || continue
 	elf_files=$((elf_files + 1))
 	if [ ! -r "$file" ]; then
 		skipped=$((skipped + 1))
+		continue
+	fi
+	if [ "$executables_only" -eq 1 ] && ! elf_has_pt_interp "$file"; then
+		non_executables=$((non_executables + 1))
 		continue
 	fi
 
@@ -294,9 +412,19 @@ aggregate() {
 aggregate "$tmp/sym.uniq" >"$tmp/sym.rank"
 aggregate "$tmp/lib.uniq" >"$tmp/lib.rank"
 
-# One line per binary: GAPS<TAB>BINARY
-cat "$tmp/sym.uniq" "$tmp/lib.uniq" | cut -f2 | sort | uniq -c |
-	awk '{ n = $1; sub(/^ *[0-9]+ /, ""); printf "%d\t%s\n", n, $0 }' |
+# One line per binary: GAPS<TAB>BINARY<TAB>SYMBOLS<TAB>LIBRARIES
+awk -F '\t' '
+	FILENAME == ARGV[1] { sym[$2]++; next }
+	{ lib[$2]++ }
+	END {
+		for (b in sym)
+			printf "%d\t%s\t%d\t%d\n",
+				sym[b] + lib[b], b, sym[b], lib[b] + 0
+		for (b in lib)
+			if (!(b in sym))
+				printf "%d\t%s\t0\t%d\n", lib[b], b, lib[b]
+	}
+' "$tmp/sym.uniq" "$tmp/lib.uniq" |
 	sort -t "$tab" -k1,1nr -k2,2 >"$tmp/bin.rank"
 
 with_gaps=0
@@ -361,7 +489,12 @@ show_bins() {
 	fi
 	awk -F '\t' -v limit="$top" '
 		limit > 0 && NR > limit { exit }
-		{ printf "  %6d  %s\n", $1, $2 }
+		{
+			printf "  %6d  %s", $1, $2
+			if ($3 || $4)
+				printf "  [%d symbols, %d libraries]", $3, $4
+			printf "\n"
+		}
 	' "$sb_file"
 	printf '\n'
 }
@@ -415,12 +548,31 @@ json_bins() {
 		{
 			if (first) { printf "[\n"; first = 0 }
 			else printf ",\n"
-			printf "    {\"path\": \"%s\", \"gaps\": %d}", esc($2), $1
+			printf "    {\"path\": \"%s\", \"gaps\": %d, \"symbols\": %d, \"libraries\": %d}",
+				esc($2), $1, $3, $4
 		}
 		END {
 			if (first) printf "[]"
 			else printf "\n  ]"
 		}
+	' "$1"
+}
+
+json_excludes() {
+	awk '
+		function esc(s,   out, i, c) {
+			out = ""
+			for (i = 1; i <= length(s); i++) {
+				c = substr(s, i, 1)
+				if (c == "\\") out = out "\\\\"
+				else if (c == "\"") out = out "\\\""
+				else if (c == "\t") out = out "\\t"
+				else if (c == "\r") out = out "\\r"
+				else out = out c
+			}
+			return out
+		}
+		{ printf "%s\"%s\"", (NR > 1 ? ", " : ""), esc($0) }
 	' "$1"
 }
 
@@ -443,13 +595,29 @@ json_str() {
 }
 
 if [ "$json" -eq 1 ]; then
+	if [ "$executables_only" -eq 1 ]; then
+		mode_name=executables-only
+		exec_json=true
+	else
+		mode_name=default
+		exec_json=false
+	fi
 	printf '{\n'
 	printf '  "corpus": "%s",\n' "$(json_str "$corpus")"
 	printf '  "loader": "%s",\n' "$(json_str "$loader")"
 	printf '  "shim_libdir": "%s",\n' "$(json_str "$shim_libdir")"
 	printf '  "library_path": "%s",\n' "$(json_str "$lib_path")"
+	printf '  "mode": "%s",\n' "$mode_name"
+	printf '  "filters": {\n'
+	printf '    "executables_only": %s,\n' "$exec_json"
+	printf '    "exclude_prefixes": ['
+	json_excludes "$tmp/excludes"
+	printf ']\n'
+	printf '  },\n'
 	printf '  "files_seen": %d,\n' "$files_seen"
 	printf '  "elf_files": %d,\n' "$elf_files"
+	printf '  "excluded": %d,\n' "$excluded_files"
+	printf '  "non_executable_elf": %d,\n' "$non_executables"
 	printf '  "scanned": %d,\n' "$scanned"
 	printf '  "skipped": %d,\n' "$skipped"
 	printf '  "timed_out": %d,\n' "$timed_out"
@@ -470,8 +638,21 @@ else
 	if [ -n "$lib_path" ]; then
 		printf 'libs:   %s\n' "$lib_path"
 	fi
-	printf '%d regular files, %d x86-64 ELF, %d scanned, %d skipped, %d timed out, %d loader crashes, %d other failures\n' \
-		"$files_seen" "$elf_files" "$scanned" "$skipped" "$timed_out" \
+	if [ "$executables_only" -eq 1 ]; then
+		printf 'mode:   executables only (PT_INTERP)\n'
+	fi
+	if [ -s "$tmp/excludes" ]; then
+		while IFS= read -r prefix; do
+			printf 'exclude: %s\n' "$prefix"
+		done <"$tmp/excludes"
+	fi
+	printf '%d regular files, %d x86-64 ELF' "$files_seen" "$elf_files"
+	if [ "$executables_only" -eq 1 ]; then
+		printf ', %d main programs' \
+			"$((elf_files - non_executables - skipped))"
+	fi
+	printf ', %d excluded, %d scanned, %d skipped, %d timed out, %d loader crashes, %d other failures\n' \
+		"$excluded_files" "$scanned" "$skipped" "$timed_out" \
 		"$hard_failures" "$other_failures"
 	printf '%d binaries with gaps\n\n' "$with_gaps"
 	show_rank "$tmp/sym.rank" 'SYMBOLS'

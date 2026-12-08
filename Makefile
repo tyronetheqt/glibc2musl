@@ -32,6 +32,7 @@ SHIM       := $(BUILD)/lib/libglibc2musl.so.1
 # handled by the glibc runtime.
 EXTRA_SHIM_MAP := \
 	libresolv.so.2:src/shims/empty.c \
+	libtirpc.so.3:src/shims/empty.c \
 	libselinux.so.1:src/shims/selinux.c \
 	libutempter.so.0:src/shims/utempter.c \
 	libsigsegv.so.2:src/shims/sigsegv.c
