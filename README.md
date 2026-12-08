@@ -86,7 +86,7 @@ A Type 2 AppImage can run through the shim without a glibc runtime:
 
 `make check` runs the native selftests, install and clean checks, the libmvec
 test, and the glibc-linked shim tests when a glibc fixture is available. At
-the time of writing: 57 glibc-linked shim tests and 4 native runs from 3
+the time of writing: 65 glibc-linked shim tests and 4 native runs from 3
 sources.
 
 ```sh

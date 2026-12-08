@@ -134,6 +134,17 @@ struct g2m_gnu_state {
 G2M_EXPORT unsigned long re_syntax_options;
 
 /*
+ * Historical <regexp.h> globals, kept by glibc as compatibility data.
+ * LOC1/LOC2 bracket the last match (start and one past its end) and LOCS is
+ * the start of the string that was searched.  re_exec sets all three; step
+ * and advance only update the ones their glibc counterparts update.  They
+ * are NULL until the first successful match.
+ */
+G2M_EXPORT char *loc1;
+G2M_EXPORT char *loc2;
+G2M_EXPORT char *locs;
+
+/*
  * Obsolete failure-count knob kept for source and ABI compatibility.  musl's
  * engine has no equivalent, so the value is only stored.  glibc's default is
  * 2000, kept here so programs that read it see the familiar value.
@@ -1240,6 +1251,7 @@ G2M_EXPORT char *re_comp(const char *regex)
 
 G2M_EXPORT int re_exec(const char *string)
 {
+	struct g2m_glibc_registers regs = { 0, NULL, NULL };
 	g2m_regoff_t rc;
 	size_t len;
 
@@ -1249,8 +1261,111 @@ G2M_EXPORT int re_exec(const char *string)
 	if (len > (size_t)INT_MAX)
 		return -1;
 	rc = re_search(&g2m_re_comp_buf, string, (g2m_regoff_t)len, 0,
-		       (g2m_regoff_t)len, NULL);
-	if (rc >= 0)
-		return 1;
-	return rc == -1 ? 0 : -1;
+		       (g2m_regoff_t)len, &regs);
+	if (rc >= 0) {
+		/*
+		 * glibc's historical re_exec recorded the match and the
+		 * searched string here.  Fall back to the search position
+		 * when registers were suppressed (RE_NO_SUB).
+		 */
+		if (regs.start && regs.end && regs.num_regs > 0) {
+			loc1 = (char *)string + regs.start[0];
+			loc2 = (char *)string + regs.end[0];
+		} else {
+			loc1 = loc2 = (char *)string + rc;
+		}
+		locs = (char *)string;
+	}
+	free(regs.start);
+	free(regs.end);
+	return rc >= 0 ? 1 : (rc == -1 ? 0 : -1);
+}
+
+/* ---- ancient <regexp.h> entry points ---------------------------------- */
+
+/*
+ * glibc's compatibility implementation of step/advance takes EXPBUF as a
+ * compiled pattern buffer, aligns it up to a regex_t and runs regexec on it.
+ * We do the same.  EXPBUF may therefore be any glibc-layout handle our
+ * regcomp/re_compile_pattern produced (the common case) or a raw musl
+ * regex_t.  Return 1 on a match, 0 otherwise, like glibc.
+ */
+static const regex_t *g2m_expbuf_regex(const char *expbuf)
+{
+	const char *p = expbuf;
+	size_t align = _Alignof(regex_t *);
+
+	p += align;
+	p -= (uintptr_t)p % align;
+	return (const regex_t *)p;
+}
+
+static int g2m_expbuf_is_handle(const regex_t *re)
+{
+	const struct g2m_glibc_regex *h = (const void *)re;
+	uintptr_t priv;
+
+	if (h->allocated != G2M_RE_MAGIC)
+		return 0;
+	priv = (uintptr_t)h->buffer;
+	if (!priv || (priv & 7) != 0)
+		return 0;
+	return h->used == g2m_handle_magic2((const void *)priv);
+}
+
+/*
+ * Match at STRING with EXPBUF and report the whole-match offsets through SO
+ * and EO.  Returns the regexec result code.
+ *
+ * The private state behind any of our glibc-layout handles begins with the
+ * musl regex_t, so both handle kinds and a raw musl regex_t can be matched
+ * directly.  This deliberately avoids calling the interposed regexec: a
+ * call from inside the shim could bind to glibc's regexec, which would
+ * misinterpret our handle.
+ */
+static int g2m_expbuf_exec(const char *string, const char *expbuf,
+			  int *so, int *eo)
+{
+	const regex_t *re = g2m_expbuf_regex(expbuf);
+	regmatch_t m;
+	int rc;
+
+	*so = *eo = -1;
+	if (g2m_expbuf_is_handle(re))
+		re = (const regex_t *)((const struct g2m_glibc_regex *)re)->buffer;
+	m.rm_so = m.rm_eo = -1;
+	rc = g2m_musl_regexec(re, string, 1, &m, REG_NOTEOL);
+	*so = (int)m.rm_so;
+	*eo = (int)m.rm_eo;
+	return rc;
+}
+
+G2M_EXPORT int step(const char *string, const char *expbuf)
+{
+	int so, eo;
+
+	if (!string || !expbuf)
+		return 0;
+	if (g2m_expbuf_exec(string, expbuf, &so, &eo) != 0)
+		return 0;
+	loc1 = (char *)string + so;
+	loc2 = (char *)string + eo;
+	return 1;
+}
+
+G2M_EXPORT int advance(const char *string, const char *expbuf)
+{
+	int so, eo;
+
+	if (!string || !expbuf)
+		return 0;
+	if (g2m_expbuf_exec(string, expbuf, &so, &eo) != 0 || so != 0)
+		return 0;
+	loc2 = (char *)string + eo;
+	return 1;
+}
+
+/* glibc keeps this as an empty compatibility symbol; nothing to break on. */
+G2M_EXPORT void tr_break(void)
+{
 }

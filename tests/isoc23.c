@@ -2,9 +2,12 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <locale.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <wchar.h>
 
 extern long __isoc23_strtol(const char *, char **, int);
@@ -19,6 +22,17 @@ extern long long __isoc23_wcstoll(const wchar_t *, wchar_t **, int);
 extern unsigned long long __isoc23_wcstoull(const wchar_t *, wchar_t **, int);
 extern intmax_t __isoc23_wcstoimax(const wchar_t *, wchar_t **, int);
 extern uintmax_t __isoc23_wcstoumax(const wchar_t *, wchar_t **, int);
+extern long __isoc23_strtol_l(const char *, char **, int, locale_t);
+extern unsigned long __isoc23_strtoul_l(const char *, char **, int, locale_t);
+extern long __isoc23_wcstol_l(const wchar_t *, wchar_t **, int, locale_t);
+extern long long __isoc23_wcstoll_l(const wchar_t *, wchar_t **, int, locale_t);
+extern unsigned long __isoc23_wcstoul_l(const wchar_t *, wchar_t **, int,
+					locale_t);
+extern unsigned long long __isoc23_wcstoull_l(const wchar_t *, wchar_t **, int,
+					      locale_t);
+extern int __isoc23_vfwscanf(FILE *, const wchar_t *, va_list);
+extern int __isoc23_vwscanf(const wchar_t *, va_list);
+extern int __isoc23_vswscanf(const wchar_t *, const wchar_t *, va_list);
 
 /* endptr was not written by the call. */
 #define END_UNTOUCHED (-999L)
@@ -77,6 +91,41 @@ DEFINE_WIDE_TEST(wcstoll, long long)
 DEFINE_WIDE_TEST(wcstoull, unsigned long long)
 DEFINE_WIDE_TEST(wcstoimax, intmax_t)
 DEFINE_WIDE_TEST(wcstoumax, uintmax_t)
+
+/* The same checks for the locale-taking C23 forms; the locale is "C" and
+ * must not change the result. */
+#define DEFINE_NARROW_L_TEST(fn, type) \
+static void t_##fn##_l(const char *s, int base, type want, long endwant, \
+		      int errwant, locale_t loc) \
+{ \
+	char *e = SENTINEL; \
+	type v; \
+	errno = 0; \
+	v = __isoc23_##fn##_l(s, &e, base, loc); \
+	check(#fn "_l", (unsigned long long)v, (unsigned long long)want, \
+	      e == SENTINEL ? END_UNTOUCHED : (long)(e - s), endwant, \
+	      errno, errwant); \
+}
+
+#define DEFINE_WIDE_L_TEST(fn, type) \
+static void t_##fn##_l(const wchar_t *s, int base, type want, long endwant, \
+		      int errwant, locale_t loc) \
+{ \
+	wchar_t *e = WSENTINEL; \
+	type v; \
+	errno = 0; \
+	v = __isoc23_##fn##_l(s, &e, base, loc); \
+	check(#fn "_l", (unsigned long long)v, (unsigned long long)want, \
+	      e == WSENTINEL ? END_UNTOUCHED : (long)(e - s), endwant, \
+	      errno, errwant); \
+}
+
+DEFINE_NARROW_L_TEST(strtol, long)
+DEFINE_NARROW_L_TEST(strtoul, unsigned long)
+DEFINE_WIDE_L_TEST(wcstol, long)
+DEFINE_WIDE_L_TEST(wcstoll, long long)
+DEFINE_WIDE_L_TEST(wcstoul, unsigned long)
+DEFINE_WIDE_L_TEST(wcstoull, unsigned long long)
 
 /* "[-]0b" followed by NDIGITS digits: a leading 1, then FILL. */
 static char *make_bin(char *buf, int neg, int ndigits, char fill)
@@ -322,12 +371,134 @@ static void test_wide(void)
 	t_wcstoull(wbuf, 0, ULLONG_MAX, 68, ERANGE);
 }
 
+static void test_l_variants(locale_t loc)
+{
+	const char *s;
+	const wchar_t *ws;
+
+	s = "123";
+	t_strtol_l(s, 10, 123, 3, 0, loc);
+	t_strtoul_l(s, 10, 123, 3, 0, loc);
+
+	s = "0b101";
+	t_strtol_l(s, 0, 5, 5, 0, loc);
+	t_strtoul_l(s, 0, 5, 5, 0, loc);
+
+	ws = L"123";
+	t_wcstol_l(ws, 10, 123, 3, 0, loc);
+	t_wcstoll_l(ws, 10, 123, 3, 0, loc);
+	t_wcstoul_l(ws, 10, 123, 3, 0, loc);
+	t_wcstoull_l(ws, 10, 123, 3, 0, loc);
+
+	ws = L"0b101";
+	t_wcstol_l(ws, 0, 5, 5, 0, loc);
+	t_wcstoll_l(ws, 0, 5, 5, 0, loc);
+	t_wcstoul_l(ws, 0, 5, 5, 0, loc);
+	t_wcstoull_l(ws, 0, 5, 5, 0, loc);
+
+	/* Prefix handling matches the non-_l __isoc23_strtol. */
+	ws = L"-0b10";
+	t_wcstol_l(ws, 2, -2, 5, 0, loc);
+	t_wcstoll_l(ws, 2, -2, 5, 0, loc);
+	t_wcstoul_l(ws, 2, (unsigned long)-2, 5, 0, loc);
+	t_wcstoull_l(ws, 2, (unsigned long long)-2, 5, 0, loc);
+
+	/* An invalid base is still rejected before any input is examined. */
+	t_strtol_l("0b1", 1, 0, END_UNTOUCHED, EINVAL, loc);
+	t_wcstol_l(L"0b1", 1, 0, END_UNTOUCHED, EINVAL, loc);
+}
+
+#define EXPECT(cond) do {						\
+	if (!(cond)) {							\
+		printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);	\
+		failures++;						\
+	}								\
+} while (0)
+
+static int call_vfwscanf(FILE *f, const wchar_t *fmt, ...)
+{
+	va_list ap; int r;
+	va_start(ap, fmt); r = __isoc23_vfwscanf(f, fmt, ap); va_end(ap);
+	return r;
+}
+
+static int call_vwscanf(const wchar_t *fmt, ...)
+{
+	va_list ap; int r;
+	va_start(ap, fmt); r = __isoc23_vwscanf(fmt, ap); va_end(ap);
+	return r;
+}
+
+static int call_vswscanf(const wchar_t *s, const wchar_t *fmt, ...)
+{
+	va_list ap; int r;
+	va_start(ap, fmt); r = __isoc23_vswscanf(s, fmt, ap); va_end(ap);
+	return r;
+}
+
+static void test_scanf_variants(void)
+{
+	FILE *f;
+	int n;
+	wchar_t ws[32];
+
+	/*
+	 * C23 made "%i" accept the 0b prefix; musl's scanf family does not,
+	 * and these entry points forward to it rather than faking C23
+	 * parsing.  So "%i" on "0b101" reads 0 and leaves "b101" -- the
+	 * documented difference from a C23 glibc.  Plain "%d %ls" input is
+	 * unaffected and is what the variants are checked on (in the wide
+	 * scanf functions %ls stores a wchar_t string).
+	 */
+	n = -1;
+	ws[0] = 0;
+	EXPECT(call_vswscanf(L"42 hello", L"%d %ls", &n, ws) == 2);
+	EXPECT(n == 42 && wcscmp(ws, L"hello") == 0);
+
+	n = -1;
+	EXPECT(call_vswscanf(L"0b101", L"%i", &n) == 1);
+	EXPECT(n == 0);
+
+	f = tmpfile();
+	EXPECT(f != NULL);
+	if (!f)
+		return;
+
+	fwprintf(f, L"7 world");
+	rewind(f);
+	n = -1;
+	ws[0] = 0;
+	EXPECT(call_vfwscanf(f, L"%d %ls", &n, ws) == 2);
+	EXPECT(n == 7 && wcscmp(ws, L"world") == 0);
+
+	rewind(f);
+	fwprintf(f, L"9 stdin");
+	rewind(f);
+	EXPECT(dup2(fileno(f), 0) == 0);
+	n = -1;
+	ws[0] = 0;
+	EXPECT(call_vwscanf(L"%d %ls", &n, ws) == 2);
+	EXPECT(n == 9 && wcscmp(ws, L"stdin") == 0);
+	fclose(f);
+}
+
 int main(void)
 {
+	locale_t loc;
+
 	test_prefix_and_delegation();
 	test_invalid_base();
 	test_narrow_overflow();
 	test_wide();
+
+	loc = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+	if (!loc) {
+		puts("isoc23: cannot create the C locale");
+		return 1;
+	}
+	test_l_variants(loc);
+	freelocale(loc);
+	test_scanf_variants();
 
 	if (failures) {
 		printf("isoc23: %d failure(s)\n", failures);

@@ -9,11 +9,15 @@
 #include "g2m.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <wchar.h>
 
 /* Opaque glibc stream type used by the list-management entry points. */
@@ -469,4 +473,675 @@ G2M_EXPORT int _IO_flush_all(void)
 G2M_EXPORT void _IO_flush_all_linebuffered(void)
 {
 	fflush(NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Column accounting.                                                  */
+
+/*
+ * Pure helpers from glibc's genops.c: when the text contains a newline the
+ * column restarts after the last one, otherwise it advances by count.
+ */
+G2M_EXPORT unsigned _IO_adjust_column(unsigned start, const char *line,
+				      int count)
+{
+	const char *ptr = line + count;
+
+	while (ptr > line)
+		if (*--ptr == '\n')
+			return (unsigned)(line + count - ptr - 1);
+	return start + (unsigned)count;
+}
+
+G2M_EXPORT unsigned _IO_adjust_wcolumn(unsigned start, const wchar_t *line,
+				      int count)
+{
+	const wchar_t *ptr = line + count;
+
+	while (ptr > line)
+		if (*--ptr == L'\n')
+			return (unsigned)(line + count - ptr - 1);
+	return start + (unsigned)count;
+}
+
+/* ------------------------------------------------------------------ */
+/* Descriptor-backed streams.                                          */
+
+G2M_EXPORT FILE *_IO_fdopen(int fd, const char *mode)
+{
+	return fdopen(fd, mode);
+}
+
+/* Rewiring an already created musl FILE is impossible: its descriptor is
+ * private.  Report failure instead of pretending the attach happened. */
+G2M_EXPORT FILE *_IO_file_attach(FILE *fp, int fd)
+{
+	(void)fp;
+	(void)fd;
+	errno = ENOTSUP;
+	return NULL;
+}
+
+/*
+ * Open filename and wrap the descriptor in a fresh stream.  glibc fills in a
+ * caller-provided FILE; musl's FILE is opaque, so fp must be NULL here and a
+ * new stream is returned.  The fdopen mode is derived from posix_mode
+ * because the file has already been created/truncated by open().
+ */
+G2M_EXPORT FILE *_IO_file_open(FILE *fp, const char *filename, int posix_mode,
+			       int prot, int read_write, int is32not64)
+{
+	const char *mode;
+	int fd;
+	FILE *stream;
+
+	(void)read_write;
+	(void)is32not64;
+	if (fp != NULL) {
+		errno = ENOTSUP;
+		return NULL;
+	}
+	fd = open(filename, posix_mode, prot);
+	if (fd < 0)
+		return NULL;
+	switch (posix_mode & O_ACCMODE) {
+	case O_RDONLY:
+		mode = "r";
+		break;
+	case O_WRONLY:
+		mode = (posix_mode & O_APPEND) ? "a" : "w";
+		break;
+	default:
+		mode = (posix_mode & O_APPEND) ? "a+" : "r+";
+		break;
+	}
+	stream = fdopen(fd, mode);
+	if (stream == NULL) {
+		int saved = errno;
+
+		close(fd);
+		errno = saved;
+	}
+	return stream;
+}
+
+/* fp == NULL: plain open; otherwise reopen the existing musl stream. */
+G2M_EXPORT FILE *_IO_file_fopen(FILE *fp, const char *filename,
+				const char *mode, int is32not64)
+{
+	(void)is32not64;
+	if (fp == NULL)
+		return fopen(filename, mode);
+	return freopen(filename, mode, fp);
+}
+
+/* glibc initialises a caller-provided FILE; musl's FILE cannot be filled in
+ * from outside, so this is a documented no-op. */
+G2M_EXPORT int _IO_file_init(FILE *fp)
+{
+	(void)fp;
+	return 0;
+}
+
+/* Same limitation as _IO_file_init: nothing honest to do. */
+G2M_EXPORT void _IO_init(FILE *fp, int flags)
+{
+	(void)fp;
+	(void)flags;
+}
+
+/* ------------------------------------------------------------------ */
+/* FILE vtable slow paths.                                             */
+
+G2M_EXPORT int _IO_file_close(FILE *fp)
+{
+	return fclose(fp);
+}
+
+G2M_EXPORT int _IO_file_close_it(FILE *fp)
+{
+	return fclose(fp);
+}
+
+G2M_EXPORT void _IO_file_finish(FILE *fp, int dummy)
+{
+	(void)dummy;
+	fflush(fp);
+}
+
+G2M_EXPORT void _IO_default_finish(FILE *fp, int dummy)
+{
+	(void)dummy;
+	fflush(fp);
+}
+
+/*
+ * musl allocates the stream buffer on demand and does not expose it; there
+ * is no buffer to install.  Return success (glibc's 1) and describe the
+ * stream as already allocated.
+ */
+G2M_EXPORT int _IO_file_doallocate(FILE *fp)
+{
+	return fflush(fp) == 0 ? 1 : EOF;
+}
+
+G2M_EXPORT int _IO_default_doallocate(FILE *fp)
+{
+	(void)fp;
+	return 1;
+}
+
+G2M_EXPORT void _IO_doallocbuf(FILE *fp)
+{
+	/* musl's stream already owns a buffer; nothing to allocate. */
+	(void)fp;
+}
+
+G2M_EXPORT FILE *_IO_file_setbuf(FILE *fp, char *buf, ssize_t len)
+{
+	int mode = (buf == NULL || len <= 0) ? _IONBF : _IOFBF;
+	size_t size = len <= 0 ? 0 : (size_t)len;
+
+	if (setvbuf(fp, buf, mode, size) != 0)
+		return NULL;
+	return fp;
+}
+
+G2M_EXPORT ssize_t _IO_file_read(FILE *fp, void *buf, ssize_t n)
+{
+	size_t got;
+
+	if (n < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	got = fread(buf, 1, (size_t)n, fp);
+	if (got == 0 && ferror(fp))
+		return -1;
+	return (ssize_t)got;
+}
+
+G2M_EXPORT ssize_t _IO_file_write(FILE *fp, const void *buf, ssize_t n)
+{
+	size_t wrote;
+
+	if (n < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	wrote = fwrite(buf, 1, (size_t)n, fp);
+	if (wrote == 0 && ferror(fp))
+		return -1;
+	return (ssize_t)wrote;
+}
+
+G2M_EXPORT int _IO_file_stat(FILE *fp, void *st)
+{
+	return fstat(fileno(fp), (struct stat *)st);
+}
+
+G2M_EXPORT int _IO_file_sync(FILE *fp)
+{
+	return fflush(fp);
+}
+
+G2M_EXPORT int _IO_file_overflow(FILE *fp, int ch)
+{
+	if (ch == EOF)
+		return fflush(fp);
+	return fputc(ch, fp);
+}
+
+/*
+ * glibc's underflow fills the buffer and returns the next character without
+ * consuming it.  fgetc/ungetc reproduces that observable behaviour.
+ */
+G2M_EXPORT int _IO_file_underflow(FILE *fp)
+{
+	int c = fgetc(fp);
+
+	if (c != EOF)
+		ungetc(c, fp);
+	return c;
+}
+
+G2M_EXPORT size_t _IO_file_xsputn(FILE *fp, const void *data, size_t n)
+{
+	return fwrite(data, 1, n, fp);
+}
+
+G2M_EXPORT size_t _IO_file_xsgetn(FILE *fp, void *data, size_t n)
+{
+	return fread(data, 1, n, fp);
+}
+
+G2M_EXPORT int _IO_default_uflow(FILE *fp)
+{
+	return fgetc(fp);
+}
+
+G2M_EXPORT int _IO_default_pbackfail(FILE *fp, int c)
+{
+	return ungetc(c, fp);
+}
+
+G2M_EXPORT size_t _IO_default_xsputn(FILE *fp, const void *data, size_t n)
+{
+	return fwrite(data, 1, n, fp);
+}
+
+G2M_EXPORT size_t _IO_default_xsgetn(FILE *fp, void *data, size_t n)
+{
+	return fread(data, 1, n, fp);
+}
+
+/* Flush is the only part of switching modes musl exposes. */
+G2M_EXPORT int _IO_switch_to_get_mode(FILE *fp)
+{
+	return fflush(fp) == 0 ? 0 : EOF;
+}
+
+G2M_EXPORT int _IO_switch_to_wget_mode(FILE *fp)
+{
+	return fflush(fp) == 0 ? 0 : EOF;
+}
+
+G2M_EXPORT void _IO_switch_to_main_wget_area(FILE *fp)
+{
+	/* No wide backup area is visible through musl's FILE. */
+	(void)fp;
+}
+
+G2M_EXPORT void _IO_switch_to_wbackup_area(FILE *fp)
+{
+	(void)fp;
+}
+
+G2M_EXPORT void _IO_free_backup_area(FILE *fp)
+{
+	(void)fp;
+}
+
+G2M_EXPORT void _IO_free_wbackup_area(FILE *fp)
+{
+	(void)fp;
+}
+
+/*
+ * Installing a caller buffer would require writing into musl's FILE, which
+ * is opaque.  Report ENOTSUP and leave the stream untouched.
+ */
+G2M_EXPORT void _IO_setb(FILE *fp, char *b, char *eb, int a)
+{
+	(void)fp;
+	(void)b;
+	(void)eb;
+	(void)a;
+	errno = ENOTSUP;
+}
+
+G2M_EXPORT void _IO_wsetb(FILE *fp, wchar_t *b, wchar_t *eb, int a)
+{
+	(void)fp;
+	(void)b;
+	(void)eb;
+	(void)a;
+	errno = ENOTSUP;
+}
+
+/* ------------------------------------------------------------------ */
+/* Seeking.                                                            */
+
+G2M_EXPORT off_t _IO_file_seek(FILE *fp, off_t offset, int dir)
+{
+	if (fseeko(fp, offset, dir) != 0)
+		return (off_t)-1;
+	return (off_t)ftello(fp);
+}
+
+G2M_EXPORT off_t _IO_file_seekoff(FILE *fp, off_t offset, int dir, int mode)
+{
+	if (mode == 0)
+		return (off_t)ftello(fp);
+	if (fseeko(fp, offset, dir) != 0)
+		return (off_t)-1;
+	return (off_t)ftello(fp);
+}
+
+G2M_EXPORT off_t _IO_seekoff(FILE *fp, off_t offset, int dir, int mode)
+{
+	if (mode == 0)
+		return (off_t)ftello(fp);
+	if (fseeko(fp, offset, dir) != 0)
+		return (off_t)-1;
+	return (off_t)ftello(fp);
+}
+
+G2M_EXPORT off_t _IO_seekpos(FILE *fp, off_t pos, int mode)
+{
+	if (mode == 0)
+		return (off_t)ftello(fp);
+	if (fseeko(fp, pos, SEEK_SET) != 0)
+		return (off_t)-1;
+	return (off_t)ftello(fp);
+}
+
+G2M_EXPORT off_t _IO_wfile_seekoff(FILE *fp, off_t offset, int dir, int mode)
+{
+	if (mode == 0)
+		return (off_t)ftello(fp);
+	if (fseeko(fp, offset, dir) != 0)
+		return (off_t)-1;
+	return (off_t)ftello(fp);
+}
+
+/* ------------------------------------------------------------------ */
+/* Markers.                                                            */
+
+struct _IO_marker;
+
+/*
+ * musl has no marker stack, so markers are tracked in a private registry
+ * keyed by (FILE *, struct _IO_marker *).  A marker records the absolute
+ * stream position at init; deltas and seeks are computed against ftello.
+ * This is not glibc's internal buffer-relative list, but the observable
+ * behaviour on seekable streams is the same.  The registry is a fixed-size
+ * table and is not internally locked.
+ */
+#define MARKER_SLOTS 128
+
+struct marker_slot {
+	struct _IO_marker *marker;
+	FILE *fp;
+	off_t pos;
+	int used;
+};
+
+static struct marker_slot marker_slots[MARKER_SLOTS];
+
+static struct marker_slot *marker_find(struct _IO_marker *marker)
+{
+	int i;
+
+	for (i = 0; i < MARKER_SLOTS; i++)
+		if (marker_slots[i].used && marker_slots[i].marker == marker)
+			return &marker_slots[i];
+	return NULL;
+}
+
+static struct marker_slot *marker_alloc(struct _IO_marker *marker, FILE *fp)
+{
+	struct marker_slot *slot = marker_find(marker);
+	int i;
+
+	if (slot == NULL) {
+		for (i = 0; i < MARKER_SLOTS; i++)
+			if (!marker_slots[i].used) {
+				slot = &marker_slots[i];
+				break;
+			}
+	}
+	if (slot == NULL)
+		return NULL;
+	slot->used = 1;
+	slot->marker = marker;
+	slot->fp = fp;
+	slot->pos = ftello(fp);
+	return slot;
+}
+
+static void marker_drop_stream(FILE *fp)
+{
+	int i;
+
+	for (i = 0; i < MARKER_SLOTS; i++)
+		if (marker_slots[i].used && marker_slots[i].fp == fp)
+			marker_slots[i].used = 0;
+}
+
+static int clamp_int(off_t value)
+{
+	if (value > INT_MAX)
+		return INT_MAX;
+	if (value < INT_MIN)
+		return INT_MIN;
+	return (int)value;
+}
+
+G2M_EXPORT void _IO_init_marker(struct _IO_marker *marker, FILE *fp)
+{
+	marker_alloc(marker, fp);
+}
+
+G2M_EXPORT void _IO_init_wmarker(struct _IO_marker *marker, FILE *fp)
+{
+	marker_alloc(marker, fp);
+}
+
+G2M_EXPORT void _IO_remove_marker(struct _IO_marker *marker)
+{
+	struct marker_slot *slot = marker_find(marker);
+
+	if (slot != NULL)
+		slot->used = 0;
+}
+
+G2M_EXPORT int _IO_marker_delta(struct _IO_marker *mark)
+{
+	struct marker_slot *slot = marker_find(mark);
+	off_t cur;
+
+	if (slot == NULL || slot->pos < 0)
+		return EOF;
+	cur = ftello(slot->fp);
+	if (cur < 0)
+		return EOF;
+	return clamp_int(slot->pos - cur);
+}
+
+G2M_EXPORT int _IO_wmarker_delta(struct _IO_marker *mark)
+{
+	return _IO_marker_delta(mark);
+}
+
+G2M_EXPORT int _IO_marker_difference(struct _IO_marker *mark1,
+				     struct _IO_marker *mark2)
+{
+	struct marker_slot *a = marker_find(mark1);
+	struct marker_slot *b = marker_find(mark2);
+
+	if (a == NULL || b == NULL || a->pos < 0 || b->pos < 0)
+		return 0;
+	return clamp_int(a->pos - b->pos);
+}
+
+G2M_EXPORT int _IO_seekmark(FILE *fp, struct _IO_marker *mark, int delta)
+{
+	struct marker_slot *slot = marker_find(mark);
+
+	(void)delta;			/* glibc ignores delta here too */
+	if (slot == NULL || slot->fp != fp || slot->pos < 0)
+		return EOF;
+	return fseeko(fp, slot->pos, SEEK_SET) == 0 ? 0 : EOF;
+}
+
+G2M_EXPORT int _IO_seekwmark(FILE *fp, struct _IO_marker *mark, int delta)
+{
+	return _IO_seekmark(fp, mark, delta);
+}
+
+/*
+ * glibc reports an offset relative to the wide read buffer base.  musl does
+ * not expose that base, so no meaningful value can be produced.
+ */
+G2M_EXPORT ssize_t _IO_least_wmarker(FILE *fp, wchar_t *end_p)
+{
+	(void)fp;
+	(void)end_p;
+	return 0;
+}
+
+G2M_EXPORT void _IO_unsave_markers(FILE *fp)
+{
+	marker_drop_stream(fp);
+}
+
+G2M_EXPORT void _IO_unsave_wmarkers(FILE *fp)
+{
+	marker_drop_stream(fp);
+}
+
+/* ------------------------------------------------------------------ */
+/* String streams.                                                     */
+
+struct _IO_strfile;
+
+/*
+ * glibc's string-stream helpers write glibc's _IO_FILE fields.  musl's FILE
+ * is opaque, so initialising a caller-provided string file is impossible;
+ * report ENOTSUP without touching memory.
+ */
+G2M_EXPORT void _IO_str_init_static(struct _IO_strfile *sf, char *ptr,
+				   int size, char *pstart)
+{
+	(void)sf;
+	(void)ptr;
+	(void)size;
+	(void)pstart;
+	errno = ENOTSUP;
+}
+
+G2M_EXPORT void _IO_str_init_readonly(struct _IO_strfile *sf, const char *ptr,
+				     int size)
+{
+	(void)sf;
+	(void)ptr;
+	(void)size;
+	errno = ENOTSUP;
+}
+
+/* These operate on a real musl FILE (for example one from fmemopen or
+ * open_memstream); the public stdio calls give the same observable result. */
+G2M_EXPORT int _IO_str_overflow(FILE *fp, int c)
+{
+	if (c == EOF)
+		return fflush(fp) == 0 ? 0 : EOF;
+	return fputc(c, fp);
+}
+
+G2M_EXPORT int _IO_str_underflow(FILE *fp)
+{
+	int c = fgetc(fp);
+
+	if (c != EOF)
+		ungetc(c, fp);
+	return c;
+}
+
+G2M_EXPORT int _IO_str_pbackfail(FILE *fp, int c)
+{
+	return ungetc(c, fp);
+}
+
+G2M_EXPORT off_t _IO_str_seekoff(FILE *fp, off_t offset, int dir, int mode)
+{
+	if (mode == 0)
+		return (off_t)ftello(fp);
+	if (fseeko(fp, offset, dir) != 0)
+		return (off_t)-1;
+	return (off_t)ftello(fp);
+}
+
+/* ------------------------------------------------------------------ */
+/* Wide vtable slow paths.                                             */
+
+G2M_EXPORT wint_t _IO_wdefault_uflow(FILE *fp)
+{
+	return fgetwc(fp);
+}
+
+G2M_EXPORT wint_t _IO_wdefault_pbackfail(FILE *fp, wint_t c)
+{
+	return ungetwc(c, fp);
+}
+
+G2M_EXPORT size_t _IO_wdefault_xsputn(FILE *fp, const void *data, size_t n)
+{
+	const wchar_t *s = data;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		if (fputwc(s[i], fp) == WEOF)
+			break;
+	return i;
+}
+
+G2M_EXPORT size_t _IO_wdefault_xsgetn(FILE *fp, void *data, size_t n)
+{
+	wchar_t *s = data;
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		wint_t c = fgetwc(fp);
+
+		if (c == WEOF)
+			break;
+		s[i] = (wchar_t)c;
+	}
+	return i;
+}
+
+G2M_EXPORT void _IO_wdefault_finish(FILE *fp, int dummy)
+{
+	(void)dummy;
+	fflush(fp);
+}
+
+G2M_EXPORT int _IO_wdefault_doallocate(FILE *fp)
+{
+	(void)fp;
+	return 1;
+}
+
+G2M_EXPORT void _IO_wdoallocbuf(FILE *fp)
+{
+	(void)fp;
+}
+
+G2M_EXPORT int _IO_wdo_write(FILE *fp, const wchar_t *data, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		if (fputwc(data[i], fp) == WEOF)
+			return EOF;
+	return 0;
+}
+
+G2M_EXPORT wint_t _IO_wfile_overflow(FILE *fp, wint_t wch)
+{
+	if (wch == WEOF) {
+		fflush(fp);
+		return WEOF;
+	}
+	return fputwc((wchar_t)wch, fp);
+}
+
+G2M_EXPORT wint_t _IO_wfile_sync(FILE *fp)
+{
+	return fflush(fp) == 0 ? 0 : WEOF;
+}
+
+G2M_EXPORT wint_t _IO_wfile_underflow(FILE *fp)
+{
+	wint_t c = fgetwc(fp);
+
+	if (c != WEOF)
+		ungetwc(c, fp);
+	return c;
+}
+
+G2M_EXPORT size_t _IO_wfile_xsputn(FILE *fp, const void *data, size_t n)
+{
+	return _IO_wdefault_xsputn(fp, data, n);
 }

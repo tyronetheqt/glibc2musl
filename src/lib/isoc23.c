@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <locale.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -306,6 +307,11 @@ G2M_EXPORT float __isoc23_strtof(const char *s, char **e) { return strtof(s, e);
 G2M_EXPORT double __isoc23_strtod(const char *s, char **e) { return strtod(s, e); }
 G2M_EXPORT long double __isoc23_strtold(const char *s, char **e) { return strtold(s, e); }
 
+/* The *_l forms take a locale that musl's single numeric locale makes
+ * irrelevant, but they must keep the C23 0b parsing of the plain forms. */
+G2M_EXPORT long int __isoc23_strtol_l(const char *s, char **e, int b, locale_t loc) { (void)loc; return g2m_strtol_c23(s, e, b); }
+G2M_EXPORT unsigned long int __isoc23_strtoul_l(const char *s, char **e, int b, locale_t loc) { (void)loc; return g2m_strtoul_c23(s, e, b); }
+
 G2M_EXPORT long int __isoc23_wcstol(const wchar_t *s, wchar_t **e, int b) { return g2m_wcstol_c23(s, e, b); }
 G2M_EXPORT unsigned long int __isoc23_wcstoul(const wchar_t *s, wchar_t **e, int b) { return g2m_wcstoul_c23(s, e, b); }
 G2M_EXPORT long long int __isoc23_wcstoll(const wchar_t *s, wchar_t **e, int b) { return g2m_wcstoll_c23(s, e, b); }
@@ -317,6 +323,11 @@ G2M_EXPORT uintmax_t __isoc23_wcstoumax(const wchar_t *s, wchar_t **e, int b) { 
 G2M_EXPORT intmax_t __isoc23_wcstoimax(const wchar_t *s, wchar_t **e, int b) { return (intmax_t)g2m_wcstoll_c23(s, e, b); }
 G2M_EXPORT uintmax_t __isoc23_wcstoumax(const wchar_t *s, wchar_t **e, int b) { return (uintmax_t)g2m_wcstoull_c23(s, e, b); }
 #endif
+
+G2M_EXPORT long int __isoc23_wcstol_l(const wchar_t *s, wchar_t **e, int b, locale_t loc) { (void)loc; return g2m_wcstol_c23(s, e, b); }
+G2M_EXPORT long long int __isoc23_wcstoll_l(const wchar_t *s, wchar_t **e, int b, locale_t loc) { (void)loc; return g2m_wcstoll_c23(s, e, b); }
+G2M_EXPORT unsigned long int __isoc23_wcstoul_l(const wchar_t *s, wchar_t **e, int b, locale_t loc) { (void)loc; return g2m_wcstoul_c23(s, e, b); }
+G2M_EXPORT unsigned long long int __isoc23_wcstoull_l(const wchar_t *s, wchar_t **e, int b, locale_t loc) { (void)loc; return g2m_wcstoull_c23(s, e, b); }
 
 G2M_EXPORT int __isoc23_sscanf(const char *s, const char *fmt, ...)
 {
@@ -363,3 +374,15 @@ G2M_EXPORT int __isoc23_wscanf(const wchar_t *fmt, ...)
 	va_start(ap, fmt); r = vfwscanf(stdin, fmt, ap); va_end(ap);
 	return r;
 }
+
+/*
+ * C23 also changed %i in the scanf family to accept the 0b prefix.  musl's
+ * vfwscanf/vwscanf/vswscanf do not, so these forward to it: "%i" on
+ * "0b101" reads 0 and leaves "b101" at the stream.  The difference is
+ * documented rather than emulated; faking C23 scanning would mean
+ * reimplementing the whole conversion machinery.
+ */
+G2M_EXPORT int __isoc23_vfwscanf(FILE *f, const wchar_t *fmt, va_list ap) { return vfwscanf(f, fmt, ap); }
+G2M_EXPORT int __isoc23_vwscanf(const wchar_t *fmt, va_list ap) { return vwscanf(fmt, ap); }
+G2M_EXPORT int __isoc23_vswscanf(const wchar_t *s, const wchar_t *fmt, va_list ap) { return vswscanf(s, fmt, ap); }
+

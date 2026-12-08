@@ -9,6 +9,7 @@
  * musl would read it as a normal mutex and self-deadlock on the second lock.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
@@ -632,6 +633,292 @@ static void test_many_objects(void)
 	}
 }
 
+/* ---- glibc internal entry points ------------------------------------ */
+
+/*
+ * These symbols are GLIBC_PRIVATE or carry only a non-default symbol
+ * version in glibc, so the test cannot link against them directly.  Resolve
+ * them at run time instead: the preloaded shim provides them unversioned,
+ * ahead of libc.
+ */
+typedef int (*g2m_mutex_fn)(pthread_mutex_t *);
+typedef int (*g2m_mutex_init_fn)(pthread_mutex_t *,
+				const pthread_mutexattr_t *);
+typedef int (*g2m_mutexattr_fn)(pthread_mutexattr_t *);
+typedef int (*g2m_mutexattr_settype_fn)(pthread_mutexattr_t *, int);
+typedef int (*g2m_rwlock_fn)(pthread_rwlock_t *);
+typedef int (*g2m_rwlock_init_fn)(pthread_rwlock_t *,
+				 const pthread_rwlockattr_t *);
+typedef int (*g2m_once_fn)(pthread_once_t *, void (*)(void));
+typedef int (*g2m_key_create_fn)(pthread_key_t *, void (*)(void *));
+typedef void *(*g2m_getspecific_fn)(pthread_key_t);
+typedef int (*g2m_setspecific_fn)(pthread_key_t, const void *);
+typedef void (*g2m_cleanup_push_fn)(struct _pthread_cleanup_buffer *,
+				   void (*)(void *), void *);
+typedef void (*g2m_cleanup_pop_fn)(struct _pthread_cleanup_buffer *, int);
+typedef void (*g2m_lll_fn)(int *);
+
+#define LOAD_SYM(var, name) \
+	do { \
+		void *sym_ = dlsym(RTLD_DEFAULT, (name)); \
+		CHECK(sym_ != NULL); \
+		memset(&(var), 0, sizeof(var)); \
+		memcpy(&(var), &sym_, \
+		       sizeof(var) < sizeof(sym_) ? sizeof(var) : sizeof(sym_)); \
+	} while (0)
+
+static void test_internal_mutex(void)
+{
+	static pthread_mutex_t normal = PTHREAD_MUTEX_INITIALIZER;
+	static pthread_mutex_t recursive =
+		PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+	g2m_mutex_fn lock, trylock, unlock, destroy;
+	g2m_mutex_init_fn init;
+	g2m_mutexattr_fn attr_init, attr_destroy;
+	g2m_mutexattr_settype_fn attr_settype;
+	pthread_mutex_t m;
+	pthread_mutexattr_t a;
+
+	note("test_internal_mutex");
+	LOAD_SYM(lock, "__pthread_mutex_lock");
+	LOAD_SYM(trylock, "__pthread_mutex_trylock");
+	LOAD_SYM(unlock, "__pthread_mutex_unlock");
+	LOAD_SYM(destroy, "__pthread_mutex_destroy");
+	LOAD_SYM(init, "__pthread_mutex_init");
+	LOAD_SYM(attr_init, "__pthread_mutexattr_init");
+	LOAD_SYM(attr_destroy, "__pthread_mutexattr_destroy");
+	LOAD_SYM(attr_settype, "__pthread_mutexattr_settype");
+	if (!lock || !trylock || !unlock || !destroy || !init
+	    || !attr_init || !attr_destroy || !attr_settype)
+		return;
+
+	CHECK(lock(&normal) == 0);
+	CHECK(trylock(&normal) == EBUSY);
+	CHECK(unlock(&normal) == 0);
+
+	CHECK(lock(&recursive) == 0);
+	CHECK(lock(&recursive) == 0);
+	CHECK(unlock(&recursive) == 0);
+	CHECK(unlock(&recursive) == 0);
+
+	CHECK(attr_init(&a) == 0);
+	CHECK(attr_settype(&a, PTHREAD_MUTEX_RECURSIVE) == 0);
+	CHECK(init(&m, &a) == 0);
+	CHECK(attr_destroy(&a) == 0);
+	CHECK(lock(&m) == 0);
+	CHECK(lock(&m) == 0);
+	CHECK(unlock(&m) == 0);
+	CHECK(unlock(&m) == 0);
+	CHECK(destroy(&m) == 0);
+}
+
+static void test_internal_rwlock(void)
+{
+	g2m_rwlock_fn rdlock, wrlock, tryrdlock, trywrlock, unlock, destroy;
+	g2m_rwlock_init_fn init;
+	pthread_rwlock_t rw;
+
+	note("test_internal_rwlock");
+	LOAD_SYM(init, "__pthread_rwlock_init");
+	LOAD_SYM(destroy, "__pthread_rwlock_destroy");
+	LOAD_SYM(rdlock, "__pthread_rwlock_rdlock");
+	LOAD_SYM(wrlock, "__pthread_rwlock_wrlock");
+	LOAD_SYM(tryrdlock, "__pthread_rwlock_tryrdlock");
+	LOAD_SYM(trywrlock, "__pthread_rwlock_trywrlock");
+	LOAD_SYM(unlock, "__pthread_rwlock_unlock");
+	if (!init || !destroy || !rdlock || !wrlock || !tryrdlock
+	    || !trywrlock || !unlock)
+		return;
+
+	CHECK(init(&rw, NULL) == 0);
+
+	/* Multiple readers, no writer. */
+	CHECK(rdlock(&rw) == 0);
+	CHECK(rdlock(&rw) == 0);
+	CHECK(trywrlock(&rw) == EBUSY);
+	CHECK(unlock(&rw) == 0);
+	CHECK(unlock(&rw) == 0);
+
+	/* One writer excludes readers and other writers. */
+	CHECK(wrlock(&rw) == 0);
+	CHECK(tryrdlock(&rw) == EBUSY);
+	CHECK(trywrlock(&rw) == EBUSY);
+	CHECK(unlock(&rw) == 0);
+
+	CHECK(tryrdlock(&rw) == 0);
+	CHECK(unlock(&rw) == 0);
+	CHECK(destroy(&rw) == 0);
+}
+
+static pthread_once_t internal_once = PTHREAD_ONCE_INIT;
+static int internal_once_count;
+
+static void internal_once_init(void)
+{
+	internal_once_count++;
+}
+
+static void test_internal_once_key(void)
+{
+	g2m_once_fn once;
+	g2m_key_create_fn key_create;
+	g2m_getspecific_fn getspecific;
+	g2m_setspecific_fn setspecific;
+	pthread_key_t key;
+	int value = 7;
+
+	note("test_internal_once_key");
+	LOAD_SYM(once, "__pthread_once");
+	LOAD_SYM(key_create, "__pthread_key_create");
+	LOAD_SYM(getspecific, "__pthread_getspecific");
+	LOAD_SYM(setspecific, "__pthread_setspecific");
+	if (!once || !key_create || !getspecific || !setspecific)
+		return;
+
+	CHECK(once(&internal_once, internal_once_init) == 0);
+	CHECK(once(&internal_once, internal_once_init) == 0);
+	CHECK(internal_once_count == 1);
+
+	CHECK(key_create(&key, NULL) == 0);
+	CHECK(getspecific(key) == NULL);
+	CHECK(setspecific(key, &value) == 0);
+	CHECK(getspecific(key) == &value);
+	CHECK(pthread_key_delete(key) == 0);
+}
+
+static g2m_cleanup_push_fn cleanup_push;
+static g2m_cleanup_pop_fn cleanup_pop;
+
+static void cleanup_count(void *arg)
+{
+	(*(int *)arg)++;
+}
+
+static void *cleanup_exit_thread(void *arg)
+{
+	struct _pthread_cleanup_buffer buf;
+
+	cleanup_push(&buf, cleanup_count, arg);
+	pthread_exit((void *)0x1234);
+	cleanup_pop(&buf, 0); /* not reached */
+	return NULL;
+}
+
+static void test_internal_cleanup(void)
+{
+	struct _pthread_cleanup_buffer buf;
+	int count = 0;
+	int type;
+	pthread_t t;
+	void *ret = NULL;
+
+	note("test_internal_cleanup");
+	LOAD_SYM(cleanup_push, "_pthread_cleanup_push_defer");
+	LOAD_SYM(cleanup_pop, "_pthread_cleanup_pop_restore");
+	if (!cleanup_push || !cleanup_pop)
+		return;
+
+	/* Normal pop with execute runs the routine once. */
+	cleanup_push(&buf, cleanup_count, &count);
+	cleanup_pop(&buf, 1);
+	CHECK(count == 1);
+
+	/* execute == 0 leaves it alone. */
+	cleanup_push(&buf, cleanup_count, &count);
+	cleanup_pop(&buf, 0);
+	CHECK(count == 1);
+
+	/* push_defer forces deferred cancellation and pop_restore puts the
+	 * old type back. */
+	CHECK(pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, &type) == 0);
+	cleanup_push(&buf, cleanup_count, &count);
+	{
+		int now = -1;
+
+		CHECK(pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED,
+					    &now) == 0);
+		CHECK(now == PTHREAD_CANCEL_DEFERRED);
+	}
+	cleanup_pop(&buf, 0);
+	{
+		int now = -1;
+
+		CHECK(pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED,
+					    &now) == 0);
+		CHECK(now == PTHREAD_CANCEL_ASYNCHRONOUS);
+	}
+	CHECK(pthread_setcanceltype(type, NULL) == 0);
+
+	/* The routine must run when the thread exits with it still pushed. */
+	count = 0;
+	CHECK(pthread_create(&t, NULL, cleanup_exit_thread, &count) == 0);
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == (void *)0x1234);
+	CHECK(count == 1);
+}
+
+static void test_internal_cleanup_frame(void)
+{
+	struct __pthread_cleanup_frame frame;
+	void (*routine)(struct __pthread_cleanup_frame *);
+	int count = 0;
+
+	note("test_internal_cleanup_frame");
+	LOAD_SYM(routine, "__pthread_cleanup_routine");
+	if (!routine)
+		return;
+	frame.__cancel_routine = cleanup_count;
+	frame.__cancel_arg = &count;
+	frame.__do_it = 1;
+	frame.__cancel_type = 0;
+	routine(&frame);
+	CHECK(count == 1);
+	frame.__do_it = 0;
+	routine(&frame);
+	CHECK(count == 1);
+}
+
+static int lll_word;
+static volatile int lll_done;
+static g2m_lll_fn lll_wait;
+
+static void *lll_waiter(void *arg)
+{
+	(void)arg;
+	lll_wait(&lll_word);
+	/* It returns holding the word at 2. */
+	lll_done = 1;
+	__atomic_store_n(&lll_word, 0, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void test_internal_lll(void)
+{
+	g2m_lll_fn wake;
+	pthread_t t;
+	struct timespec dl;
+	int joined;
+
+	note("test_internal_lll");
+	LOAD_SYM(lll_wait, "__lll_lock_wait_private");
+	LOAD_SYM(wake, "__lll_lock_wake_private");
+	if (!lll_wait || !wake)
+		return;
+	lll_word = 1; /* held by main; waiters must block */
+	lll_done = 0;
+	CHECK(pthread_create(&t, NULL, lll_waiter, NULL) == 0);
+	sleep_ms(50);
+	CHECK(!lll_done);
+	__atomic_store_n(&lll_word, 0, __ATOMIC_RELEASE);
+	wake(&lll_word);
+
+	deadline_from_now(&dl, 5000);
+	joined = pthread_timedjoin_np(t, NULL, &dl) == 0;
+	CHECK(joined);
+	CHECK(lll_done);
+	CHECK(lll_word == 0);
+}
+
 int main(void)
 {
 	signal(SIGALRM, on_alarm);
@@ -653,6 +940,12 @@ int main(void)
 	test_pshared_rejected();
 	test_robust();
 	test_many_objects();
+	test_internal_mutex();
+	test_internal_rwlock();
+	test_internal_once_key();
+	test_internal_cleanup();
+	test_internal_cleanup_frame();
+	test_internal_lll();
 
 	alarm(0);
 	if (failures) {

@@ -3,13 +3,25 @@
 
 #define _GNU_SOURCE
 #define _REGEX_RE_COMP 1
+#include <dlfcn.h>
 #include <regex.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* Not declared by the installed <regex.h>; glibc exports it as data.  */
 extern int re_max_failures;
+
+/*
+ * The legacy <regexp.h> symbols are provided by the shim but are no longer
+ * exported by the glibc fixture this test links against, so they are looked
+ * up at run time instead of at link time.
+ */
+typedef int (*step_fn)(const char *string, const char *expbuf);
+typedef int (*advance_fn)(const char *string, const char *expbuf);
+typedef void (*tr_break_fn)(void);
 
 static int failures;
 
@@ -37,6 +49,19 @@ static void check_match(const char *what, regoff_t got_so, regoff_t got_eo,
 	printf("FAIL %s: got [%d,%d), want [%d,%d)\n", what,
 	       (int)got_so, (int)got_eo, (int)want_so, (int)want_eo);
 	failures++;
+}
+
+/*
+ * The legacy interface expects EXPBUF to point into a buffer whose regex_t
+ * begins at the next pointer-aligned address after EXPBUF + sizeof(void *),
+ * exactly the alignment glibc's misc/regexp.c applies before calling regexec.
+ */
+static regex_t *legacy_expbuf(char *expbuf)
+{
+	char *p = expbuf + sizeof(void *);
+
+	p -= (uintptr_t)p % sizeof(void *);
+	return (regex_t *)p;
 }
 
 int main(void)
@@ -243,6 +268,83 @@ int main(void)
 	check_int("re_exec no match", re_exec("xxaac"), 0);
 	check_true("re_comp NULL keeps pattern", re_comp(NULL) == NULL);
 	check_int("re_exec after re_comp NULL", re_exec("aaab"), 1);
+
+	/* Legacy <regexp.h> symbols live in the shim, not the glibc fixture.  */
+	{
+		union { void *obj; step_fn fn; } step_u;
+		union { void *obj; advance_fn fn; } advance_u;
+		union { void *obj; tr_break_fn fn; } tr_break_u;
+		char **p_loc1 = (char **)dlsym(RTLD_DEFAULT, "loc1");
+		char **p_loc2 = (char **)dlsym(RTLD_DEFAULT, "loc2");
+		char **p_locs = (char **)dlsym(RTLD_DEFAULT, "locs");
+
+		step_u.obj = dlsym(RTLD_DEFAULT, "step");
+		advance_u.obj = dlsym(RTLD_DEFAULT, "advance");
+		tr_break_u.obj = dlsym(RTLD_DEFAULT, "tr_break");
+		check_true("loc1 available",
+			   p_loc1 != NULL && p_loc2 != NULL && p_locs != NULL);
+		check_true("step available",
+			   step_u.obj != NULL && advance_u.obj != NULL &&
+			   tr_break_u.obj != NULL);
+
+		/* loc1/loc2 bracket the last match; locs is the searched string. */
+		if (p_loc1 && p_loc2 && p_locs) {
+			char subject[] = "aabbbcc";
+
+			check_true("re_comp b+", re_comp("b+") == NULL);
+			*p_loc1 = *p_loc2 = *p_locs = NULL;
+			check_int("re_exec b+ match", re_exec(subject), 1);
+			check_true("loc1 at match start",
+				   *p_loc1 == subject + 2);
+			check_true("loc2 at match end", *p_loc2 == subject + 5);
+			check_true("locs at subject start", *p_locs == subject);
+
+			/* A failed search leaves the previous result alone.  */
+			check_int("re_exec b+ no match", re_exec("aacc"), 0);
+			check_true("loc1 unchanged on failure",
+				   *p_loc1 == subject + 2);
+			check_true("loc2 unchanged on failure",
+				   *p_loc2 == subject + 5);
+			check_true("locs unchanged on failure",
+				   *p_locs == subject);
+		}
+
+		/* Ancient step/advance entry points over a compiled buffer.  */
+		if (p_loc1 && p_loc2 && step_u.fn && advance_u.fn &&
+		    tr_break_u.fn) {
+			union {
+				max_align_t align;
+				char bytes[sizeof(regex_t) + 2 * sizeof(void *)];
+			} storage;
+			char *expbuf = storage.bytes;
+			regex_t *re = legacy_expbuf(expbuf);
+			char subject[] = "aabbbcc";
+			char anchored[] = "bbbx";
+
+			memset(&storage, 0, sizeof storage);
+			check_int("regcomp for step",
+				  regcomp(re, "b+", REG_EXTENDED), 0);
+			*p_loc1 = *p_loc2 = NULL;
+			check_int("step finds match",
+				  step_u.fn(subject, expbuf), 1);
+			check_true("step loc1", *p_loc1 == subject + 2);
+			check_true("step loc2", *p_loc2 == subject + 5);
+			check_int("step no match",
+				  step_u.fn("ac", expbuf), 0);
+
+			*p_loc2 = NULL;
+			check_int("advance anchored match",
+				  advance_u.fn(anchored, expbuf), 1);
+			check_true("advance loc2", *p_loc2 == anchored + 3);
+			check_int("advance rejects non-anchored match",
+				  advance_u.fn("xbbb", expbuf), 0);
+
+			tr_break_u.fn();	/* documented no-op */
+			check_true("tr_break returns", 1);
+			regfree(re);
+		}
+	}
+
 	check_true("re_comp invalid", re_comp("(") != NULL);
 	check_int("re_exec after invalid compile", re_exec("("), -1);
 

@@ -32,6 +32,15 @@ extern unsigned long int g2m_strtoul_l(const char *nptr, char **endptr,
 	__asm__("strtoul_l");
 extern long int g2m_wcstol_l(const wchar_t *nptr, wchar_t **endptr, int base,
 			     locale_t loc) __asm__("wcstol_l");
+extern float g2m_wcstof_l(const wchar_t *nptr, wchar_t **endptr, locale_t loc)
+	__asm__("wcstof_l");
+extern long double g2m_wcstold_l(const wchar_t *nptr, wchar_t **endptr,
+				locale_t loc) __asm__("wcstold_l");
+extern long long int g2m_wcstoll_l(const wchar_t *nptr, wchar_t **endptr,
+				  int base, locale_t loc) __asm__("wcstoll_l");
+extern unsigned long long int g2m_wcstoull_l(const wchar_t *nptr,
+					    wchar_t **endptr, int base,
+					    locale_t loc) __asm__("wcstoull_l");
 extern long int __strtol_l(const char *nptr, char **endptr, int base,
 			   locale_t loc);
 extern long long int __strtoll_l(const char *nptr, char **endptr, int base,
@@ -134,6 +143,51 @@ static void test_wcstol_l(locale_t loc)
 	CHECK(__wcstol_l(L"0x10", &end, 16, loc) == 16);
 	CHECK(__wcstod_internal(L"1.25", &end, 0) == 1.25);
 	CHECK(__wcstol_internal(L"11", &end, 2, 0) == 3);
+}
+
+static void test_wcsto_l(locale_t loc)
+{
+	wchar_t *end;
+
+	errno = 0;
+	end = (wchar_t *)L"SENTINEL";
+	CHECK(g2m_wcstof_l(L"1.5", &end, loc) == 1.5f);
+	CHECK(end && *end == L'\0');
+	CHECK(errno == 0);
+
+	CHECK(g2m_wcstof_l(L"-2.5rest", &end, loc) == -2.5f);
+	CHECK(end && wcscmp(end, L"rest") == 0);
+
+	errno = 0;
+	CHECK(g2m_wcstof_l(L"1e40", &end, loc) == HUGE_VALF);
+	CHECK(errno == ERANGE);
+
+	errno = 0;
+	CHECK(g2m_wcstold_l(L"2.5", &end, loc) == 2.5L);
+	CHECK(end && *end == L'\0');
+	CHECK(errno == 0);
+
+	errno = 0;
+	CHECK(g2m_wcstold_l(L"1e5000", &end, loc) == HUGE_VALL);
+	CHECK(errno == ERANGE);
+
+	errno = 0;
+	CHECK(g2m_wcstoll_l(L"-9223372036854775808", &end, 10, loc) == LLONG_MIN);
+	CHECK(end && *end == L'\0');
+	CHECK(errno == 0);
+
+	errno = 0;
+	CHECK(g2m_wcstoll_l(L"99999999999999999999", &end, 10, loc) == LLONG_MAX);
+	CHECK(errno == ERANGE);
+
+	errno = 0;
+	CHECK(g2m_wcstoull_l(L"18446744073709551615", &end, 10, loc) == ULLONG_MAX);
+	CHECK(end && *end == L'\0');
+	CHECK(errno == 0);
+
+	errno = 0;
+	CHECK(g2m_wcstoull_l(L"99999999999999999999", &end, 10, loc) == ULLONG_MAX);
+	CHECK(errno == ERANGE);
 }
 
 static void test_wcscasecmp_l(locale_t loc)
@@ -334,6 +388,7 @@ int main(void)
 
 	test_strtol_l(loc);
 	test_wcstol_l(loc);
+	test_wcsto_l(loc);
 	test_wcscasecmp_l(loc);
 	test_strptime_l(loc);
 	test_gettext();

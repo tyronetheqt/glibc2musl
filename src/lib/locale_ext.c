@@ -168,6 +168,35 @@ G2M_EXPORT unsigned long long int __wcstoull_l(const wchar_t *nptr,
 	return wcstoull(nptr, endptr, base);
 }
 
+/* glibc also exports the public spelling of the same conversions. */
+G2M_EXPORT float wcstof_l(const wchar_t *nptr, wchar_t **endptr, locale_t loc)
+{
+	(void)loc;
+	return wcstof(nptr, endptr);
+}
+
+G2M_EXPORT long double wcstold_l(const wchar_t *nptr, wchar_t **endptr,
+				 locale_t loc)
+{
+	(void)loc;
+	return wcstold(nptr, endptr);
+}
+
+G2M_EXPORT long long int wcstoll_l(const wchar_t *nptr, wchar_t **endptr,
+				   int base, locale_t loc)
+{
+	(void)loc;
+	return wcstoll(nptr, endptr, base);
+}
+
+G2M_EXPORT unsigned long long int wcstoull_l(const wchar_t *nptr,
+					     wchar_t **endptr, int base,
+					     locale_t loc)
+{
+	(void)loc;
+	return wcstoull(nptr, endptr, base);
+}
+
 /* glibc's internal converters take a grouping flag instead of a
  * locale; musl never groups, so the flag is dropped. */
 G2M_EXPORT double __wcstod_internal(const wchar_t *nptr, wchar_t **endptr,

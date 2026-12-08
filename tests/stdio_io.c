@@ -10,15 +10,28 @@
  * against the real glibc loader as a reference.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wchar.h>
 
 struct _IO_FILE_plus;
+struct _IO_strfile;
+
+/* glibc's internal marker record; the shim treats it as an opaque key but
+ * the same binary can be run against glibc as a reference, so keep the
+ * real layout. */
+struct _IO_marker {
+	struct _IO_marker *_next;
+	FILE *_sbuf;
+	int _pos;
+};
 
 /* glibc's public headers do not declare the internal _IO_* entry points. */
 extern int _IO_fclose(FILE *);
@@ -68,6 +81,77 @@ extern int __vsscanf(const char *, const char *, va_list);
 extern wint_t __woverflow(FILE *, wint_t);
 extern wint_t __wuflow(FILE *);
 extern wint_t __wunderflow(FILE *);
+
+/* Function-level _IO_* entry points added by the shim. */
+extern FILE *_IO_fdopen(int, const char *);
+extern unsigned _IO_adjust_column(unsigned, const char *, int);
+extern unsigned _IO_adjust_wcolumn(unsigned, const wchar_t *, int);
+extern FILE *_IO_file_attach(FILE *, int);
+extern FILE *_IO_file_open(FILE *, const char *, int, int, int, int);
+extern FILE *_IO_file_fopen(FILE *, const char *, const char *, int);
+extern int _IO_file_init(FILE *);
+extern void _IO_init(FILE *, int);
+extern int _IO_file_close(FILE *);
+extern int _IO_file_close_it(FILE *);
+extern void _IO_file_finish(FILE *, int);
+extern void _IO_default_finish(FILE *, int);
+extern int _IO_file_doallocate(FILE *);
+extern int _IO_default_doallocate(FILE *);
+extern void _IO_doallocbuf(FILE *);
+extern FILE *_IO_file_setbuf(FILE *, char *, ssize_t);
+extern ssize_t _IO_file_read(FILE *, void *, ssize_t);
+extern ssize_t _IO_file_write(FILE *, const void *, ssize_t);
+extern int _IO_file_stat(FILE *, void *);
+extern int _IO_file_sync(FILE *);
+extern int _IO_file_overflow(FILE *, int);
+extern int _IO_file_underflow(FILE *);
+extern size_t _IO_file_xsputn(FILE *, const void *, size_t);
+extern int _IO_default_uflow(FILE *);
+extern int _IO_default_pbackfail(FILE *, int);
+extern size_t _IO_default_xsputn(FILE *, const void *, size_t);
+extern size_t _IO_default_xsgetn(FILE *, void *, size_t);
+extern int _IO_switch_to_get_mode(FILE *);
+extern int _IO_switch_to_wget_mode(FILE *);
+extern void _IO_switch_to_main_wget_area(FILE *);
+extern void _IO_switch_to_wbackup_area(FILE *);
+extern void _IO_free_backup_area(FILE *);
+extern void _IO_free_wbackup_area(FILE *);
+extern void _IO_setb(FILE *, char *, char *, int);
+extern void _IO_wsetb(FILE *, wchar_t *, wchar_t *, int);
+extern off_t _IO_file_seek(FILE *, off_t, int);
+extern off_t _IO_file_seekoff(FILE *, off_t, int, int);
+extern off_t _IO_seekoff(FILE *, off_t, int, int);
+extern off_t _IO_seekpos(FILE *, off_t, int);
+extern off_t _IO_wfile_seekoff(FILE *, off_t, int, int);
+extern void _IO_init_marker(struct _IO_marker *, FILE *);
+extern void _IO_init_wmarker(struct _IO_marker *, FILE *);
+extern void _IO_remove_marker(struct _IO_marker *);
+extern int _IO_marker_delta(struct _IO_marker *);
+extern int _IO_wmarker_delta(struct _IO_marker *);
+extern int _IO_marker_difference(struct _IO_marker *, struct _IO_marker *);
+extern int _IO_seekmark(FILE *, struct _IO_marker *, int);
+extern int _IO_seekwmark(FILE *, struct _IO_marker *, int);
+extern ssize_t _IO_least_wmarker(FILE *, wchar_t *);
+extern void _IO_unsave_markers(FILE *);
+extern void _IO_unsave_wmarkers(FILE *);
+extern void _IO_str_init_static(struct _IO_strfile *, char *, int, char *);
+extern void _IO_str_init_readonly(struct _IO_strfile *, const char *, int);
+extern int _IO_str_overflow(FILE *, int);
+extern int _IO_str_underflow(FILE *);
+extern int _IO_str_pbackfail(FILE *, int);
+extern off_t _IO_str_seekoff(FILE *, off_t, int, int);
+extern wint_t _IO_wdefault_uflow(FILE *);
+extern wint_t _IO_wdefault_pbackfail(FILE *, wint_t);
+extern size_t _IO_wdefault_xsputn(FILE *, const void *, size_t);
+extern size_t _IO_wdefault_xsgetn(FILE *, void *, size_t);
+extern void _IO_wdefault_finish(FILE *, int);
+extern int _IO_wdefault_doallocate(FILE *);
+extern void _IO_wdoallocbuf(FILE *);
+extern int _IO_wdo_write(FILE *, const wchar_t *, size_t);
+extern wint_t _IO_wfile_overflow(FILE *, wint_t);
+extern wint_t _IO_wfile_sync(FILE *);
+extern wint_t _IO_wfile_underflow(FILE *);
+extern size_t _IO_wfile_xsputn(FILE *, const void *, size_t);
 
 static int failures;
 
@@ -457,6 +541,393 @@ static void test_gets(void)
 	unlink(path);
 }
 
+/* _IO_adjust_column/_IO_adjust_wcolumn are pure: the column restarts after
+ * the last newline, otherwise it advances by count. */
+static void test_columns(void)
+{
+	const wchar_t w1[] = L"ab\ncd";
+	const wchar_t w2[] = L"abc";
+	const wchar_t w3[] = L"ab\n";
+
+	CHECK(_IO_adjust_column(10, "abc", 3) == 13);
+	CHECK(_IO_adjust_column(10, "ab\ncd", 5) == 2);
+	CHECK(_IO_adjust_column(10, "ab\n", 3) == 0);
+	CHECK(_IO_adjust_column(10, "\n", 1) == 0);
+	CHECK(_IO_adjust_column(10, "", 0) == 10);
+	CHECK(_IO_adjust_column(0, "a\nb\nc", 5) == 1);
+
+	CHECK(_IO_adjust_wcolumn(10, w1, 5) == 2);
+	CHECK(_IO_adjust_wcolumn(10, w2, 3) == 13);
+	CHECK(_IO_adjust_wcolumn(10, w3, 3) == 0);
+	CHECK(_IO_adjust_wcolumn(10, L"", 0) == 10);
+}
+
+static void test_fdopen(void)
+{
+	char path[] = "/tmp/g2m_stdio_fdopen_XXXXXX";
+	char buf[8] = { 0 };
+	int fd = mkstemp(path);
+	FILE *fp;
+	int rfd;
+
+	if (fd < 0) {
+		fprintf(stderr, "FAIL mkstemp: %s\n", strerror(errno));
+		failures++;
+		return;
+	}
+	fp = _IO_fdopen(fd, "w+");
+	CHECK(fp != NULL);
+	if (!fp) {
+		close(fd);
+		unlink(path);
+		return;
+	}
+	CHECK(_IO_fwrite("abc", 1, 3, fp) == 3);
+	CHECK(_IO_fflush(fp) == 0);
+	CHECK(_IO_fclose(fp) == 0);
+
+	rfd = open(path, O_RDONLY);
+	CHECK(rfd >= 0);
+	if (rfd >= 0) {
+		CHECK(read(rfd, buf, sizeof buf) == 3);
+		CHECK(memcmp(buf, "abc", 3) == 0);
+		close(rfd);
+	}
+	unlink(path);
+}
+
+/* Raw descriptor-style entry points on a fresh stream. */
+static void test_file_io(void)
+{
+	FILE *fp = open_tmp();
+	char buf[16];
+
+	if (!fp)
+		return;
+	CHECK(_IO_file_write(fp, "hello", 5) == 5);
+	CHECK(_IO_file_seek(fp, 0, SEEK_SET) == 0);
+	CHECK(_IO_file_read(fp, buf, 5) == 5);
+	CHECK(memcmp(buf, "hello", 5) == 0);
+	CHECK(_IO_fclose(fp) == 0);
+}
+
+/* Buffered entry points and the peek/consume distinction. */
+static void test_file_buffered(void)
+{
+	FILE *fp = open_tmp();
+	char buf[16];
+	struct stat a, b;
+
+	if (!fp)
+		return;
+	CHECK(_IO_file_doallocate(fp) == 1);
+	CHECK(_IO_file_xsputn(fp, "hello", 5) == 5);
+	CHECK(_IO_file_sync(fp) == 0);
+	CHECK(_IO_file_stat(fp, &b) == 0);
+	CHECK(fstat(fileno(fp), &a) == 0);
+	CHECK(a.st_ino == b.st_ino);
+	CHECK(a.st_size == b.st_size);
+	CHECK(a.st_mode == b.st_mode);
+	CHECK(_IO_file_seekoff(fp, 0, SEEK_SET, 3) == 0);
+	/* underflow peeks, uflow consumes */
+	CHECK(_IO_file_underflow(fp) == 'h');
+	CHECK(_IO_file_underflow(fp) == 'h');
+	CHECK(_IO_default_uflow(fp) == 'h');
+	CHECK(_IO_default_xsgetn(fp, buf, 4) == 4);
+	CHECK(memcmp(buf, "ello", 4) == 0);
+	CHECK(_IO_fclose(fp) == 0);
+}
+
+static void test_seeking(void)
+{
+	FILE *fp = open_tmp();
+	char buf[8];
+
+	if (!fp)
+		return;
+	CHECK(_IO_file_xsputn(fp, "abcdef", 6) == 6);
+	CHECK(_IO_seekoff(fp, 0, SEEK_SET, 3) == 0);
+	CHECK(_IO_seekpos(fp, 2, 3) == 2);
+	CHECK(_IO_file_seekoff(fp, 1, SEEK_CUR, 3) == 3);
+	CHECK(_IO_ftell(fp) == 3);
+	CHECK(_IO_wfile_seekoff(fp, 0, SEEK_END, 3) == 6);
+	CHECK(_IO_fclose(fp) == 0);
+
+	fp = open_tmp();
+	if (!fp)
+		return;
+	CHECK(_IO_file_write(fp, "xyz", 3) == 3);
+	CHECK(_IO_file_seek(fp, 1, SEEK_SET) == 1);
+	CHECK(_IO_file_read(fp, buf, 2) == 2);
+	CHECK(memcmp(buf, "yz", 2) == 0);
+	CHECK(_IO_fclose(fp) == 0);
+}
+
+static void test_overflow_setbuf(void)
+{
+	FILE *fp = open_tmp();
+	FILE *rp;
+
+	if (!fp)
+		return;
+	CHECK(_IO_file_setbuf(fp, NULL, 0) == fp);
+	CHECK(_IO_file_overflow(fp, 'a') == 'a');
+	CHECK(_IO_file_sync(fp) == 0);
+	CHECK(_IO_file_overflow(fp, EOF) == 0);
+	CHECK(_IO_fclose(fp) == 0);
+
+	rp = open_tmp();
+	if (!rp)
+		return;
+	CHECK(_IO_file_write(rp, "abc", 3) == 3);
+	CHECK(_IO_file_seek(rp, 0, SEEK_SET) == 0);
+	CHECK(_IO_default_uflow(rp) == 'a');
+	CHECK(_IO_default_pbackfail(rp, 'a') == 'a');
+	CHECK(getc(rp) == 'a');
+	CHECK(_IO_fclose(rp) == 0);
+}
+
+static void test_close_variants(void)
+{
+	FILE *a = open_tmp();
+	FILE *b = open_tmp();
+
+	if (a)
+		CHECK(_IO_file_close(a) == 0);
+	if (b)
+		CHECK(_IO_file_close_it(b) == 0);
+
+	/* _IO_file_finish only flushes in the shim; closing afterwards is
+	 * safe there but not for glibc (which closes the descriptor). */
+	if (getenv("G2M_LIBDIR")) {
+		FILE *c = open_tmp();
+
+		if (c) {
+			CHECK(_IO_fputs("x", c) == 1);
+			_IO_file_finish(c, 0);
+			CHECK(_IO_ftell(c) == 1);
+			CHECK(_IO_fclose(c) == 0);
+		}
+		c = open_tmp();
+		if (c) {
+			_IO_default_finish(c, 0);
+			CHECK(_IO_fclose(c) == 0);
+		}
+	}
+}
+
+static void test_file_fopen(void)
+{
+	char path[] = "/tmp/g2m_stdio_fopen_XXXXXX";
+	char buf[8] = { 0 };
+	int fd = mkstemp(path);
+	FILE *fp;
+
+	if (fd < 0) {
+		fprintf(stderr, "FAIL mkstemp: %s\n", strerror(errno));
+		failures++;
+		return;
+	}
+	close(fd);
+
+	if (getenv("G2M_LIBDIR")) {
+		fp = _IO_file_fopen(NULL, path, "w+", 0);
+		CHECK(fp != NULL);
+		if (fp) {
+			CHECK(_IO_fwrite("hey", 1, 3, fp) == 3);
+			CHECK(_IO_file_fopen(fp, path, "w+", 0) == fp);
+			CHECK(_IO_fwrite("yo", 1, 2, fp) == 2);
+			CHECK(_IO_fflush(fp) == 0);
+			CHECK(_IO_fclose(fp) == 0);
+		}
+		fp = fopen(path, "r");
+		if (fp) {
+			CHECK(fread(buf, 1, 2, fp) == 2);
+			CHECK(memcmp(buf, "yo", 2) == 0);
+			fclose(fp);
+		}
+	}
+	unlink(path);
+}
+
+/* Calls that are honest failures because musl's FILE is opaque.  Only run
+ * against the shim: glibc would happily write into the structures. */
+static void test_documented_failures(void)
+{
+	struct {
+		char pad[4096];
+	} strfile;
+	FILE *fp;
+
+	if (!getenv("G2M_LIBDIR"))
+		return;
+
+	fp = open_tmp();
+	if (fp) {
+		errno = 0;
+		CHECK(_IO_file_attach(fp, fileno(fp)) == NULL);
+		CHECK(errno == ENOTSUP);
+		errno = 0;
+		CHECK(_IO_file_open(fp, "/dev/null", O_RDONLY, 0, 0, 0)
+		      == NULL);
+		CHECK(errno == ENOTSUP);
+		errno = 0;
+		_IO_setb(fp, NULL, NULL, 0);
+		CHECK(errno == ENOTSUP);
+		/* the stream is untouched */
+		CHECK(_IO_fputs("ok", fp) == 1);
+		CHECK(_IO_fclose(fp) == 0);
+	}
+
+	memset(&strfile, 0, sizeof strfile);
+	errno = 0;
+	_IO_str_init_static((struct _IO_strfile *)&strfile, (char *)"abc", 3,
+			    NULL);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	_IO_str_init_readonly((struct _IO_strfile *)&strfile, "abc", 3);
+	CHECK(errno == ENOTSUP);
+}
+
+static void test_markers(void)
+{
+	FILE *fp = open_tmp();
+	struct _IO_marker m1, m2;
+
+	if (!fp)
+		return;
+	CHECK(_IO_file_xsputn(fp, "abcdef", 6) == 6);
+	CHECK(_IO_file_sync(fp) == 0);
+	CHECK(_IO_seekoff(fp, 0, SEEK_SET, 3) == 0);
+
+	memset(&m1, 0, sizeof m1);
+	memset(&m2, 0, sizeof m2);
+	_IO_init_marker(&m1, fp);
+	CHECK(_IO_marker_delta(&m1) == 0);
+	CHECK(_IO_default_uflow(fp) == 'a');
+	CHECK(_IO_default_uflow(fp) == 'b');
+	CHECK(_IO_marker_delta(&m1) == -2);
+	_IO_init_marker(&m2, fp);
+	CHECK(_IO_marker_difference(&m1, &m2) == -2);
+
+	CHECK(_IO_seekmark(fp, &m1, 0) == 0);
+	CHECK(_IO_ftell(fp) == 0);
+	CHECK(_IO_default_uflow(fp) == 'a');
+	CHECK(_IO_seekmark(fp, &m2, 0) == 0);
+	CHECK(_IO_default_uflow(fp) == 'c');
+
+	_IO_remove_marker(&m2);
+	if (getenv("G2M_LIBDIR"))
+		CHECK(_IO_marker_delta(&m2) == EOF);
+	_IO_unsave_markers(fp);
+	CHECK(_IO_marker_delta(&m1) == EOF);
+	CHECK(_IO_fclose(fp) == 0);
+}
+
+static void test_str_ops(void)
+{
+	FILE *fp = open_tmp();
+	char *mem = NULL;
+	size_t len = 0;
+	FILE *ms;
+
+	if (fp) {
+		CHECK(_IO_file_write(fp, "ab", 2) == 2);
+		CHECK(_IO_file_seek(fp, 0, SEEK_SET) == 0);
+		CHECK(_IO_str_underflow(fp) == 'a');
+		CHECK(_IO_str_underflow(fp) == 'a');
+		CHECK(_IO_str_pbackfail(fp, 'z') == 'z');
+		CHECK(getc(fp) == 'z');
+		CHECK(_IO_fclose(fp) == 0);
+	}
+
+	ms = open_memstream(&mem, &len);
+	CHECK(ms != NULL);
+	if (ms) {
+		CHECK(_IO_str_overflow(ms, 'a') == 'a');
+		CHECK(_IO_str_overflow(ms, 'b') == 'b');
+		CHECK(_IO_str_overflow(ms, EOF) == 0);
+		CHECK(_IO_str_seekoff(ms, 0, SEEK_SET, 3) == 0);
+		CHECK(fclose(ms) == 0);
+		CHECK(len == 2);
+		CHECK(mem != NULL && memcmp(mem, "ab", 2) == 0);
+		free(mem);
+	}
+}
+
+static void test_wide_ops(void)
+{
+	FILE *fp = open_tmp();
+	wchar_t wbuf[4];
+	struct _IO_marker wm;
+	wchar_t end[1];
+
+	if (!fp)
+		return;
+	CHECK(fwide(fp, 1) > 0);
+	CHECK(_IO_wdefault_doallocate(fp) == 1);
+	_IO_wdoallocbuf(fp);
+	CHECK(_IO_wdefault_xsputn(fp, L"hi", 2) == 2);
+	CHECK(_IO_wfile_sync(fp) == 0);
+	CHECK(_IO_wfile_seekoff(fp, 0, SEEK_SET, 3) == 0);
+	CHECK(_IO_wfile_underflow(fp) == L'h');
+	CHECK(_IO_wfile_underflow(fp) == L'h');
+	CHECK(_IO_wdefault_uflow(fp) == L'h');
+	CHECK(_IO_wdefault_xsgetn(fp, wbuf, 2) == 1);
+	CHECK(wbuf[0] == L'i');
+	CHECK(_IO_wdefault_pbackfail(fp, L'i') == L'i');
+	CHECK(_IO_wdefault_uflow(fp) == L'i');
+	CHECK(_IO_wfile_seekoff(fp, 0, SEEK_END, 3) == 2);
+	CHECK(_IO_wdo_write(fp, L"z", 1) == 0);
+	CHECK(_IO_wfile_xsputn(fp, L"y", 1) == 1);
+	CHECK(_IO_wfile_overflow(fp, WEOF) == WEOF);
+	CHECK(_IO_wfile_sync(fp) == 0);
+	_IO_switch_to_main_wget_area(fp);
+	_IO_switch_to_wbackup_area(fp);
+	CHECK(_IO_switch_to_wget_mode(fp) == 0);
+	_IO_free_wbackup_area(fp);
+	_IO_free_backup_area(fp);
+	CHECK(_IO_switch_to_get_mode(fp) == 0);
+
+	memset(&wm, 0, sizeof wm);
+	_IO_init_wmarker(&wm, fp);
+	CHECK(_IO_wmarker_delta(&wm) == 0);
+	CHECK(_IO_seekwmark(fp, &wm, 0) == 0);
+	_IO_unsave_wmarkers(fp);
+	CHECK(_IO_least_wmarker(fp, end) == 0);
+
+	if (getenv("G2M_LIBDIR")) {
+		errno = 0;
+		_IO_wsetb(fp, NULL, NULL, 0);
+		CHECK(errno == ENOTSUP);
+	}
+	CHECK(_IO_fclose(fp) == 0);
+}
+
+/* _IO_file_xsgetn is hidden in glibc but exported by the shim, so resolve it
+ * dynamically and skip the round trip when it is unavailable. */
+static void test_file_xsgetn(void)
+{
+	size_t (*xsgetn)(FILE *, void *, size_t);
+	FILE *fp = open_tmp();
+	char buf[8] = { 0 };
+
+	if (!fp)
+		return;
+	xsgetn = (size_t (*)(FILE *, void *, size_t))
+		dlsym(RTLD_DEFAULT, "_IO_file_xsgetn");
+	CHECK(_IO_file_xsputn(fp, "roundtrip", 9) == 9);
+	CHECK(_IO_file_sync(fp) == 0);
+	CHECK(_IO_file_seekoff(fp, 0, SEEK_SET, 3) == 0);
+	if (xsgetn) {
+		CHECK(xsgetn(fp, buf, 4) == 4);
+		CHECK(memcmp(buf, "roun", 4) == 0);
+		CHECK(xsgetn(fp, buf, 5) == 5);
+		CHECK(memcmp(buf, "dtrip", 5) == 0);
+	}
+	CHECK(_IO_fclose(fp) == 0);
+}
+
 int main(void)
 {
 	test_stream_io();
@@ -467,6 +938,19 @@ int main(void)
 	test_list_stubs();
 	test_named_fopen();
 	test_gets();
+	test_columns();
+	test_fdopen();
+	test_file_io();
+	test_file_buffered();
+	test_seeking();
+	test_overflow_setbuf();
+	test_close_variants();
+	test_file_fopen();
+	test_documented_failures();
+	test_markers();
+	test_str_ops();
+	test_wide_ops();
+	test_file_xsgetn();
 
 	if (failures) {
 		fprintf(stderr, "%d failure(s)\n", failures);

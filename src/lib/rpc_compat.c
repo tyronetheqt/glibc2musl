@@ -237,6 +237,16 @@ union des_block {
 	char c[8];
 };
 
+/* <rpc/auth.h>: counted opaque byte string used by the key protocol. */
+struct netobj {
+	unsigned int n_len;
+	char *n_bytes;
+};
+
+/* <rpc/auth_des.h>: only ever handled by pointer in this file. */
+struct authdes_cred;
+struct cryptkeyres;
+
 typedef struct AUTH AUTH;
 struct AUTH {
 	struct opaque_auth ah_cred;
@@ -678,6 +688,7 @@ G2M_EXPORT bool_t xdr_pmaplist(XDR *xdrs, struct pmaplist **rp)
 #define G2M_PMAPPROC_DUMP 4UL
 #define G2M_PMAPPROC_SET 1UL
 #define G2M_PMAPPROC_UNSET 2UL
+#define G2M_PMAPPROC_CALLIT 5UL
 
 #define G2M_RPC_BUF_SIZE (64u * 1024u)
 #define G2M_PMAP_TIMEOUT_SEC 5
@@ -1015,6 +1026,90 @@ G2M_EXPORT AUTH *authunix_create_default(void)
 	auth = authunix_create(machname, uid, gid, len, gids);
 	free(gids);
 	return auth;
+}
+
+/*
+ * Validates a raw AUTH_UNIX credential: timestamp, machine name (at most
+ * MAX_MACHINE_NAME bytes), uid, gid and up to NGRPS gids, all inside the
+ * opaque credential length.  Returns 1 when the credential is well formed.
+ */
+static int g2m_unix_cred_ok(const struct opaque_auth *oa)
+{
+	XDR xdrs;
+	uint32_t stamp, namelen, uid, gid, ngids, tmp, i;
+	uint32_t padded;
+
+	if (oa == NULL || oa->oa_base == NULL)
+		return 0;
+	if (oa->oa_length < 5u * 4u)
+		return 0;
+	g2m_mem_xdr_create(&xdrs, oa->oa_base, oa->oa_length, XDR_DECODE);
+	if (!g2m_xdr_uint32(&xdrs, &stamp)
+	    || !g2m_xdr_uint32(&xdrs, &namelen))
+		return 0;
+	(void)stamp;
+	if (namelen > 255u)
+		return 0;
+	padded = (namelen + 3u) & ~3u;
+	if (xdrs.x_handy < padded)
+		return 0;
+	xdrs.x_private += padded;
+	xdrs.x_handy -= padded;
+	if (!g2m_xdr_uint32(&xdrs, &uid)
+	    || !g2m_xdr_uint32(&xdrs, &gid)
+	    || !g2m_xdr_uint32(&xdrs, &ngids))
+		return 0;
+	(void)uid;
+	(void)gid;
+	if (ngids > 16u)
+		return 0;
+	if (xdrs.x_handy < ngids * 4u)
+		return 0;
+	for (i = 0; i < ngids; i++) {
+		if (!g2m_xdr_uint32(&xdrs, &tmp))
+			return 0;
+	}
+	return 1;
+}
+
+/*
+ * Server-side authenticator, glibc <rpc/svc_auth.h> semantics: the result
+ * is an enum auth_stat, so AUTH_OK (0) means accepted.  AUTH_NULL is always
+ * accepted; AUTH_UNIX is accepted only when the credential parses; every
+ * other flavor (including AUTH_DES, which needs a keyserver) is rejected.
+ */
+G2M_EXPORT enum auth_stat _authenticate(struct svc_req *rqst,
+					struct rpc_msg *msg)
+{
+	int cred_flavor;
+
+	if (rqst == NULL || msg == NULL)
+		return AUTH_BADCRED;
+	rqst->rq_cred = msg->ru.RM_cmb.cb_cred;
+	if (rqst->rq_xprt != NULL) {
+		rqst->rq_xprt->xp_verf.oa_flavor = _null_auth.oa_flavor;
+		rqst->rq_xprt->xp_verf.oa_length = 0;
+	}
+	cred_flavor = rqst->rq_cred.oa_flavor;
+	switch (cred_flavor) {
+	case (int)G2M_AUTH_NULL:
+		return AUTH_OK;
+	case (int)G2M_AUTH_UNIX:
+		if (!g2m_unix_cred_ok(&rqst->rq_cred))
+			return AUTH_BADCRED;
+		if (rqst->rq_xprt != NULL
+		    && msg->ru.RM_cmb.cb_verf.oa_length != 0) {
+			rqst->rq_xprt->xp_verf.oa_flavor =
+				msg->ru.RM_cmb.cb_verf.oa_flavor;
+			rqst->rq_xprt->xp_verf.oa_base =
+				msg->ru.RM_cmb.cb_verf.oa_base;
+			rqst->rq_xprt->xp_verf.oa_length =
+				msg->ru.RM_cmb.cb_verf.oa_length;
+		}
+		return AUTH_OK;
+	default:
+		return AUTH_REJECTEDCRED;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -2177,6 +2272,7 @@ struct g2m_svc_priv {
 	XDR xdrs;
 	uint32_t xid;
 	int dead;
+	unsigned long cache_size; /* recorded by svcudp_enablecache, see below */
 };
 
 #define G2M_SVC_DATA(x) ((struct g2m_svc_priv *)(x)->xp_p1)
@@ -2449,6 +2545,26 @@ G2M_EXPORT SVCXPRT *svcudp_bufcreate(int sock, unsigned int sendsz,
 G2M_EXPORT SVCXPRT *svcudp_create(int sock)
 {
 	return svcudp_bufcreate(sock, 8800, 8800);
+}
+
+/*
+ * glibc enables a reply cache here.  The shim records the requested size on
+ * the transport but does not replay cached replies: a cache would have to
+ * key on the full call (xid, program, version, procedure and peer address)
+ * and duplicate the service's side effects.  Returning TRUE keeps callers
+ * that only treat FALSE as fatal working; the cache is simply a no-op.
+ */
+G2M_EXPORT bool_t svcudp_enablecache(SVCXPRT *transp, unsigned long size)
+{
+	struct g2m_svc_priv *p;
+
+	if (transp == NULL || size == 0)
+		return G2M_FALSE;
+	p = G2M_SVC_DATA(transp);
+	if (p == NULL)
+		return G2M_FALSE;
+	p->cache_size = size;
+	return G2M_TRUE;
 }
 
 static bool_t g2m_svctcp_conn_recv(SVCXPRT *xprt, struct rpc_msg *msg)
@@ -3142,6 +3258,233 @@ G2M_EXPORT int getrpcport(const char *host, unsigned long prognum,
 	return (int)pmap_getport(&sin, prognum, versnum, proto);
 }
 
+/*
+ * <rpc/pmap_rmt.h> argument/result containers.  The XDR routines live in
+ * xdr_ext.c; both files are part of the same DSO.
+ */
+struct rmtcallargs {
+	unsigned long prog, vers, proc, arglen;
+	char *args_ptr;
+	g2m_xdrproc_t xdr_args;
+};
+
+struct rmtcallres {
+	unsigned long *port_ptr;
+	unsigned long resultslen;
+	char *results_ptr;
+	g2m_xdrproc_t xdr_results;
+};
+
+typedef bool_t (*g2m_resultproc_t)(char *, struct sockaddr_in *);
+
+extern bool_t xdr_rmtcall_args(XDR *, struct rmtcallargs *);
+extern bool_t xdr_rmtcallres(XDR *, struct rmtcallres *);
+
+/*
+ * Classic simplified RPC front end: resolve HOST, ask the binder for the
+ * program's UDP port, create a UDP client and perform one call.  No client
+ * is cached between calls (glibc caches one per thread); the observable
+ * result is the same enum clnt_stat value.
+ */
+G2M_EXPORT int callrpc(const char *host, unsigned long prognum,
+		       unsigned long versnum, unsigned long procnum,
+		       g2m_xdrproc_t inproc, const char *in,
+		       g2m_xdrproc_t outproc, char *out)
+{
+	struct addrinfo hints, *res = NULL;
+	struct sockaddr_in server_addr;
+	struct timeval timeout = { 5, 0 }, tottimeout = { 25, 0 };
+	enum clnt_stat stat;
+	unsigned short port;
+	int sock = -1, rc;
+	CLIENT *cl;
+
+	if (host == NULL) {
+		g2m_set_create_error(RPC_UNKNOWNHOST, 0);
+		return (int)RPC_UNKNOWNHOST;
+	}
+	memset(&hints, 0, sizeof hints);
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	hints.ai_protocol = IPPROTO_UDP;
+	rc = getaddrinfo(host, NULL, &hints, &res);
+	if (rc != 0 || res == NULL) {
+		g2m_set_create_error(RPC_UNKNOWNHOST, 0);
+		return (int)RPC_UNKNOWNHOST;
+	}
+	memcpy(&server_addr, res->ai_addr, sizeof server_addr);
+	freeaddrinfo(res);
+	server_addr.sin_port = 0;
+
+	port = pmap_getport(&server_addr, prognum, versnum, IPPROTO_UDP);
+	if (port == 0)
+		return (int)rpc_createerr.cf_stat;
+	server_addr.sin_port = htons(port);
+
+	cl = clntudp_create(&server_addr, prognum, versnum, timeout, &sock);
+	if (cl == NULL)
+		return (int)rpc_createerr.cf_stat;
+	stat = g2m_clnt_call(cl, procnum, inproc, (void *)in,
+			     outproc, out, tottimeout);
+	g2m_clnt_destroy(cl);
+	return (int)stat;
+}
+
+static int g2m_broadcast_nets(struct in_addr *addrs, int naddrs)
+{
+	struct ifaddrs *ifa = NULL, *run;
+	int i = 0;
+
+	if (getifaddrs(&ifa) != 0)
+		return 0;
+	for (run = ifa; run != NULL && i < naddrs; run = run->ifa_next) {
+		if ((run->ifa_flags & IFF_BROADCAST) != 0 &&
+		    (run->ifa_flags & IFF_UP) != 0 &&
+		    run->ifa_addr != NULL &&
+		    run->ifa_addr->sa_family == AF_INET &&
+		    run->ifa_broadaddr != NULL)
+			addrs[i++] = ((struct sockaddr_in *)
+				      run->ifa_broadaddr)->sin_addr;
+	}
+	freeifaddrs(ifa);
+	return i;
+}
+
+/*
+ * Broadcasts a PMAPPROC_CALLIT request on the UDP portmapper port and calls
+ * EACHRESULT for every valid response.  Eachresult returning TRUE stops the
+ * loop.  When eachresult is NULL the request is only sent (glibc semantics:
+ * the result is RPC_SUCCESS).  Modelled on glibc's pmap_rmt.c.
+ */
+G2M_EXPORT enum clnt_stat clnt_broadcast(unsigned long prog,
+					unsigned long vers,
+					unsigned long proc,
+					g2m_xdrproc_t xargs, char *argsp,
+					g2m_xdrproc_t xresults,
+					char *resultsp,
+					g2m_resultproc_t eachresult)
+{
+	enum clnt_stat stat = RPC_FAILED;
+	struct sockaddr_in baddr, raddr;
+	struct rmtcallargs a;
+	struct rmtcallres r;
+	struct in_addr addrs[20];
+	struct rpc_err err;
+	struct timeval t;
+	char outbuf[1400], inbuf[8800];
+	unsigned long port = 0;
+	struct pollfd pfd;
+	XDR xdrs;
+	uint32_t xid;
+	int sock = -1, on = 1, nets, i, outlen;
+	bool_t done = G2M_FALSE;
+
+	sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (sock < 0) {
+		stat = RPC_CANTSEND;
+		goto done;
+	}
+	(void)setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+	nets = g2m_broadcast_nets(addrs, 20);
+
+	memset(&baddr, 0, sizeof baddr);
+	baddr.sin_family = AF_INET;
+	baddr.sin_port = htons(g2m_rpcbind_port());
+	baddr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+	xid = g2m_next_xid();
+	a.prog = prog;
+	a.vers = vers;
+	a.proc = proc;
+	a.arglen = 0;
+	a.args_ptr = argsp;
+	a.xdr_args = xargs;
+	r.port_ptr = &port;
+	r.resultslen = 0;
+	r.results_ptr = resultsp;
+	r.xdr_results = xresults;
+
+	g2m_mem_xdr_create(&xdrs, outbuf, sizeof outbuf, XDR_ENCODE);
+	if (!g2m_xdr_call_header(&xdrs, xid, G2M_PMAPPROG, G2M_PMAPVERS,
+				G2M_PMAPPROC_CALLIT, NULL) ||
+	    !xdr_rmtcall_args(&xdrs, &a)) {
+		stat = RPC_CANTENCODEARGS;
+		goto done;
+	}
+	outlen = (int)(xdrs.x_private - xdrs.x_base);
+
+	for (t.tv_sec = 4; t.tv_sec <= 14; t.tv_sec += 2) {
+		t.tv_usec = 0;
+		for (i = 0; i < nets; i++) {
+			baddr.sin_addr = addrs[i];
+			if (sendto(sock, outbuf, (size_t)outlen, 0,
+				   (struct sockaddr *)&baddr,
+				   sizeof baddr) != outlen) {
+				stat = RPC_CANTSEND;
+				goto done;
+			}
+		}
+		if (eachresult == NULL) {
+			stat = RPC_SUCCESS;
+			goto done;
+		}
+recv_again:
+		pfd.fd = sock;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		{
+			int ms = (int)(t.tv_sec * 1000 + t.tv_usec / 1000);
+			int pr;
+
+			do {
+				pr = poll(&pfd, 1, ms);
+			} while (pr < 0 && errno == EINTR);
+			if (pr == 0) {
+				stat = RPC_TIMEDOUT;
+				continue;
+			}
+			if (pr < 0) {
+				stat = RPC_CANTRECV;
+				goto done;
+			}
+		}
+		{
+			socklen_t fromlen = sizeof raddr;
+			ssize_t inlen = recvfrom(sock, inbuf, sizeof inbuf, 0,
+						(struct sockaddr *)&raddr,
+						&fromlen);
+
+			if (inlen < 0) {
+				if (errno == EINTR)
+					goto recv_again;
+				stat = RPC_CANTRECV;
+				goto done;
+			}
+			if (inlen < 4)
+				goto recv_again;
+			g2m_mem_xdr_create(&xdrs, inbuf, (unsigned int)inlen,
+					   XDR_DECODE);
+			if (g2m_xdr_decode_reply(&xdrs, xid,
+						(g2m_xdrproc_t)xdr_rmtcallres,
+						&r, &err, &stat) == 0 &&
+			    stat == RPC_SUCCESS) {
+				raddr.sin_port = htons((unsigned short)port);
+				done = eachresult(resultsp, &raddr);
+			}
+			if (done) {
+				stat = RPC_SUCCESS;
+				goto done;
+			}
+			goto recv_again;
+		}
+	}
+
+done:
+	if (sock >= 0)
+		close(sock);
+	return stat;
+}
+
 struct g2m_simple_proc {
 	struct g2m_simple_proc *next;
 	unsigned long prog;
@@ -3288,6 +3631,108 @@ G2M_EXPORT int xdecrypt(char *secret, char *passwd)
 	errno = ENOSYS;
 	return 0;
 }
+
+/*
+ * AUTH_DES creation needs a public-key database and DES.  No keyserver is
+ * available here, so fail the way glibc's callers expect: NULL handle and
+ * RPC_AUTHERROR in rpc_createerr (never a half-working AUTH).
+ */
+G2M_EXPORT AUTH *authdes_create(const char *servername, unsigned int window,
+				struct sockaddr *syncaddr,
+				union des_block *ckey)
+{
+	(void)servername;
+	(void)window;
+	(void)syncaddr;
+	(void)ckey;
+	errno = ENOSYS;
+	g2m_set_create_error(RPC_AUTHERROR, 0);
+	return NULL;
+}
+
+G2M_EXPORT AUTH *authdes_pk_create(const char *servername,
+				   struct netobj *pkey, unsigned int window,
+				   struct sockaddr *syncaddr,
+				   union des_block *ckey)
+{
+	(void)servername;
+	(void)pkey;
+	(void)window;
+	(void)syncaddr;
+	(void)ckey;
+	errno = ENOSYS;
+	g2m_set_create_error(RPC_AUTHERROR, 0);
+	return NULL;
+}
+
+/*
+ * Mapping a DES credential back to a Unix uid/gid goes through the
+ * netname2user database, which does not exist without NIS.  glibc returns
+ * 0/1; the failure value documented for this shim is -1 with ENOSYS.
+ */
+G2M_EXPORT int authdes_getucred(const struct authdes_cred *adc, uid_t *uid,
+				gid_t *gid, short *grouplen, gid_t *groups)
+{
+	(void)adc;
+	(void)uid;
+	(void)gid;
+	(void)grouplen;
+	(void)groups;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int getpublickey(const char *name, char *key)
+{
+	(void)name;
+	(void)key;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int getsecretkey(const char *name, char *key, const char *passwd)
+{
+	(void)name;
+	(void)key;
+	(void)passwd;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int key_encryptsession_pk(char *remotename,
+				     struct netobj *remotekey,
+				     union des_block *deskey)
+{
+	(void)remotename;
+	(void)remotekey;
+	(void)deskey;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int key_decryptsession_pk(char *remotename,
+				     struct netobj *remotekey,
+				     union des_block *deskey)
+{
+	(void)remotename;
+	(void)remotekey;
+	(void)deskey;
+	errno = ENOSYS;
+	return -1;
+}
+
+/*
+ * The keyserver installs local implementations of these three hooks by
+ * storing function pointers into them, so the ABI-correct definition is a
+ * NULL pointer object, not a function.  Leaving them NULL tells callers no
+ * local keyserver implementation is present (see glibc key_call.c).
+ */
+typedef struct cryptkeyres *(*g2m_key_pk_fn)(uid_t, char *);
+typedef union des_block *(*g2m_gendes_fn)(uid_t, char *);
+
+G2M_EXPORT g2m_key_pk_fn __key_encryptsession_pk_LOCAL;
+G2M_EXPORT g2m_key_pk_fn __key_decryptsession_pk_LOCAL;
+G2M_EXPORT g2m_gendes_fn __key_gendes_LOCAL;
 
 /* ------------------------------------------------------------------ */
 /* xdr_void: nothing to transfer, so success is the truthful answer.   */

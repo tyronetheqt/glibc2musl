@@ -162,6 +162,116 @@ struct authunix_parms {
 	unsigned int *aup_gids;
 };
 
+/* Portmapper, DES auth and keyserver types (<rpc/pmap_prot.h>,
+   <rpc/auth_des.h>, <rpc/key_prot.h>, <rpc/pmap_rmt.h>). */
+#define MAXNETNAMELEN 255
+#define HEXKEYBYTES 48
+#define MAXGIDS 16
+
+struct pmap {
+	u_long pm_prog;
+	u_long pm_vers;
+	u_long pm_prot;
+	u_long pm_port;
+};
+
+enum authdes_namekind { ADN_FULLNAME, ADN_NICKNAME };
+
+struct rpc_timeval {
+	uint32_t tv_sec;
+	uint32_t tv_usec;
+};
+
+struct authdes_fullname {
+	char *name;
+	des_block key;
+	uint32_t window;
+};
+
+struct authdes_cred {
+	enum authdes_namekind adc_namekind;
+	struct authdes_fullname adc_fullname;
+	uint32_t adc_nickname;
+};
+
+struct authdes_verf {
+	union {
+		struct rpc_timeval adv_ctime;
+		des_block adv_xtime;
+	} adv_time_u;
+	uint32_t adv_int_u;
+};
+
+enum keystatus {
+	KEY_SUCCESS = 0,
+	KEY_NOSECRET = 1,
+	KEY_UNKNOWN = 2,
+	KEY_SYSTEMERR = 3
+};
+typedef enum keystatus keystatus;
+typedef char keybuf[HEXKEYBYTES];
+typedef char *netnamestr;
+
+struct cryptkeyarg {
+	netnamestr remotename;
+	des_block deskey;
+};
+
+struct cryptkeyarg2 {
+	netnamestr remotename;
+	struct netobj remotekey;
+	des_block deskey;
+};
+
+struct cryptkeyres {
+	keystatus status;
+	union {
+		des_block deskey;
+	} cryptkeyres_u;
+};
+
+struct unixcred {
+	u_int uid;
+	u_int gid;
+	struct {
+		u_int gids_len;
+		u_int *gids_val;
+	} gids;
+};
+
+struct getcredres {
+	keystatus status;
+	union {
+		struct unixcred cred;
+	} getcredres_u;
+};
+
+struct key_netstarg {
+	keybuf st_priv_key;
+	keybuf st_pub_key;
+	netnamestr st_netname;
+};
+
+struct key_netstres {
+	keystatus status;
+	union {
+		struct key_netstarg knet;
+	} key_netstres_u;
+};
+
+struct rmtcallargs {
+	u_long prog, vers, proc, arglen;
+	caddr_t args_ptr;
+	xdrproc_t xdr_args;
+};
+
+struct rmtcallres {
+	u_long *port_ptr;
+	u_long resultslen;
+	caddr_t results_ptr;
+	xdrproc_t xdr_results;
+};
+
 enum msg_type { CALL = 0, REPLY = 1 };
 enum reply_stat { MSG_ACCEPTED = 0, MSG_DENIED = 1 };
 enum accept_stat {
@@ -255,6 +365,21 @@ extern bool_t xdr_rejected_reply(XDR *, struct rejected_reply *);
 extern bool_t xdr_replymsg(XDR *, struct rpc_msg *);
 extern bool_t xdr_authunix_parms(XDR *, struct authunix_parms *);
 extern bool_t xdr_des_block(XDR *, des_block *);
+extern bool_t xdr_pmap(XDR *, struct pmap *);
+extern bool_t xdr_authdes_cred(XDR *, struct authdes_cred *);
+extern bool_t xdr_authdes_verf(XDR *, struct authdes_verf *);
+extern bool_t xdr_keystatus(XDR *, keystatus *);
+extern bool_t xdr_keybuf(XDR *, keybuf);
+extern bool_t xdr_netnamestr(XDR *, netnamestr *);
+extern bool_t xdr_cryptkeyarg(XDR *, struct cryptkeyarg *);
+extern bool_t xdr_cryptkeyarg2(XDR *, struct cryptkeyarg2 *);
+extern bool_t xdr_cryptkeyres(XDR *, struct cryptkeyres *);
+extern bool_t xdr_unixcred(XDR *, struct unixcred *);
+extern bool_t xdr_getcredres(XDR *, struct getcredres *);
+extern bool_t xdr_key_netstarg(XDR *, struct key_netstarg *);
+extern bool_t xdr_key_netstres(XDR *, struct key_netstres *);
+extern bool_t xdr_rmtcall_args(XDR *, struct rmtcallargs *);
+extern bool_t xdr_rmtcallres(XDR *, struct rmtcallres *);
 
 /* ------------------------------------------------------------------ */
 /* dlsym bindings.                                                     */
@@ -314,6 +439,21 @@ DECL_PTR(xdr_rejected_reply);
 DECL_PTR(xdr_replymsg);
 DECL_PTR(xdr_authunix_parms);
 DECL_PTR(xdr_des_block);
+DECL_PTR(xdr_pmap);
+DECL_PTR(xdr_authdes_cred);
+DECL_PTR(xdr_authdes_verf);
+DECL_PTR(xdr_keystatus);
+DECL_PTR(xdr_keybuf);
+DECL_PTR(xdr_netnamestr);
+DECL_PTR(xdr_cryptkeyarg);
+DECL_PTR(xdr_cryptkeyarg2);
+DECL_PTR(xdr_cryptkeyres);
+DECL_PTR(xdr_unixcred);
+DECL_PTR(xdr_getcredres);
+DECL_PTR(xdr_key_netstarg);
+DECL_PTR(xdr_key_netstres);
+DECL_PTR(xdr_rmtcall_args);
+DECL_PTR(xdr_rmtcallres);
 
 #define LOAD(name) do {							\
 	p_##name = (__typeof__(&name))dlsym(shim, #name);		\
@@ -377,6 +517,21 @@ static void load_all(void)
 	LOAD(xdr_replymsg);
 	LOAD(xdr_authunix_parms);
 	LOAD(xdr_des_block);
+	LOAD(xdr_pmap);
+	LOAD(xdr_authdes_cred);
+	LOAD(xdr_authdes_verf);
+	LOAD(xdr_keystatus);
+	LOAD(xdr_keybuf);
+	LOAD(xdr_netnamestr);
+	LOAD(xdr_cryptkeyarg);
+	LOAD(xdr_cryptkeyarg2);
+	LOAD(xdr_cryptkeyres);
+	LOAD(xdr_unixcred);
+	LOAD(xdr_getcredres);
+	LOAD(xdr_key_netstarg);
+	LOAD(xdr_key_netstres);
+	LOAD(xdr_rmtcall_args);
+	LOAD(xdr_rmtcallres);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1005,6 +1160,371 @@ static void test_authunix(void)
 	free(q.aup_gids);
 }
 
+/*
+ * Round trips for the portmapper, DES-auth and keyserver XDR routines.
+ * Pointer members are compared and released explicitly instead of with a
+ * raw memcmp of the struct.
+ */
+static void test_rpcsvc_xdr(void)
+{
+	unsigned char buf[1024];
+	XDR x;
+	des_block d;
+
+	memset(&d, 0, sizeof d);
+	memcpy(d.c, "key12345", 8);
+
+	/* xdr_pmap */
+	{
+		struct pmap p = { 100000, 2, 17, 2049 }, q;
+
+		memset(&q, 0, sizeof q);
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_pmap(&x, &p));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_pmap(&x, &q));
+		CHECK(q.pm_prog == p.pm_prog && q.pm_vers == p.pm_vers &&
+		      q.pm_prot == p.pm_prot && q.pm_port == p.pm_port);
+	}
+
+	/* xdr_authdes_cred: full name and nickname variants */
+	{
+		struct authdes_cred c, c2;
+
+		memset(&c, 0, sizeof c);
+		memset(&c2, 0, sizeof c2);
+		c.adc_namekind = ADN_FULLNAME;
+		c.adc_fullname.name = (char *)"unix.1000@example";
+		c.adc_fullname.key = d;
+		c.adc_fullname.window = 1234;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_authdes_cred(&x, &c));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_authdes_cred(&x, &c2));
+		CHECK(c2.adc_namekind == ADN_FULLNAME);
+		CHECK(c2.adc_fullname.name != NULL &&
+		      strcmp(c2.adc_fullname.name, c.adc_fullname.name) == 0);
+		CHECK(memcmp(&c2.adc_fullname.key, &d, sizeof d) == 0);
+		CHECK(c2.adc_fullname.window == 1234);
+		free(c2.adc_fullname.name);
+
+		memset(&c, 0, sizeof c);
+		memset(&c2, 0, sizeof c2);
+		c.adc_namekind = ADN_NICKNAME;
+		c.adc_nickname = 0xdeadbeefu;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_authdes_cred(&x, &c));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_authdes_cred(&x, &c2));
+		CHECK(c2.adc_namekind == ADN_NICKNAME &&
+		      c2.adc_nickname == 0xdeadbeefu);
+	}
+
+	/* xdr_authdes_verf */
+	{
+		struct authdes_verf v, v2;
+
+		memset(&v, 0, sizeof v);
+		memset(&v2, 0, sizeof v2);
+		memcpy(v.adv_time_u.adv_xtime.c, "12345678", 8);
+		v.adv_int_u = 77;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_authdes_verf(&x, &v));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_authdes_verf(&x, &v2));
+		CHECK(memcmp(v2.adv_time_u.adv_xtime.c, "12345678", 8) == 0);
+		CHECK(v2.adv_int_u == 77);
+	}
+
+	/* xdr_keystatus */
+	{
+		keystatus s = KEY_UNKNOWN, s2 = KEY_SUCCESS;
+
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_keystatus(&x, &s));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_keystatus(&x, &s2));
+		CHECK(s2 == KEY_UNKNOWN);
+	}
+
+	/* xdr_keybuf: exactly HEXKEYBYTES of opaque data */
+	{
+		keybuf kb, kb2;
+		int i;
+
+		for (i = 0; i < HEXKEYBYTES; i++)
+			kb[i] = (char)('a' + (i % 26));
+		memset(kb2, 0, sizeof kb2);
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_keybuf(&x, kb));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_keybuf(&x, kb2));
+		CHECK(memcmp(kb, kb2, HEXKEYBYTES) == 0);
+	}
+
+	/* xdr_netnamestr */
+	{
+		netnamestr nm = (char *)"user@domain", nm2 = NULL;
+
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_netnamestr(&x, &nm));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_netnamestr(&x, &nm2));
+		CHECK(nm2 != NULL && strcmp(nm2, nm) == 0);
+		free(nm2);
+	}
+
+	/* xdr_cryptkeyarg */
+	{
+		struct cryptkeyarg a, a2;
+
+		memset(&a2, 0, sizeof a2);
+		a.remotename = (char *)"user@host";
+		a.deskey = d;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_cryptkeyarg(&x, &a));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_cryptkeyarg(&x, &a2));
+		CHECK(a2.remotename != NULL &&
+		      strcmp(a2.remotename, a.remotename) == 0);
+		CHECK(memcmp(&a2.deskey, &d, sizeof d) == 0);
+		free(a2.remotename);
+	}
+
+	/* xdr_cryptkeyarg2 */
+	{
+		struct cryptkeyarg2 a, a2;
+
+		memset(&a2, 0, sizeof a2);
+		a.remotename = (char *)"user@host";
+		a.remotekey.n_len = 4;
+		a.remotekey.n_bytes = (char *)"keys";
+		a.deskey = d;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_cryptkeyarg2(&x, &a));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_cryptkeyarg2(&x, &a2));
+		CHECK(a2.remotename != NULL &&
+		      strcmp(a2.remotename, a.remotename) == 0);
+		CHECK(a2.remotekey.n_len == 4 &&
+		      memcmp(a2.remotekey.n_bytes, "keys", 4) == 0);
+		CHECK(memcmp(&a2.deskey, &d, sizeof d) == 0);
+		free(a2.remotename);
+		free(a2.remotekey.n_bytes);
+	}
+
+	/* xdr_cryptkeyres: success carries a key, failure does not */
+	{
+		struct cryptkeyres r, r2;
+
+		memset(&r, 0, sizeof r);
+		memset(&r2, 0, sizeof r2);
+		r.status = KEY_SUCCESS;
+		r.cryptkeyres_u.deskey = d;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_cryptkeyres(&x, &r));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_cryptkeyres(&x, &r2));
+		CHECK(r2.status == KEY_SUCCESS);
+		CHECK(memcmp(&r2.cryptkeyres_u.deskey, &d, sizeof d) == 0);
+
+		memset(&r, 0, sizeof r);
+		memset(&r2, 0, sizeof r2);
+		r.status = KEY_NOSECRET;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_cryptkeyres(&x, &r));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_cryptkeyres(&x, &r2));
+		CHECK(r2.status == KEY_NOSECRET);
+	}
+
+	/* xdr_unixcred: counted gid array */
+	{
+		u_int gids[3] = { 10, 20, 30 };
+		struct unixcred u, u2;
+
+		memset(&u, 0, sizeof u);
+		memset(&u2, 0, sizeof u2);
+		u.uid = 1000;
+		u.gid = 1001;
+		u.gids.gids_len = 3;
+		u.gids.gids_val = gids;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_unixcred(&x, &u));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_unixcred(&x, &u2));
+		CHECK(u2.uid == 1000 && u2.gid == 1001);
+		CHECK(u2.gids.gids_len == 3 && u2.gids.gids_val != NULL);
+		if (u2.gids.gids_val != NULL) {
+			CHECK(u2.gids.gids_val[0] == 10 &&
+			      u2.gids.gids_val[1] == 20 &&
+			      u2.gids.gids_val[2] == 30);
+			free(u2.gids.gids_val);
+		}
+	}
+
+	/* xdr_getcredres: success wraps a unixcred */
+	{
+		u_int gids[2] = { 5, 6 };
+		struct getcredres g, g2;
+
+		memset(&g, 0, sizeof g);
+		memset(&g2, 0, sizeof g2);
+		g.status = KEY_SUCCESS;
+		g.getcredres_u.cred.uid = 42;
+		g.getcredres_u.cred.gid = 43;
+		g.getcredres_u.cred.gids.gids_len = 2;
+		g.getcredres_u.cred.gids.gids_val = gids;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_getcredres(&x, &g));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_getcredres(&x, &g2));
+		CHECK(g2.status == KEY_SUCCESS);
+		CHECK(g2.getcredres_u.cred.uid == 42 &&
+		      g2.getcredres_u.cred.gid == 43);
+		CHECK(g2.getcredres_u.cred.gids.gids_len == 2);
+		free(g2.getcredres_u.cred.gids.gids_val);
+
+		memset(&g, 0, sizeof g);
+		memset(&g2, 0, sizeof g2);
+		g.status = KEY_SYSTEMERR;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_getcredres(&x, &g));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_getcredres(&x, &g2));
+		CHECK(g2.status == KEY_SYSTEMERR);
+	}
+
+	/* xdr_key_netstarg / xdr_key_netstres */
+	{
+		struct key_netstarg k, k2;
+		struct key_netstres n, n2;
+		int i;
+
+		memset(&k, 0, sizeof k);
+		memset(&k2, 0, sizeof k2);
+		for (i = 0; i < HEXKEYBYTES; i++) {
+			k.st_priv_key[i] = (char)('0' + (i % 10));
+			k.st_pub_key[i] = (char)('a' + (i % 26));
+		}
+		k.st_netname = (char *)"netname@dom";
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_key_netstarg(&x, &k));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_key_netstarg(&x, &k2));
+		CHECK(memcmp(k.st_priv_key, k2.st_priv_key, HEXKEYBYTES) == 0);
+		CHECK(memcmp(k.st_pub_key, k2.st_pub_key, HEXKEYBYTES) == 0);
+		CHECK(k2.st_netname != NULL &&
+		      strcmp(k2.st_netname, k.st_netname) == 0);
+		free(k2.st_netname);
+
+		memset(&n, 0, sizeof n);
+		memset(&n2, 0, sizeof n2);
+		n.status = KEY_SUCCESS;
+		for (i = 0; i < HEXKEYBYTES; i++) {
+			n.key_netstres_u.knet.st_priv_key[i] = (char)i;
+			n.key_netstres_u.knet.st_pub_key[i] = (char)(i + 1);
+		}
+		n.key_netstres_u.knet.st_netname = (char *)"net@dom";
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_key_netstres(&x, &n));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_key_netstres(&x, &n2));
+		CHECK(n2.status == KEY_SUCCESS);
+		CHECK(memcmp(n.key_netstres_u.knet.st_priv_key,
+			     n2.key_netstres_u.knet.st_priv_key,
+			     HEXKEYBYTES) == 0);
+		CHECK(n2.key_netstres_u.knet.st_netname != NULL &&
+		      strcmp(n2.key_netstres_u.knet.st_netname, "net@dom") == 0);
+		free(n2.key_netstres_u.knet.st_netname);
+
+		memset(&n, 0, sizeof n);
+		memset(&n2, 0, sizeof n2);
+		n.status = KEY_UNKNOWN;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_key_netstres(&x, &n));
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_key_netstres(&x, &n2));
+		CHECK(n2.status == KEY_UNKNOWN);
+	}
+
+	/* xdr_rmtcall_args: argument length is patched in after encoding */
+	{
+		struct rmtcallargs a, a2;
+		int arg = 0x12345678, out = 0;
+
+		memset(&a, 0, sizeof a);
+		memset(&a2, 0, sizeof a2);
+		a.prog = 100000;
+		a.vers = 2;
+		a.proc = 5;
+		a.args_ptr = (caddr_t)&arg;
+		a.xdr_args = (xdrproc_t)p_xdr_int;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_rmtcall_args(&x, &a));
+		CHECK(a.arglen == 4);
+		a2.args_ptr = (caddr_t)&out;
+		a2.xdr_args = (xdrproc_t)p_xdr_int;
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_rmtcall_args(&x, &a2));
+		CHECK(a2.prog == 100000 && a2.vers == 2 && a2.proc == 5);
+		CHECK(out == arg);
+	}
+
+	/* xdr_rmtcallres */
+	{
+		struct rmtcallres r, r2;
+		u_long port = 4321, port2 = 0;
+		int res = 999, res2 = 0;
+
+		memset(&r, 0, sizeof r);
+		memset(&r2, 0, sizeof r2);
+		r.port_ptr = &port;
+		r.results_ptr = (caddr_t)&res;
+		r.xdr_results = (xdrproc_t)p_xdr_int;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_rmtcallres(&x, &r));
+		r2.port_ptr = &port2;
+		r2.results_ptr = (caddr_t)&res2;
+		r2.xdr_results = (xdrproc_t)p_xdr_int;
+		mem_create(&x, buf, (u_int)used(&x, buf), XDR_DECODE);
+		CHECK(p_xdr_rmtcallres(&x, &r2));
+		CHECK(port2 == 4321);
+		CHECK(res2 == 999);
+	}
+
+	/* Truncated decodes must fail rather than read past the buffer. */
+	{
+		struct pmap p = { 1, 2, 3, 4 }, q;
+		keystatus s = KEY_SUCCESS, s2;
+		keybuf kb2;
+
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_pmap(&x, &p));
+		memset(&q, 0, sizeof q);
+		mem_create(&x, buf, (u_int)(used(&x, buf) - 1), XDR_DECODE);
+		CHECK(!p_xdr_pmap(&x, &q));
+
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_keystatus(&x, &s));
+		mem_create(&x, buf, 2, XDR_DECODE);
+		CHECK(!p_xdr_keystatus(&x, &s2));
+
+		memset(kb2, 0, sizeof kb2);
+		{
+			keybuf kb;
+			int i;
+
+			for (i = 0; i < HEXKEYBYTES; i++)
+				kb[i] = (char)i;
+			mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+			CHECK(p_xdr_keybuf(&x, kb));
+		}
+		mem_create(&x, buf, HEXKEYBYTES - 1, XDR_DECODE);
+		CHECK(!p_xdr_keybuf(&x, kb2));
+	}
+}
+
 static void test_free(void)
 {
 	char *s = strdup("to-free");
@@ -1049,6 +1569,7 @@ int main(void)
 	test_netobj_and_auth();
 	test_rpc_messages();
 	test_authunix();
+	test_rpcsvc_xdr();
 	test_free();
 
 	if (failures != 0) {

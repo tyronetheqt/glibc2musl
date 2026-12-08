@@ -82,6 +82,11 @@ struct opaque_auth {
 	unsigned int oa_length;
 };
 
+struct netobj {
+	unsigned int n_len;
+	char *n_bytes;
+};
+
 typedef struct AUTH AUTH;
 struct AUTH {
 	struct opaque_auth ah_cred;
@@ -102,6 +107,67 @@ struct svcxprt_head {
 	int xp_sock;
 	unsigned short xp_port;
 };
+
+/* Call-message prefix with the same offsets as glibc's struct rpc_msg. */
+struct rpc_msg_min {
+	unsigned long rm_xid;
+	int rm_direction;
+	int rm_pad;
+	unsigned long cb_rpcvers;
+	unsigned long cb_prog;
+	unsigned long cb_vers;
+	unsigned long cb_proc;
+	struct opaque_auth cb_cred;
+	struct opaque_auth cb_verf;
+};
+
+/* struct svc_req as laid out by glibc on x86-64. */
+struct svc_req_min {
+	unsigned long rq_prog;
+	unsigned long rq_vers;
+	unsigned long rq_proc;
+	struct opaque_auth rq_cred;
+	char *rq_clntcred;
+	void *rq_xprt;
+};
+
+struct rpc_err_min {
+	int re_status;
+	union {
+		int RE_errno;
+		int RE_why;
+		struct {
+			unsigned long low;
+			unsigned long high;
+		} RE_vers;
+		struct {
+			long s1;
+			long s2;
+		} RE_lb;
+	} ru;
+};
+
+struct rpc_createerr_min {
+	int cf_stat;
+	struct rpc_err_min cf_error;
+};
+
+struct svcauthdes_stats_min {
+	unsigned long ncachehits;
+	unsigned long ncachereplays;
+	unsigned long ncachemisses;
+};
+
+_Static_assert(offsetof(struct rpc_msg_min, cb_cred) == 48,
+	       "glibc rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg_min, cb_verf) == 72,
+	       "glibc rpc_msg layout");
+_Static_assert(offsetof(struct svc_req_min, rq_cred) == 24,
+	       "glibc svc_req layout");
+_Static_assert(offsetof(struct svc_req_min, rq_xprt) == 56,
+	       "glibc svc_req layout");
+_Static_assert(sizeof(struct rpc_createerr_min) == 32,
+	       "glibc rpc_createerr layout");
 
 _Static_assert(sizeof(struct opaque_auth) == 24, "glibc opaque_auth layout");
 _Static_assert(sizeof(AUTH) == 72, "glibc AUTH layout");
@@ -143,6 +209,24 @@ extern void g2m_test_svcerr_progvers(void *, unsigned long, unsigned long);
 extern void g2m_test_svcerr_systemerr(void *);
 extern void g2m_test_svcerr_weakauth(void *);
 extern void g2m_test_svcerr_auth(void *, int);
+extern int g2m_test__authenticate(void *, void *);
+extern int g2m_test_callrpc(const char *, unsigned long, unsigned long,
+			    unsigned long, xdrproc_t, const char *,
+			    xdrproc_t, char *);
+extern int g2m_test_svcudp_enablecache(void *, unsigned long);
+extern AUTH *g2m_test_authdes_create(const char *, unsigned int, void *,
+				     void *);
+extern AUTH *g2m_test_authdes_pk_create(const char *, void *, unsigned int,
+					void *, void *);
+extern int g2m_test_getpublickey(const char *, char *);
+extern int g2m_test_key_encryptsession_pk(char *, void *, void *);
+extern int g2m_test_key_decryptsession_pk(char *, void *, void *);
+extern void g2m_test_xdr_free(xdrproc_t, char *);
+extern struct rpc_createerr_min g2m_test_rpc_createerr;
+extern struct svcauthdes_stats_min g2m_test_svcauthdes_stats;
+extern void *g2m_test_key_encryptsession_pk_LOCAL;
+extern void *g2m_test_key_decryptsession_pk_LOCAL;
+extern void *g2m_test_key_gendes_LOCAL;
 
 __asm__(".symver g2m_test_clnt_create,clnt_create@GLIBC_2.2.5");
 __asm__(".symver g2m_test_xdr_void,xdr_void@GLIBC_2.2.5");
@@ -168,6 +252,20 @@ __asm__(".symver g2m_test_svcerr_progvers,svcerr_progvers@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svcerr_systemerr,svcerr_systemerr@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svcerr_weakauth,svcerr_weakauth@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svcerr_auth,svcerr_auth@GLIBC_2.2.5");
+__asm__(".symver g2m_test__authenticate,_authenticate@GLIBC_2.2.5");
+__asm__(".symver g2m_test_callrpc,callrpc@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcudp_enablecache,svcudp_enablecache@GLIBC_2.2.5");
+__asm__(".symver g2m_test_authdes_create,authdes_create@GLIBC_2.2.5");
+__asm__(".symver g2m_test_authdes_pk_create,authdes_pk_create@GLIBC_2.2.5");
+__asm__(".symver g2m_test_getpublickey,getpublickey@GLIBC_2.2.5");
+__asm__(".symver g2m_test_key_encryptsession_pk,key_encryptsession_pk@GLIBC_2.2.5");
+__asm__(".symver g2m_test_key_decryptsession_pk,key_decryptsession_pk@GLIBC_2.2.5");
+__asm__(".symver g2m_test_xdr_free,xdr_free@GLIBC_2.2.5");
+__asm__(".symver g2m_test_rpc_createerr,rpc_createerr@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcauthdes_stats,svcauthdes_stats@GLIBC_2.2.5");
+__asm__(".symver g2m_test_key_encryptsession_pk_LOCAL,__key_encryptsession_pk_LOCAL@GLIBC_2.2.5");
+__asm__(".symver g2m_test_key_decryptsession_pk_LOCAL,__key_decryptsession_pk_LOCAL@GLIBC_2.2.5");
+__asm__(".symver g2m_test_key_gendes_LOCAL,__key_gendes_LOCAL@GLIBC_2.2.5");
 
 #define clnt_create g2m_test_clnt_create
 #define xdr_void g2m_test_xdr_void
@@ -577,6 +675,42 @@ static void test_rpc(const char *proto, int proto_num)
 	server_stop(&s);
 }
 
+/*
+ * callrpc resolves the host, asks the binder for the UDP port and performs
+ * one call.  The same fixture server doubles as binder and service, so the
+ * PMAPPROC_DUMP call exercises the whole path over a real UDP socket.
+ */
+static void test_callrpc(void)
+{
+	struct server s;
+	struct pmaplist *list = NULL;
+	char portstr[16];
+	int stat;
+
+	if (server_start(&s, IPPROTO_UDP) != 0) {
+		CHECK(0);
+		return;
+	}
+	snprintf(portstr, sizeof portstr, "%u", (unsigned)s.port);
+	CHECK(setenv("G2M_RPCBIND_PORT", portstr, 1) == 0);
+
+	stat = g2m_test_callrpc("127.0.0.1", 100000UL, 2UL, 4UL,
+				(xdrproc_t)xdr_void, NULL,
+				(xdrproc_t)xdr_pmaplist, (char *)&list);
+	CHECK(stat == 0);
+	CHECK(list != NULL);
+	if (list != NULL) {
+		CHECK(list->pml_map.pm_prog == 100000UL);
+		CHECK(list->pml_map.pm_vers == 2UL);
+		CHECK(list->pml_next != NULL);
+		g2m_test_xdr_free((xdrproc_t)xdr_pmaplist, (char *)&list);
+		CHECK(list == NULL);
+	}
+
+	unsetenv("G2M_RPCBIND_PORT");
+	server_stop(&s);
+}
+
 static void test_unsupported(void)
 {
 	CLIENT *cl;
@@ -648,6 +782,130 @@ static void test_auth(void)
 	CHECK(get32(&p, end, &glen) == 0 && glen == 2);
 	CHECK(get32(&p, end, &v) == 0 && v == 10);
 	CHECK(get32(&p, end, &v) == 0 && v == 20);
+}
+
+/*
+ * _authenticate returns enum auth_stat, so AUTH_OK (0) is the accepted
+ * value.  A well-formed AUTH_UNIX credential is accepted, malformed ones
+ * and unsupported flavors are rejected.
+ */
+static void test_authenticate(void)
+{
+	struct rpc_msg_min msg;
+	struct svc_req_min req;
+	unsigned char cred[128];
+	unsigned char *o;
+
+	memset(&msg, 0, sizeof msg);
+	memset(&req, 0, sizeof req);
+	o = cred;
+	put32(&o, 0x11111111);	/* stamp */
+	put32(&o, 4);		/* machine name length */
+	memcpy(o, "host", 4);
+	o += 4;
+	put32(&o, 1000);		/* uid */
+	put32(&o, 1001);		/* gid */
+	put32(&o, 2);		/* gid count */
+	put32(&o, 10);
+	put32(&o, 20);
+	msg.cb_cred.oa_flavor = 1; /* AUTH_UNIX */
+	msg.cb_cred.oa_base = (char *)cred;
+	msg.cb_cred.oa_length = (unsigned int)(o - cred);
+	CHECK(g2m_test__authenticate(&req, &msg) == 0);
+	CHECK(req.rq_cred.oa_flavor == 1);
+
+	/* AUTH_NULL is always accepted. */
+	memset(&msg, 0, sizeof msg);
+	CHECK(g2m_test__authenticate(&req, &msg) == 0);
+
+	/* Machine name length beyond the 255 byte limit. */
+	o = cred;
+	put32(&o, 0);
+	put32(&o, 600);
+	put32(&o, 1000);
+	put32(&o, 1001);
+	put32(&o, 0);
+	msg.cb_cred.oa_flavor = 1;
+	msg.cb_cred.oa_base = (char *)cred;
+	msg.cb_cred.oa_length = (unsigned int)(o - cred);
+	CHECK(g2m_test__authenticate(&req, &msg) != 0);
+
+	/* Counted gid array claims more entries than the credential holds. */
+	o = cred;
+	put32(&o, 0);
+	put32(&o, 4);
+	memcpy(o, "host", 4);
+	o += 4;
+	put32(&o, 10);
+	put32(&o, 20);
+	put32(&o, 4);
+	msg.cb_cred.oa_length = (unsigned int)(o - cred);
+	CHECK(g2m_test__authenticate(&req, &msg) != 0);
+
+	/* Unsupported flavor. */
+	msg.cb_cred.oa_flavor = 99;
+	CHECK(g2m_test__authenticate(&req, &msg) != 0);
+}
+
+static void test_authdes_and_keys(void)
+{
+	AUTH *a;
+	char key[49];
+	union {
+		struct {
+			uint32_t high;
+			uint32_t low;
+		} key;
+		char c[8];
+	} d;
+	struct netobj n;
+
+	memset(&d, 0, sizeof d);
+	memcpy(d.c, "12345678", 8);
+	memset(&n, 0, sizeof n);
+	memset(key, 0, sizeof key);
+
+	g2m_test_rpc_createerr.cf_stat = 0;
+	errno = 0;
+	a = g2m_test_authdes_create("srv@dom", 300, NULL, &d);
+	CHECK(a == NULL);
+	CHECK(errno == ENOSYS);
+	CHECK(g2m_test_rpc_createerr.cf_stat == 7); /* RPC_AUTHERROR */
+
+	errno = 0;
+	a = g2m_test_authdes_pk_create("srv@dom", &n, 300, NULL, &d);
+	CHECK(a == NULL);
+	CHECK(errno == ENOSYS);
+
+	errno = 0;
+	CHECK(g2m_test_getpublickey("user@dom", key) == -1);
+	CHECK(errno == ENOSYS);
+
+	errno = 0;
+	CHECK(g2m_test_key_encryptsession_pk("user@dom", &n, &d) == -1);
+	CHECK(errno == ENOSYS);
+	errno = 0;
+	CHECK(g2m_test_key_decryptsession_pk("user@dom", &n, &d) == -1);
+	CHECK(errno == ENOSYS);
+
+	/* These are function pointer objects, not functions. */
+	CHECK(g2m_test_key_encryptsession_pk_LOCAL == NULL);
+	CHECK(g2m_test_key_decryptsession_pk_LOCAL == NULL);
+	CHECK(g2m_test_key_gendes_LOCAL == NULL);
+}
+
+static void test_svcudp_extra(void)
+{
+	void *xprt = svcudp_create(-1);
+
+	CHECK(xprt != NULL);
+	CHECK(g2m_test_svcudp_enablecache(xprt, 16) == 1);
+	CHECK(g2m_test_svcudp_enablecache(xprt, 0) == 0);
+	CHECK(g2m_test_svcudp_enablecache(NULL, 16) == 0);
+
+	CHECK(g2m_test_svcauthdes_stats.ncachehits == 0);
+	CHECK(g2m_test_svcauthdes_stats.ncachereplays == 0);
+	CHECK(g2m_test_svcauthdes_stats.ncachemisses == 0);
 }
 
 static void test_pmap_getport(void)
@@ -725,9 +983,13 @@ int main(void)
 	test_getrpc();
 	test_rpc("udp", IPPROTO_UDP);
 	test_rpc("tcp", IPPROTO_TCP);
+	test_callrpc();
 	test_unsupported();
 	test_error_strings();
 	test_auth();
+	test_authenticate();
+	test_authdes_and_keys();
+	test_svcudp_extra();
 	test_pmap_getport();
 	test_service();
 

@@ -1797,3 +1797,319 @@ G2M_EXPORT bool_t xdr_authunix_parms(XDR *xdrs,
 		return TRUE;
 	return FALSE;
 }
+
+/* ------------------------------------------------------------------ */
+/* Portmapper, DES-auth and keyserver XDR routines.                    */
+/*
+ * These mirror glibc's sunrpc XDR helpers for <rpc/pmap_prot.h>,
+ * <rpc/auth_des.h>, <rpc/key_prot.h> and <rpc/pmap_rmt.h>.  The struct
+ * layouts below are copied from those headers (they are the on-the-wire
+ * and ABI layouts, not private shim choices).
+ */
+
+#define MAXNETNAMELEN 255	/* <rpc/auth.h> */
+#define HEXKEYBYTES 48		/* <rpc/key_prot.h> */
+#define MAXGIDS 16		/* <rpc/key_prot.h> */
+
+/* <rpc/pmap_prot.h> */
+struct pmap {
+	u_long pm_prog;
+	u_long pm_vers;
+	u_long pm_prot;
+	u_long pm_port;
+};
+
+/* <rpc/auth_des.h> */
+enum authdes_namekind {
+	ADN_FULLNAME,
+	ADN_NICKNAME
+};
+
+struct rpc_timeval {
+	uint32_t tv_sec;
+	uint32_t tv_usec;
+};
+
+struct authdes_fullname {
+	char *name;
+	des_block key;
+	uint32_t window;
+};
+
+struct authdes_cred {
+	enum authdes_namekind adc_namekind;
+	struct authdes_fullname adc_fullname;
+	uint32_t adc_nickname;
+};
+
+struct authdes_verf {
+	union {
+		struct rpc_timeval adv_ctime;
+		des_block adv_xtime;
+	} adv_time_u;
+	uint32_t adv_int_u;
+};
+
+/* <rpc/key_prot.h> */
+enum keystatus {
+	KEY_SUCCESS = 0,
+	KEY_NOSECRET = 1,
+	KEY_UNKNOWN = 2,
+	KEY_SYSTEMERR = 3
+};
+typedef enum keystatus keystatus;
+typedef char keybuf[HEXKEYBYTES];
+typedef char *netnamestr;
+
+struct cryptkeyarg {
+	netnamestr remotename;
+	des_block deskey;
+};
+
+struct cryptkeyarg2 {
+	netnamestr remotename;
+	struct netobj remotekey;
+	des_block deskey;
+};
+
+struct cryptkeyres {
+	keystatus status;
+	union {
+		des_block deskey;
+	} cryptkeyres_u;
+};
+
+struct unixcred {
+	u_int uid;
+	u_int gid;
+	struct {
+		u_int gids_len;
+		u_int *gids_val;
+	} gids;
+};
+
+struct getcredres {
+	keystatus status;
+	union {
+		struct unixcred cred;
+	} getcredres_u;
+};
+
+struct key_netstarg {
+	keybuf st_priv_key;
+	keybuf st_pub_key;
+	netnamestr st_netname;
+};
+
+struct key_netstres {
+	keystatus status;
+	union {
+		struct key_netstarg knet;
+	} key_netstres_u;
+};
+
+/* <rpc/pmap_rmt.h> */
+struct rmtcallargs {
+	u_long prog, vers, proc, arglen;
+	caddr_t args_ptr;
+	xdrproc_t xdr_args;
+};
+
+struct rmtcallres {
+	u_long *port_ptr;
+	u_long resultslen;
+	caddr_t results_ptr;
+	xdrproc_t xdr_results;
+};
+
+_Static_assert(sizeof(struct pmap) == 32, "glibc x86-64 pmap layout");
+_Static_assert(sizeof(des_block) == 8, "glibc x86-64 des_block layout");
+
+G2M_EXPORT bool_t xdr_pmap(XDR *xdrs, struct pmap *regs)
+{
+	if (xdr_u_long(xdrs, &regs->pm_prog)
+	    && xdr_u_long(xdrs, &regs->pm_vers)
+	    && xdr_u_long(xdrs, &regs->pm_prot))
+		return xdr_u_long(xdrs, &regs->pm_port);
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_authdes_cred(XDR *xdrs, struct authdes_cred *cred)
+{
+	if (!xdr_enum(xdrs, (enum_t *)&cred->adc_namekind))
+		return FALSE;
+	switch (cred->adc_namekind) {
+	case ADN_FULLNAME:
+		if (!xdr_string(xdrs, &cred->adc_fullname.name,
+				MAXNETNAMELEN))
+			return FALSE;
+		if (!xdr_opaque(xdrs, (caddr_t)&cred->adc_fullname.key,
+				(u_int)sizeof(des_block)))
+			return FALSE;
+		if (!xdr_opaque(xdrs, (caddr_t)&cred->adc_fullname.window,
+				(u_int)sizeof(cred->adc_fullname.window)))
+			return FALSE;
+		return TRUE;
+	case ADN_NICKNAME:
+		if (!xdr_opaque(xdrs, (caddr_t)&cred->adc_nickname,
+				(u_int)sizeof(cred->adc_nickname)))
+			return FALSE;
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+G2M_EXPORT bool_t xdr_authdes_verf(XDR *xdrs, struct authdes_verf *verf)
+{
+	if (!xdr_opaque(xdrs, (caddr_t)&verf->adv_time_u.adv_xtime,
+			(u_int)sizeof(des_block)))
+		return FALSE;
+	if (!xdr_opaque(xdrs, (caddr_t)&verf->adv_int_u,
+			(u_int)sizeof(verf->adv_int_u)))
+		return FALSE;
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_keystatus(XDR *xdrs, keystatus *objp)
+{
+	return xdr_enum(xdrs, (enum_t *)objp);
+}
+
+G2M_EXPORT bool_t xdr_keybuf(XDR *xdrs, keybuf objp)
+{
+	return xdr_opaque(xdrs, objp, HEXKEYBYTES);
+}
+
+G2M_EXPORT bool_t xdr_netnamestr(XDR *xdrs, netnamestr *objp)
+{
+	return xdr_string(xdrs, objp, MAXNETNAMELEN);
+}
+
+G2M_EXPORT bool_t xdr_cryptkeyarg(XDR *xdrs, struct cryptkeyarg *objp)
+{
+	if (!xdr_netnamestr(xdrs, &objp->remotename))
+		return FALSE;
+	if (!xdr_des_block(xdrs, &objp->deskey))
+		return FALSE;
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_cryptkeyarg2(XDR *xdrs, struct cryptkeyarg2 *objp)
+{
+	if (!xdr_netnamestr(xdrs, &objp->remotename))
+		return FALSE;
+	if (!xdr_netobj(xdrs, &objp->remotekey))
+		return FALSE;
+	if (!xdr_des_block(xdrs, &objp->deskey))
+		return FALSE;
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_cryptkeyres(XDR *xdrs, struct cryptkeyres *objp)
+{
+	if (!xdr_keystatus(xdrs, &objp->status))
+		return FALSE;
+	switch (objp->status) {
+	case KEY_SUCCESS:
+		if (!xdr_des_block(xdrs, &objp->cryptkeyres_u.deskey))
+			return FALSE;
+		break;
+	default:
+		break;
+	}
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_unixcred(XDR *xdrs, struct unixcred *objp)
+{
+	if (!xdr_u_int(xdrs, &objp->uid))
+		return FALSE;
+	if (!xdr_u_int(xdrs, &objp->gid))
+		return FALSE;
+	if (!xdr_array(xdrs, (caddr_t *)&objp->gids.gids_val,
+		       &objp->gids.gids_len, MAXGIDS,
+		       (u_int)sizeof(u_int), (xdrproc_t)xdr_u_int))
+		return FALSE;
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_getcredres(XDR *xdrs, struct getcredres *objp)
+{
+	if (!xdr_keystatus(xdrs, &objp->status))
+		return FALSE;
+	switch (objp->status) {
+	case KEY_SUCCESS:
+		if (!xdr_unixcred(xdrs, &objp->getcredres_u.cred))
+			return FALSE;
+		break;
+	default:
+		break;
+	}
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_key_netstarg(XDR *xdrs, struct key_netstarg *objp)
+{
+	if (!xdr_keybuf(xdrs, objp->st_priv_key))
+		return FALSE;
+	if (!xdr_keybuf(xdrs, objp->st_pub_key))
+		return FALSE;
+	if (!xdr_netnamestr(xdrs, &objp->st_netname))
+		return FALSE;
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_key_netstres(XDR *xdrs, struct key_netstres *objp)
+{
+	if (!xdr_keystatus(xdrs, &objp->status))
+		return FALSE;
+	switch (objp->status) {
+	case KEY_SUCCESS:
+		if (!xdr_key_netstarg(xdrs, &objp->key_netstres_u.knet))
+			return FALSE;
+		break;
+	default:
+		break;
+	}
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_rmtcall_args(XDR *xdrs, struct rmtcallargs *cap)
+{
+	u_int lenposition, argposition, position;
+
+	if (xdr_u_long(xdrs, &cap->prog)
+	    && xdr_u_long(xdrs, &cap->vers)
+	    && xdr_u_long(xdrs, &cap->proc)) {
+		u_long dummy_arglen = 0;
+
+		lenposition = XDR_GETPOS(xdrs);
+		if (!xdr_u_long(xdrs, &dummy_arglen))
+			return FALSE;
+		argposition = XDR_GETPOS(xdrs);
+		if (!(*cap->xdr_args)(xdrs, cap->args_ptr))
+			return FALSE;
+		position = XDR_GETPOS(xdrs);
+		cap->arglen = (u_long)position - (u_long)argposition;
+		XDR_SETPOS(xdrs, lenposition);
+		if (!xdr_u_long(xdrs, &cap->arglen))
+			return FALSE;
+		XDR_SETPOS(xdrs, position);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_rmtcallres(XDR *xdrs, struct rmtcallres *crp)
+{
+	caddr_t port_ptr = (caddr_t)crp->port_ptr;
+
+	if (xdr_reference(xdrs, &port_ptr, (u_int)sizeof(u_long),
+			  (xdrproc_t)xdr_u_long)
+	    && xdr_u_long(xdrs, &crp->resultslen)) {
+		crp->port_ptr = (u_long *)port_ptr;
+		return (*crp->xdr_results)(xdrs, crp->results_ptr);
+	}
+	return FALSE;
+}

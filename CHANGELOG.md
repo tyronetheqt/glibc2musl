@@ -22,7 +22,16 @@ and this project adheres to
   time without linking against it.
 - Expanded `_Float128` string, classification, math and complex bridges, and
   an iconv/gconv compatibility surface.
-- New glibc-linked tests for each area; `make check` now runs 57 shim tests.
+- New glibc-linked tests for each area; `make check` now runs 65 shim tests.
+- Second expansion round: pthread internal lock entry points, NSS internal
+  dispatch and netgroup/ethers/shadow backends, netgroup iteration and
+  Secure RPC netname conversion, obsolete syscall/BSD APIs (`llseek`,
+  `getdirentries`, `pidfd_spawn`, `ntp_*`, `sysv_signal`, ...), glibc
+  buffer/dynarray/scratch-buffer helpers, remaining RPC/XDR/auth encoders,
+  more `_IO_*` entry points, legacy regex globals, `rcmd`/`rexec`/`rtime`
+  and IDNA/inet helpers. Most of the remaining glibc surface is now only
+  layout-coupled internals such as `_IO_*` FILE objects, `thread_db` and
+  loader/TLS state.
 
 ### Fixed
 
