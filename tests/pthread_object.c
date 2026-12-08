@@ -11,10 +11,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -383,6 +386,88 @@ static void test_cond_cancel(void)
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
 }
 
+/* ---- foreign thread pointer (raw clone with CLONE_SETTLS) ----------- */
+
+/*
+ * The zygote child can be a raw clone child whose thread pointer is a
+ * caller-supplied TLS area.  musl's cached self->tid is then stale even
+ * though the kernel tid is valid.  Simulate it by passing the parent's TLS
+ * to CLONE_SETTLS: the child's musl tid stays the parent's, while the kernel
+ * tid differs.  The glibc __owner mirror must record the kernel tid.
+ */
+struct foreign_tp_ctx {
+	int lock_rc;
+	int relock_rc;
+	int owner;
+	int kernel_tid;
+	int unlock_rc;
+	int unlock2_rc;
+};
+
+static int foreign_tp_child(void *arg)
+{
+	struct foreign_tp_ctx *c = arg;
+	int owner = -1;
+
+	c->lock_rc = pthread_mutex_lock(&recursive_static);
+	c->relock_rc = pthread_mutex_lock(&recursive_static);
+	memcpy(&owner, (char *)&recursive_static + 8, sizeof owner);
+	c->owner = owner;
+	c->kernel_tid = (int)syscall(SYS_gettid);
+	c->unlock_rc = pthread_mutex_unlock(&recursive_static);
+	c->unlock2_rc = pthread_mutex_unlock(&recursive_static);
+	return 0;
+}
+
+#define G2M_STACK_SIZE (128 * 1024)
+#define G2M_ARCH_GET_FS 0x1003
+
+static unsigned long get_fs(void)
+{
+	unsigned long v = 0;
+
+	if (syscall(SYS_arch_prctl, G2M_ARCH_GET_FS, &v) != 0)
+		return 0;
+	return v;
+}
+
+static void test_foreign_tp(void)
+{
+	note("test_foreign_tp");
+	struct foreign_tp_ctx c;
+	void *stack;
+	unsigned long tls = get_fs();
+	int parent_tid = (int)syscall(SYS_gettid);
+	pid_t pid;
+	int status;
+
+	CHECK(tls != 0);
+	if (!tls)
+		return;
+	stack = mmap(NULL, G2M_STACK_SIZE, PROT_READ | PROT_WRITE,
+		     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(stack != MAP_FAILED);
+	if (stack == MAP_FAILED)
+		return;
+	memset(&c, 0, sizeof c);
+	pid = clone(foreign_tp_child, (char *)stack + G2M_STACK_SIZE,
+		    CLONE_VM | CLONE_VFORK | CLONE_SETTLS | SIGCHLD,
+		    &c, NULL, (void *)tls, NULL);
+	CHECK(pid > 0);
+	if (pid > 0)
+		CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(c.lock_rc == 0);
+	CHECK(c.relock_rc == 0);
+	/* The child really has a different kernel tid... */
+	CHECK(c.kernel_tid != parent_tid);
+	/* ...and that is what glibc's __owner must expose, not musl's
+	 * stale cached tid. */
+	CHECK(c.owner == c.kernel_tid);
+	CHECK(c.unlock_rc == 0);
+	CHECK(c.unlock2_rc == 0);
+	munmap(stack, G2M_STACK_SIZE);
+}
+
 /* ---- runtime initialization ----------------------------------------- */
 
 static void test_init_attr(void)
@@ -561,6 +646,7 @@ int main(void)
 	test_cond_recursive();
 	test_cond_normal();
 	test_cond_cancel();
+	test_foreign_tp();
 	test_init_attr();
 	test_adaptive();
 	test_destroy();

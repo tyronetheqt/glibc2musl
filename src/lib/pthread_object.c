@@ -54,6 +54,80 @@
 #define PTHREAD_MUTEX_ADAPTIVE_NP 3
 #endif
 
+/* ---- G2M_DEBUG-gated tracing (diagnostic; off by default) ------------ */
+
+#define G2M_DEBUG_BUDGET 2000
+
+static int g2m_debug_state;   /* 0 unknown, 1 off, 2 on */
+static int g2m_debug_lines;
+
+static int g2m_debug_enabled(void)
+{
+	int s = __atomic_load_n(&g2m_debug_state, __ATOMIC_ACQUIRE);
+
+	if (!s) {
+		s = getenv("G2M_DEBUG") ? 2 : 1;
+		__atomic_store_n(&g2m_debug_state, s, __ATOMIC_RELEASE);
+	}
+	return s == 2;
+}
+
+static int g2m_debug_take(void)
+{
+	int left;
+
+	left = __atomic_fetch_add(&g2m_debug_lines, 1, __ATOMIC_RELAXED);
+	if (left >= G2M_DEBUG_BUDGET)
+		return 0;
+	if (left == G2M_DEBUG_BUDGET - 1)
+		(void)!write(2, "PO trace budget exhausted\n", 26);
+	return 1;
+}
+
+static void g2m_dbg_s(const char *s)
+{
+	size_t n = strlen(s);
+
+	while (n) {
+		ssize_t w = write(2, s, n);
+
+		if (w <= 0)
+			return;
+		s += w;
+		n -= (size_t)w;
+	}
+}
+
+static void g2m_dbg_x(uintptr_t v)
+{
+	static const char digits[] = "0123456789abcdef";
+	char buf[2 + 2 * sizeof v];
+	char *p = buf + sizeof buf;
+
+	do {
+		*--p = digits[v & 0xf];
+		v >>= 4;
+	} while (v);
+	*--p = 'x';
+	*--p = '0';
+	write(2, p, (size_t)(buf + sizeof buf - p));
+}
+
+static void g2m_dbg_d(long v)
+{
+	char buf[24];
+	char *p = buf + sizeof buf;
+	unsigned long u = v < 0 ? -(unsigned long)v : (unsigned long)v;
+
+	do {
+		*--p = (char)('0' + u % 10);
+		u /= 10;
+	} while (u);
+	if (v < 0)
+		*--p = '-';
+	write(2, p, (size_t)(buf + sizeof buf - p));
+}
+
 /* ---- caller ABI identification --------------------------------------- */
 
 /*
@@ -471,6 +545,13 @@ static struct g2m_mutex_slot *g2m_slot_insert(struct g2m_real_pthread *r,
 	}
 	if (n == G2M_MUTEX_SLOTS || g2m_mutex_slots[i].address != 0) {
 		if (tombstone == SIZE_MAX) {
+			if (g2m_debug_enabled() && g2m_debug_take()) {
+				g2m_dbg_s("PO registry FULL addr=");
+				g2m_dbg_x(address);
+				g2m_dbg_s(" slots=");
+				g2m_dbg_d(G2M_MUTEX_SLOTS);
+				g2m_dbg_s("\n");
+			}
 			*errp = ENOMEM;
 			return NULL;
 		}
@@ -499,6 +580,15 @@ static struct g2m_mutex_slot *g2m_slot_insert(struct g2m_real_pthread *r,
 	slot->kind = (unsigned char)kind;
 	slot->robust = (unsigned char)robust;
 	__atomic_store_n(&slot->address, address, __ATOMIC_RELEASE);
+	if (g2m_debug_enabled() && g2m_debug_take()) {
+		g2m_dbg_s("PO insert addr=");
+		g2m_dbg_x(address);
+		g2m_dbg_s(" kind=");
+		g2m_dbg_d(kind);
+		g2m_dbg_s(" robust=");
+		g2m_dbg_d(robust);
+		g2m_dbg_s("\n");
+	}
 	return slot;
 }
 
@@ -615,9 +705,27 @@ static int g2m_shadow_busy(const pthread_mutex_t *m)
  * that field.  __kind is never touched, so lazy kind detection stays valid.
  */
 
+/*
+ * The kernel tid via a bare syscall instruction.  This must not go through
+ * musl's syscall()/__pthread_self(): a zygote child created by raw clone
+ * with CLONE_SETTLS runs on a caller-supplied (glibc) thread pointer, so
+ * musl's cached self->tid is stale or garbage even though the kernel tid is
+ * well defined.  glibc's __owner must record the kernel tid.
+ */
+static int g2m_kernel_gettid(void)
+{
+	long r;
+
+	__asm__ __volatile__("syscall"
+			     : "=a"(r)
+			     : "a"((long)SYS_gettid)
+			     : "rcx", "r11", "memory");
+	return (int)r;
+}
+
 static void g2m_mirror_owner(pthread_mutex_t *m, int owned)
 {
-	int tid = owned ? (int)syscall(SYS_gettid) : 0;
+	int tid = owned ? g2m_kernel_gettid() : 0;
 
 	memcpy((char *)m + 8, &tid, sizeof tid);
 }
@@ -712,6 +820,33 @@ static int g2m_drop_shadow(pthread_mutex_t *m)
 	return e;
 }
 
+/* Trace a glibc caller locking a statically initialized recursive mutex. */
+static void g2m_debug_recursive_lock(pthread_mutex_t *m,
+				    struct g2m_mutex_slot *slot, int rc)
+{
+	int kind, owner;
+
+	if (!g2m_debug_enabled() || !g2m_debug_take())
+		return;
+	memcpy(&kind, (char *)m + 16, sizeof kind);
+	if ((kind & 3) != PTHREAD_MUTEX_RECURSIVE)
+		return;
+	memcpy(&owner, (char *)m + 8, sizeof owner);
+	g2m_dbg_s("PO recursive lock m=");
+	g2m_dbg_x((uintptr_t)m);
+	g2m_dbg_s(" shadow=");
+	g2m_dbg_s(slot ? "yes" : "no");
+	g2m_dbg_s(" owner=");
+	g2m_dbg_d(owner);
+	g2m_dbg_s(" gettid=");
+	g2m_dbg_d(g2m_kernel_gettid());
+	g2m_dbg_s(" rc=");
+	g2m_dbg_d(rc);
+	g2m_dbg_s(" kind=");
+	g2m_dbg_d(kind);
+	g2m_dbg_s("\n");
+}
+
 /* ---- mutex entry points ---------------------------------------------- */
 
 G2M_EXPORT int pthread_mutex_init(pthread_mutex_t *m,
@@ -784,13 +919,18 @@ G2M_EXPORT int pthread_mutex_lock(pthread_mutex_t *m)
 	if (!G2M_CALLER_IS_GLIBC())
 		return r->mutex_lock(m);
 	slot = g2m_slot_for(m, &err, &forward);
-	if (!slot)
-		return forward ? r->mutex_lock(m) : err;
+	if (!slot) {
+		int ret = forward ? r->mutex_lock(m) : err;
+
+		g2m_debug_recursive_lock(m, NULL, ret);
+		return ret;
+	}
 	{
 		int ret = r->mutex_lock(&slot->shadow);
 
 		if (ret == 0)
 			g2m_mirror_owner(m, 1);
+		g2m_debug_recursive_lock(m, slot, ret);
 		return ret;
 	}
 }
