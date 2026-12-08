@@ -53,7 +53,14 @@
 #include <string.h>
 #include <time.h>
 #include <wchar.h>
-#include <libintl.h>
+
+/*
+ * GNU gettext entry points.  They are provided by musl's libc, but the
+ * libintl.h header is not available in every development environment
+ * (for example Alpine's build-base), so declare the two used here.
+ */
+extern char *dcgettext(const char *, const char *, int);
+extern char *dgettext(const char *, const char *);
 
 /* ------------------------------------------------------------------ */
 /* Narrow integer conversions with a locale                            */

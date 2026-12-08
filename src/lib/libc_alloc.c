@@ -41,7 +41,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/netlink.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -52,6 +51,47 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+/*
+ * Netlink is a Linux kernel ABI and is stable, but the UAPI header is not
+ * part of a minimal musl development environment (for example Alpine's
+ * build-base).  Use <linux/netlink.h> when the toolchain has it and fall
+ * back to the ABI definitions this file needs otherwise.
+ */
+#if defined(__has_include)
+# if __has_include(<linux/netlink.h>)
+#  include <linux/netlink.h>
+#  define G2M_HAVE_LINUX_NETLINK_H 1
+# endif
+#endif
+#ifndef G2M_HAVE_LINUX_NETLINK_H
+struct sockaddr_nl {
+	sa_family_t nl_family;
+	unsigned short nl_pad;
+	uint32_t nl_pid;
+	uint32_t nl_groups;
+};
+struct nlmsghdr {
+	uint32_t nlmsg_len;
+	uint16_t nlmsg_type;
+	uint16_t nlmsg_flags;
+	uint32_t nlmsg_seq;
+	uint32_t nlmsg_pid;
+};
+struct nlmsgerr {
+	int error;
+	struct nlmsghdr msg;
+};
+# define NLMSG_ERROR 2
+# define NLMSG_ALIGNTO 4U
+# define NLMSG_ALIGN(len) \
+	(((len) + NLMSG_ALIGNTO - 1) & ~(NLMSG_ALIGNTO - 1))
+# define NLMSG_HDRLEN ((int)NLMSG_ALIGN(sizeof(struct nlmsghdr)))
+# define NLMSG_DATA(nlh) ((void *)((char *)(nlh) + NLMSG_HDRLEN))
+#endif
+_Static_assert(sizeof(struct nlmsghdr) == 16,
+	       "netlink header ABI");
+_Static_assert(sizeof(struct nlmsgerr) == 20, "netlink error ABI");
 
 /* ------------------------------------------------------------------ */
 /* local helpers                                                      */
