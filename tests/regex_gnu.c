@@ -2,10 +2,14 @@
    registers and fastmap.  Expected values follow glibc semantics.  */
 
 #define _GNU_SOURCE
+#define _REGEX_RE_COMP 1
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Not declared by the installed <regex.h>; glibc exports it as data.  */
+extern int re_max_failures;
 
 static int failures;
 
@@ -216,6 +220,113 @@ int main(void)
 		check_int("embedded NUL fails closed",
 			  (int)re_search(&buf, "a\0b", 3, 0, 3, NULL), -2);
 		regfree((regex_t *)&buf);
+	}
+
+	/* re_syntax_options is the global object re_set_syntax updates.  */
+	{
+		reg_syntax_t old;
+
+		re_set_syntax(RE_SYNTAX_EMACS);
+		check_int("re_syntax_options set",
+			  (int)re_syntax_options, (int)RE_SYNTAX_EMACS);
+		old = re_set_syntax(RE_SYNTAX_POSIX_EXTENDED);
+		check_int("re_set_syntax returns previous",
+			  (int)old, (int)RE_SYNTAX_EMACS);
+		check_int("re_syntax_options changed",
+			  (int)re_syntax_options,
+			  (int)RE_SYNTAX_POSIX_EXTENDED);
+	}
+
+	/* 4.2 BSD re_comp/re_exec compatibility entry points.  */
+	check_true("re_comp simple", re_comp("a+b") == NULL);
+	check_int("re_exec match", re_exec("xxaaab"), 1);
+	check_int("re_exec no match", re_exec("xxaac"), 0);
+	check_true("re_comp NULL keeps pattern", re_comp(NULL) == NULL);
+	check_int("re_exec after re_comp NULL", re_exec("aaab"), 1);
+	check_true("re_comp invalid", re_comp("(") != NULL);
+	check_int("re_exec after invalid compile", re_exec("("), -1);
+
+	/* Two-string matching across a split subject.  */
+	re_set_syntax(RE_SYNTAX_POSIX_EXTENDED);
+	memset(&buf, 0, sizeof buf);
+	err = re_compile_pattern("cd", strlen("cd"), &buf);
+	check_true("compile match_2", err == NULL);
+	if (err == NULL) {
+		check_int("re_match_2 across split",
+			  (int)re_match_2(&buf, "abc", 3, "def", 3, 2, NULL, 6),
+			  2);
+		check_int("re_match_2 wrong position",
+			  (int)re_match_2(&buf, "abc", 3, "def", 3, 0, NULL, 6),
+			  -1);
+		check_int("re_match_2 stop before match",
+			  (int)re_match_2(&buf, "abc", 3, "def", 3, 2, NULL, 3),
+			  -1);
+		regfree((regex_t *)&buf);
+	}
+
+	/* Two-string searching, range/stop limits and registers.  */
+	memset(&buf, 0, sizeof buf);
+	memset(&regs, 0, sizeof regs);
+	err = re_compile_pattern("(bc)(de)", strlen("(bc)(de)"), &buf);
+	check_true("compile search_2", err == NULL);
+	if (err == NULL) {
+		check_int("re_search_2 across boundary",
+			  (int)re_search_2(&buf, "abc", 3, "def", 3, 0, 6,
+					   NULL, 6),
+			  1);
+		check_int("re_search_2 range too short",
+			  (int)re_search_2(&buf, "abc", 3, "def", 3, 0, 0,
+					   NULL, 6),
+			  -1);
+		check_int("re_search_2 range reaches match",
+			  (int)re_search_2(&buf, "abc", 3, "def", 3, 0, 1,
+					   NULL, 6),
+			  1);
+		check_int("re_search_2 stop too small",
+			  (int)re_search_2(&buf, "abc", 3, "def", 3, 0, 6,
+					   NULL, 3),
+			  -1);
+
+		pos = re_search_2(&buf, "abc", 3, "def", 3, 0, 6, &regs, 6);
+		check_int("re_search_2 regs position", (int)pos, 1);
+		if (regs.start && regs.end) {
+			check_match("search_2 regs[1]", regs.start[1],
+				    regs.end[1], 1, 3);
+			check_match("search_2 regs[2]", regs.start[2],
+				    regs.end[2], 3, 5);
+		}
+		free(regs.start);
+		free(regs.end);
+
+		/* re_set_registers with NULL arrays allocates them.  */
+		memset(&regs, 0, sizeof regs);
+		re_set_registers(&buf, &regs, 4, NULL, NULL);
+		check_true("re_set_registers allocates",
+			   regs.num_regs == 4 && regs.start != NULL &&
+			   regs.end != NULL);
+		pos = re_search_2(&buf, "abc", 3, "def", 3, 0, 6, &regs, 6);
+		check_int("allocated regs search", (int)pos, 1);
+		if (regs.start && regs.end) {
+			check_match("allocated regs[0]", regs.start[0],
+				    regs.end[0], 1, 5);
+			check_match("allocated regs[1]", regs.start[1],
+				    regs.end[1], 1, 3);
+			check_match("allocated regs[2]", regs.start[2],
+				    regs.end[2], 3, 5);
+		}
+		free(regs.start);
+		free(regs.end);
+		regfree((regex_t *)&buf);
+	}
+
+	/* Legacy int object remains writable.  */
+	{
+		int saved = re_max_failures;
+
+		check_true("re_max_failures default", re_max_failures > 0);
+		re_max_failures = 12345;
+		check_int("re_max_failures writable", re_max_failures, 12345);
+		re_max_failures = saved;
 	}
 
 	/* regfree on an untouched buffer must not reach musl with garbage.  */

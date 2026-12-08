@@ -86,7 +86,7 @@ A Type 2 AppImage can run through the shim without a glibc runtime:
 
 `make check` runs the native selftests, install and clean checks, the libmvec
 test, and the glibc-linked shim tests when a glibc fixture is available. At
-the time of writing: 23 glibc-linked shim tests and 4 native runs from 3
+the time of writing: 57 glibc-linked shim tests and 4 native runs from 3
 sources.
 
 ```sh
@@ -138,9 +138,11 @@ uncommitted files are not included.
 - `_Float128` math bridges through x87 `long double`: at most long-double
   precision, not correctly rounded binary128. `jnf128`/`ynf128` are weaker,
   and NaN payloads are not preserved.
-- The regex bridge has no GNU `re_*` API. `REG_STARTEND` over a range that
+- The regex bridge supplies the POSIX API and a best-effort GNU `re_*` API
+  on top of musl's engine. `REG_STARTEND` over a range that
   contains or extends past a NUL returns `REG_BADPAT`; only x86-64 layouts
-  are supported.
+  are supported. GNU `re_match_2`/`re_search_2` truncate at `stop`, so an
+  anchor exactly at the boundary can differ from glibc.
 - `pthread_attr_setaffinity_np` returns `ENOTSUP` for a non-empty CPU set.
   The 16-byte atomic operations are lock-based, not lock-free.
 - The runtime replaces only the multiarch library directory and the ELF

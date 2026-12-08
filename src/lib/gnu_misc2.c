@@ -1249,12 +1249,14 @@ static size_t g2m_split_fields(char *line, char **fields, size_t max)
 	char *p = line;
 	size_t n = 0;
 
-	while (*p) {
+	if (max == 0)
+		return 0;
+	/* Keep one slot for the terminator: callers may pass &fields[k] to
+	 * helpers that expect a NULL-terminated list. */
+	while (*p && n + 1 < max) {
 		while (isspace((unsigned char)*p))
 			p++;
 		if (!*p || *p == '#')
-			break;
-		if (n == max)
 			break;
 		fields[n++] = p;
 		while (*p && !isspace((unsigned char)*p))
@@ -1262,6 +1264,7 @@ static size_t g2m_split_fields(char *line, char **fields, size_t max)
 		if (*p)
 			*p++ = 0;
 	}
+	fields[n] = NULL;
 	return n;
 }
 

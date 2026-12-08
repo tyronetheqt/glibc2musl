@@ -1,0 +1,1799 @@
+/*
+ * XDR (external data representation) primitives for the glibc2musl shim.
+ *
+ * musl ships no Sun RPC/XDR, so this file provides a self-contained XDR
+ * implementation (stream handles plus the generic type routines) with the
+ * same ABI and wire format as glibc's SunRPC.  rpc_compat.c already exports
+ * xdr_void and xdr_pmaplist; they are intentionally not defined here.
+ *
+ * Derived from the Sun RPC/XDR implementation in the GNU C Library
+ * (sunrpc/), which descends from Sun Microsystems' ONC RPC:
+ *
+ *   Copyright (c) 2010, Oracle America, Inc.
+ *     Original Sun RPC code, distributed under the 3-clause BSD license.
+ *
+ *   Copyright (C) 1998-2025 Free Software Foundation, Inc.
+ *     glibc-specific additions, distributed under the GNU Lesser General
+ *     Public License, version 2.1 or later.
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later AND BSD-3-Clause
+ *
+ * Modification note for glibc2musl: this is a modified, self-contained
+ * reimplementation.  glibc's internal plumbing (mem_alloc, __fxprintf,
+ * shlib-compat, libio, __lseek) has been replaced with plain ISO C library
+ * calls, the RPC/XDR structures are reproduced locally because musl has no
+ * RPC headers, and the record stream uses only the caller supplied
+ * read/write callbacks.  The wire format and public ABI are unchanged.
+ */
+#include "g2m.h"
+
+#include <arpa/inet.h>
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* glibc-compatible RPC/XDR types (musl has no RPC headers).           */
+
+typedef int bool_t;
+typedef int enum_t;
+typedef char *caddr_t;
+typedef unsigned char u_char;
+typedef unsigned short u_short;
+typedef unsigned int u_int;
+typedef unsigned long u_long;
+typedef long long quad_t;
+typedef unsigned long long u_quad_t;
+
+#ifndef TRUE
+#define TRUE 1
+#endif
+#ifndef FALSE
+#define FALSE 0
+#endif
+
+#define LASTUNSIGNED ((u_int)0 - 1)
+#define BYTES_PER_XDR_UNIT 4
+#define RNDUP(x) (((x) + BYTES_PER_XDR_UNIT - 1) & ~(BYTES_PER_XDR_UNIT - 1))
+
+enum xdr_op {
+	XDR_ENCODE = 0,
+	XDR_DECODE = 1,
+	XDR_FREE = 2
+};
+
+typedef struct XDR XDR;
+
+struct XDR {
+	enum xdr_op x_op;
+	struct xdr_ops {
+		bool_t (*x_getlong)(XDR *, long *);
+		bool_t (*x_putlong)(XDR *, const long *);
+		bool_t (*x_getbytes)(XDR *, char *, unsigned int);
+		bool_t (*x_putbytes)(XDR *, const char *, unsigned int);
+		unsigned int (*x_getpostn)(const XDR *);
+		bool_t (*x_setpostn)(XDR *, unsigned int);
+		int32_t *(*x_inline)(XDR *, unsigned int);
+		void (*x_destroy)(XDR *);
+		bool_t (*x_getint32)(XDR *, int32_t *);
+		bool_t (*x_putint32)(XDR *, const int32_t *);
+	} *x_ops;
+	char *x_public;
+	char *x_private;
+	char *x_base;
+	unsigned int x_handy;
+};
+
+typedef bool_t (*xdrproc_t)(XDR *, void *, ...);
+
+struct xdr_discrim {
+	int value;
+	xdrproc_t proc;
+};
+
+#define NULL_xdrproc_t ((xdrproc_t)0)
+
+#define XDR_GETLONG(xdrs, lp) \
+	((*(xdrs)->x_ops->x_getlong)((xdrs), (lp)))
+#define XDR_PUTLONG(xdrs, lp) \
+	((*(xdrs)->x_ops->x_putlong)((xdrs), (lp)))
+#define XDR_GETBYTES(xdrs, addr, len) \
+	((*(xdrs)->x_ops->x_getbytes)((xdrs), (addr), (len)))
+#define XDR_PUTBYTES(xdrs, addr, len) \
+	((*(xdrs)->x_ops->x_putbytes)((xdrs), (addr), (len)))
+#define XDR_GETPOS(xdrs) \
+	((*(xdrs)->x_ops->x_getpostn)((xdrs)))
+#define XDR_SETPOS(xdrs, pos) \
+	((*(xdrs)->x_ops->x_setpostn)((xdrs), (pos)))
+#define XDR_INLINE(xdrs, len) \
+	((*(xdrs)->x_ops->x_inline)((xdrs), (len)))
+#define XDR_GETINT32(xdrs, ip) \
+	((*(xdrs)->x_ops->x_getint32)((xdrs), (ip)))
+#define XDR_PUTINT32(xdrs, ip) \
+	((*(xdrs)->x_ops->x_putint32)((xdrs), (ip)))
+
+_Static_assert(sizeof(XDR) == 48, "glibc x86-64 XDR layout");
+_Static_assert(offsetof(XDR, x_ops) == 8, "glibc x86-64 XDR layout");
+_Static_assert(offsetof(XDR, x_handy) == 40, "glibc x86-64 XDR layout");
+_Static_assert(sizeof(struct xdr_ops) == 80, "glibc x86-64 xdr_ops layout");
+
+/* ------------------------------------------------------------------ */
+/* Memory stream (glibc xdr_mem.c).                                     */
+
+static bool_t g2m_mem_getint32(XDR *xdrs, int32_t *ip)
+{
+	uint32_t v;
+
+	if (xdrs->x_handy < BYTES_PER_XDR_UNIT)
+		return FALSE;
+	memcpy(&v, xdrs->x_private, BYTES_PER_XDR_UNIT);
+	xdrs->x_handy -= BYTES_PER_XDR_UNIT;
+	*ip = (int32_t)ntohl(v);
+	xdrs->x_private += BYTES_PER_XDR_UNIT;
+	return TRUE;
+}
+
+static bool_t g2m_mem_putint32(XDR *xdrs, const int32_t *ip)
+{
+	uint32_t v = htonl((uint32_t)*ip);
+
+	if (xdrs->x_handy < BYTES_PER_XDR_UNIT)
+		return FALSE;
+	memcpy(xdrs->x_private, &v, BYTES_PER_XDR_UNIT);
+	xdrs->x_handy -= BYTES_PER_XDR_UNIT;
+	xdrs->x_private += BYTES_PER_XDR_UNIT;
+	return TRUE;
+}
+
+static bool_t g2m_mem_getlong(XDR *xdrs, long *lp)
+{
+	int32_t v;
+
+	if (!g2m_mem_getint32(xdrs, &v))
+		return FALSE;
+	*lp = (long)v; /* a wire long is a sign-extended 32-bit value */
+	return TRUE;
+}
+
+static bool_t g2m_mem_putlong(XDR *xdrs, const long *lp)
+{
+	int32_t v = (int32_t)*lp;
+
+	return g2m_mem_putint32(xdrs, &v);
+}
+
+static bool_t g2m_mem_getbytes(XDR *xdrs, char *addr, unsigned int len)
+{
+	if (xdrs->x_handy < len)
+		return FALSE;
+	memcpy(addr, xdrs->x_private, len);
+	xdrs->x_private += len;
+	xdrs->x_handy -= len;
+	return TRUE;
+}
+
+static bool_t g2m_mem_putbytes(XDR *xdrs, const char *addr, unsigned int len)
+{
+	if (xdrs->x_handy < len)
+		return FALSE;
+	memcpy(xdrs->x_private, addr, len);
+	xdrs->x_private += len;
+	xdrs->x_handy -= len;
+	return TRUE;
+}
+
+static unsigned int g2m_mem_getpos(const XDR *xdrs)
+{
+	return (unsigned int)(xdrs->x_private - xdrs->x_base);
+}
+
+static bool_t g2m_mem_setpos(XDR *xdrs, unsigned int pos)
+{
+	size_t used = (size_t)(xdrs->x_private - xdrs->x_base);
+	size_t total = used + xdrs->x_handy;
+
+	if (pos > total)
+		return FALSE;
+	xdrs->x_private = xdrs->x_base + pos;
+	xdrs->x_handy = (unsigned int)(total - pos);
+	return TRUE;
+}
+
+static int32_t *g2m_mem_inline(XDR *xdrs, unsigned int len)
+{
+	int32_t *buf = NULL;
+
+	if (xdrs->x_handy >= len) {
+		xdrs->x_handy -= len;
+		buf = (int32_t *)xdrs->x_private;
+		xdrs->x_private += len;
+	}
+	return buf;
+}
+
+static void g2m_mem_destroy(XDR *xdrs)
+{
+	(void)xdrs;
+}
+
+static const struct xdr_ops g2m_mem_ops = {
+	g2m_mem_getlong,
+	g2m_mem_putlong,
+	g2m_mem_getbytes,
+	g2m_mem_putbytes,
+	g2m_mem_getpos,
+	g2m_mem_setpos,
+	g2m_mem_inline,
+	g2m_mem_destroy,
+	g2m_mem_getint32,
+	g2m_mem_putint32,
+};
+
+G2M_EXPORT void xdrmem_create(XDR *xdrs, const caddr_t addr,
+			     u_int size, enum xdr_op op)
+{
+	xdrs->x_op = op;
+	xdrs->x_ops = (struct xdr_ops *)&g2m_mem_ops;
+	xdrs->x_public = NULL;
+	xdrs->x_private = xdrs->x_base = addr;
+	xdrs->x_handy = size;
+}
+
+/* ------------------------------------------------------------------ */
+/* stdio stream (glibc xdr_stdio.c).                                    */
+
+static bool_t g2m_stdio_getint32(XDR *xdrs, int32_t *ip)
+{
+	uint32_t v;
+
+	if (fread(&v, BYTES_PER_XDR_UNIT, 1, (FILE *)xdrs->x_private) != 1)
+		return FALSE;
+	*ip = (int32_t)ntohl(v);
+	return TRUE;
+}
+
+static bool_t g2m_stdio_putint32(XDR *xdrs, const int32_t *ip)
+{
+	uint32_t v = htonl((uint32_t)*ip);
+
+	if (fwrite(&v, BYTES_PER_XDR_UNIT, 1, (FILE *)xdrs->x_private) != 1)
+		return FALSE;
+	return TRUE;
+}
+
+static bool_t g2m_stdio_getlong(XDR *xdrs, long *lp)
+{
+	int32_t v;
+
+	if (!g2m_stdio_getint32(xdrs, &v))
+		return FALSE;
+	*lp = (long)v;
+	return TRUE;
+}
+
+static bool_t g2m_stdio_putlong(XDR *xdrs, const long *lp)
+{
+	int32_t v = (int32_t)*lp;
+
+	return g2m_stdio_putint32(xdrs, &v);
+}
+
+static bool_t g2m_stdio_getbytes(XDR *xdrs, char *addr, unsigned int len)
+{
+	if (len != 0 && fread(addr, len, 1, (FILE *)xdrs->x_private) != 1)
+		return FALSE;
+	return TRUE;
+}
+
+static bool_t g2m_stdio_putbytes(XDR *xdrs, const char *addr,
+				unsigned int len)
+{
+	if (len != 0 && fwrite(addr, len, 1, (FILE *)xdrs->x_private) != 1)
+		return FALSE;
+	return TRUE;
+}
+
+static unsigned int g2m_stdio_getpos(const XDR *xdrs)
+{
+	return (unsigned int)ftell((FILE *)xdrs->x_private);
+}
+
+static bool_t g2m_stdio_setpos(XDR *xdrs, unsigned int pos)
+{
+	return fseek((FILE *)xdrs->x_private, (long)pos, SEEK_SET) < 0
+		       ? FALSE
+		       : TRUE;
+}
+
+static int32_t *g2m_stdio_inline(XDR *xdrs, unsigned int len)
+{
+	(void)xdrs;
+	(void)len;
+	return NULL;
+}
+
+static void g2m_stdio_destroy(XDR *xdrs)
+{
+	(void)fflush((FILE *)xdrs->x_private);
+}
+
+static const struct xdr_ops g2m_stdio_ops = {
+	g2m_stdio_getlong,
+	g2m_stdio_putlong,
+	g2m_stdio_getbytes,
+	g2m_stdio_putbytes,
+	g2m_stdio_getpos,
+	g2m_stdio_setpos,
+	g2m_stdio_inline,
+	g2m_stdio_destroy,
+	g2m_stdio_getint32,
+	g2m_stdio_putint32,
+};
+
+G2M_EXPORT void xdrstdio_create(XDR *xdrs, FILE *file, enum xdr_op op)
+{
+	xdrs->x_op = op;
+	xdrs->x_ops = (struct xdr_ops *)&g2m_stdio_ops;
+	xdrs->x_public = NULL;
+	xdrs->x_private = (char *)file;
+	xdrs->x_base = NULL;
+	xdrs->x_handy = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Record-marked stream for TCP (glibc xdr_rec.c), implemented on top  */
+/* of the caller's read/write callback pair.                            */
+
+#define LAST_FRAG (1UL << 31)
+
+typedef struct rec_strm {
+	caddr_t tcp_handle;
+	caddr_t the_buffer;
+	int (*writeit)(char *, char *, int);
+	caddr_t out_base;
+	caddr_t out_finger;
+	caddr_t out_boundry;
+	uint32_t *frag_header;
+	bool_t frag_sent;
+	int (*readit)(char *, char *, int);
+	u_long in_size;
+	caddr_t in_base;
+	caddr_t in_finger;
+	caddr_t in_boundry;
+	long fbtbc;
+	bool_t last_frag;
+	u_int sendsize;
+	u_int recvsize;
+} RECSTREAM;
+
+static bool_t g2m_rec_fill_input_buf(RECSTREAM *rstrm);
+static bool_t g2m_rec_getbytes(XDR *xdrs, char *addr, unsigned int len);
+
+static u_int g2m_rec_fix_buf_size(u_int s)
+{
+	if (s < 100)
+		s = 4000;
+	return RNDUP(s);
+}
+
+static bool_t g2m_rec_skip_input_bytes(RECSTREAM *rstrm, long cnt)
+{
+	int current;
+
+	while (cnt > 0) {
+		current = (int)(rstrm->in_boundry - rstrm->in_finger);
+		if (current == 0) {
+			if (!g2m_rec_fill_input_buf(rstrm))
+				return FALSE;
+			continue;
+		}
+		current = (cnt < current) ? (int)cnt : current;
+		rstrm->in_finger += current;
+		cnt -= current;
+	}
+	return TRUE;
+}
+
+static bool_t g2m_rec_flush_out(RECSTREAM *rstrm, bool_t eor)
+{
+	u_long eormask = (eor == TRUE) ? LAST_FRAG : 0;
+	u_long len = (u_long)(rstrm->out_finger
+			     - (char *)rstrm->frag_header
+			     - BYTES_PER_XDR_UNIT);
+
+	*rstrm->frag_header = htonl((uint32_t)(len | eormask));
+	len = (u_long)(rstrm->out_finger - rstrm->out_base);
+	if ((*(rstrm->writeit))(rstrm->tcp_handle, rstrm->out_base,
+				(int)len) != (int)len)
+		return FALSE;
+	rstrm->frag_header = (uint32_t *)rstrm->out_base;
+	rstrm->out_finger = rstrm->out_base + BYTES_PER_XDR_UNIT;
+	return TRUE;
+}
+
+static bool_t g2m_rec_fill_input_buf(RECSTREAM *rstrm)
+{
+	caddr_t where = rstrm->in_base;
+	size_t i = (size_t)rstrm->in_boundry % BYTES_PER_XDR_UNIT;
+	int len;
+
+	where += i;
+	len = (int)(rstrm->in_size - i);
+	len = (*(rstrm->readit))(rstrm->tcp_handle, where, len);
+	if (len <= 0)
+		return FALSE;
+	rstrm->in_finger = where;
+	where += len;
+	rstrm->in_boundry = where;
+	return TRUE;
+}
+
+static bool_t g2m_rec_get_input_bytes(RECSTREAM *rstrm, caddr_t addr,
+				     int len)
+{
+	int current;
+
+	while (len > 0) {
+		current = (int)(rstrm->in_boundry - rstrm->in_finger);
+		if (current == 0) {
+			if (!g2m_rec_fill_input_buf(rstrm))
+				return FALSE;
+			continue;
+		}
+		current = (len < current) ? len : current;
+		memcpy(addr, rstrm->in_finger, (size_t)current);
+		rstrm->in_finger += current;
+		addr += current;
+		len -= current;
+	}
+	return TRUE;
+}
+
+static bool_t g2m_rec_set_input_fragment(RECSTREAM *rstrm)
+{
+	uint32_t header;
+
+	if (!g2m_rec_get_input_bytes(rstrm, (caddr_t)&header,
+				    BYTES_PER_XDR_UNIT))
+		return FALSE;
+	header = ntohl(header);
+	rstrm->last_frag = ((header & LAST_FRAG) == 0) ? FALSE : TRUE;
+	if (header == 0)
+		return FALSE;
+	rstrm->fbtbc = (long)(header & ~LAST_FRAG);
+	return TRUE;
+}
+
+static bool_t g2m_rec_getlong(XDR *xdrs, long *lp)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+	int32_t mylong;
+
+	if (rstrm->fbtbc >= BYTES_PER_XDR_UNIT
+	    && rstrm->in_boundry - rstrm->in_finger >= BYTES_PER_XDR_UNIT) {
+		uint32_t v;
+
+		memcpy(&v, rstrm->in_finger, BYTES_PER_XDR_UNIT);
+		*lp = (long)(int32_t)ntohl(v);
+		rstrm->fbtbc -= BYTES_PER_XDR_UNIT;
+		rstrm->in_finger += BYTES_PER_XDR_UNIT;
+	} else {
+		if (!g2m_rec_getbytes(xdrs, (caddr_t)&mylong,
+				      BYTES_PER_XDR_UNIT))
+			return FALSE;
+		*lp = (long)(int32_t)ntohl((uint32_t)mylong);
+	}
+	return TRUE;
+}
+
+static bool_t g2m_rec_putlong(XDR *xdrs, const long *lp)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+	uint32_t v = htonl((uint32_t)*lp);
+
+	if (rstrm->out_finger + BYTES_PER_XDR_UNIT > rstrm->out_boundry) {
+		rstrm->frag_sent = TRUE;
+		if (!g2m_rec_flush_out(rstrm, FALSE))
+			return FALSE;
+	}
+	memcpy(rstrm->out_finger, &v, BYTES_PER_XDR_UNIT);
+	rstrm->out_finger += BYTES_PER_XDR_UNIT;
+	return TRUE;
+}
+
+static bool_t g2m_rec_getbytes(XDR *xdrs, char *addr, unsigned int len)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+	unsigned int current;
+
+	while (len > 0) {
+		current = (unsigned int)rstrm->fbtbc;
+		if (current == 0) {
+			if (rstrm->last_frag)
+				return FALSE;
+			if (!g2m_rec_set_input_fragment(rstrm))
+				return FALSE;
+			continue;
+		}
+		current = (len < current) ? len : current;
+		if (!g2m_rec_get_input_bytes(rstrm, addr, (int)current))
+			return FALSE;
+		addr += current;
+		rstrm->fbtbc -= current;
+		len -= current;
+	}
+	return TRUE;
+}
+
+static bool_t g2m_rec_putbytes(XDR *xdrs, const char *addr,
+			      unsigned int len)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+	unsigned int current;
+
+	while (len > 0) {
+		current = (unsigned int)(rstrm->out_boundry
+					 - rstrm->out_finger);
+		current = (len < current) ? len : current;
+		memcpy(rstrm->out_finger, addr, current);
+		rstrm->out_finger += current;
+		addr += current;
+		len -= current;
+		if (rstrm->out_finger == rstrm->out_boundry && len > 0) {
+			rstrm->frag_sent = TRUE;
+			if (!g2m_rec_flush_out(rstrm, FALSE))
+				return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+static unsigned int g2m_rec_getpos(const XDR *xdrs)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		return (unsigned int)(rstrm->out_finger - rstrm->out_base);
+	case XDR_DECODE:
+		return (unsigned int)(rstrm->in_finger - rstrm->in_base);
+	default:
+		return (unsigned int)-1;
+	}
+}
+
+static bool_t g2m_rec_setpos(XDR *xdrs, unsigned int pos)
+{
+	(void)xdrs;
+	(void)pos;
+	return FALSE;
+}
+
+static int32_t *g2m_rec_inline(XDR *xdrs, unsigned int len)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+	int32_t *buf = NULL;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		if (rstrm->out_finger + len <= rstrm->out_boundry) {
+			buf = (int32_t *)rstrm->out_finger;
+			rstrm->out_finger += len;
+		}
+		break;
+	case XDR_DECODE:
+		if (len <= (unsigned int)rstrm->fbtbc
+		    && rstrm->in_finger + len <= rstrm->in_boundry) {
+			buf = (int32_t *)rstrm->in_finger;
+			rstrm->fbtbc -= len;
+			rstrm->in_finger += len;
+		}
+		break;
+	default:
+		break;
+	}
+	return buf;
+}
+
+static void g2m_rec_destroy(XDR *xdrs)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+
+	if (rstrm == NULL)
+		return;
+	free(rstrm->the_buffer);
+	free(rstrm);
+	xdrs->x_private = NULL;
+}
+
+static bool_t g2m_rec_getint32(XDR *xdrs, int32_t *ip)
+{
+	long l;
+
+	if (!g2m_rec_getlong(xdrs, &l))
+		return FALSE;
+	*ip = (int32_t)l;
+	return TRUE;
+}
+
+static bool_t g2m_rec_putint32(XDR *xdrs, const int32_t *ip)
+{
+	long l = (long)*ip;
+
+	return g2m_rec_putlong(xdrs, &l);
+}
+
+static const struct xdr_ops g2m_rec_ops = {
+	g2m_rec_getlong,
+	g2m_rec_putlong,
+	g2m_rec_getbytes,
+	g2m_rec_putbytes,
+	g2m_rec_getpos,
+	g2m_rec_setpos,
+	g2m_rec_inline,
+	g2m_rec_destroy,
+	g2m_rec_getint32,
+	g2m_rec_putint32,
+};
+
+G2M_EXPORT void xdrrec_create(XDR *xdrs, u_int sendsize, u_int recvsize,
+			     caddr_t tcp_handle,
+			     int (*readit)(char *, char *, int),
+			     int (*writeit)(char *, char *, int))
+{
+	RECSTREAM *rstrm;
+	caddr_t tmp;
+	char *buf;
+
+	sendsize = g2m_rec_fix_buf_size(sendsize);
+	recvsize = g2m_rec_fix_buf_size(recvsize);
+	rstrm = calloc(1, sizeof(RECSTREAM));
+	buf = malloc((size_t)sendsize + recvsize + BYTES_PER_XDR_UNIT);
+	if (rstrm == NULL || buf == NULL) {
+		free(rstrm);
+		free(buf);
+		return;
+	}
+	rstrm->sendsize = sendsize;
+	rstrm->recvsize = recvsize;
+	rstrm->the_buffer = buf;
+	tmp = rstrm->the_buffer;
+	if ((size_t)tmp % BYTES_PER_XDR_UNIT)
+		tmp += BYTES_PER_XDR_UNIT - (size_t)tmp % BYTES_PER_XDR_UNIT;
+	rstrm->out_base = tmp;
+	rstrm->in_base = tmp + sendsize;
+
+	xdrs->x_ops = (struct xdr_ops *)&g2m_rec_ops;
+	xdrs->x_public = NULL;
+	xdrs->x_private = (char *)rstrm;
+	xdrs->x_base = NULL;
+	xdrs->x_handy = 0;
+	rstrm->tcp_handle = tcp_handle;
+	rstrm->readit = readit;
+	rstrm->writeit = writeit;
+	rstrm->out_finger = rstrm->out_boundry = rstrm->out_base;
+	rstrm->frag_header = (uint32_t *)rstrm->out_base;
+	rstrm->out_finger += BYTES_PER_XDR_UNIT;
+	rstrm->out_boundry += sendsize;
+	rstrm->frag_sent = FALSE;
+	rstrm->in_size = recvsize;
+	rstrm->in_boundry = rstrm->in_base;
+	rstrm->in_finger = (rstrm->in_boundry += recvsize);
+	rstrm->fbtbc = 0;
+	rstrm->last_frag = TRUE;
+}
+
+G2M_EXPORT bool_t xdrrec_skiprecord(XDR *xdrs)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+
+	while (rstrm->fbtbc > 0 || !rstrm->last_frag) {
+		if (!g2m_rec_skip_input_bytes(rstrm, rstrm->fbtbc))
+			return FALSE;
+		rstrm->fbtbc = 0;
+		if (!rstrm->last_frag
+		    && !g2m_rec_set_input_fragment(rstrm))
+			return FALSE;
+	}
+	rstrm->last_frag = FALSE;
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdrrec_eof(XDR *xdrs)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+
+	while (rstrm->fbtbc > 0 || !rstrm->last_frag) {
+		if (!g2m_rec_skip_input_bytes(rstrm, rstrm->fbtbc))
+			return TRUE;
+		rstrm->fbtbc = 0;
+		if (!rstrm->last_frag
+		    && !g2m_rec_set_input_fragment(rstrm))
+			return TRUE;
+	}
+	return rstrm->in_finger == rstrm->in_boundry;
+}
+
+G2M_EXPORT bool_t xdrrec_endofrecord(XDR *xdrs, bool_t sendnow)
+{
+	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
+	u_long len;
+
+	if (sendnow || rstrm->frag_sent
+	    || rstrm->out_finger + BYTES_PER_XDR_UNIT >= rstrm->out_boundry) {
+		rstrm->frag_sent = FALSE;
+		return g2m_rec_flush_out(rstrm, TRUE);
+	}
+	len = (u_long)(rstrm->out_finger - (char *)rstrm->frag_header
+		       - BYTES_PER_XDR_UNIT);
+	*rstrm->frag_header = htonl((uint32_t)(len | LAST_FRAG));
+	rstrm->frag_header = (uint32_t *)rstrm->out_finger;
+	rstrm->out_finger += BYTES_PER_XDR_UNIT;
+	return TRUE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Generic XDR routines (glibc xdr.c, xdr_array.c, xdr_ref.c, ...).    */
+
+#define XDR_FALSE ((long)0)
+#define XDR_TRUE ((long)1)
+
+static const char g2m_xdr_zero[BYTES_PER_XDR_UNIT] = { 0, 0, 0, 0 };
+
+G2M_EXPORT bool_t xdr_int(XDR *xdrs, int *ip)
+{
+	long l;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		l = (long)*ip;
+		return XDR_PUTLONG(xdrs, &l);
+	case XDR_DECODE:
+		if (!XDR_GETLONG(xdrs, &l))
+			return FALSE;
+		*ip = (int)l;
+		/* fall through */
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_u_int(XDR *xdrs, u_int *up)
+{
+	long l;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		l = (long)(u_long)*up;
+		return XDR_PUTLONG(xdrs, &l);
+	case XDR_DECODE:
+		if (!XDR_GETLONG(xdrs, &l))
+			return FALSE;
+		*up = (u_int)(u_long)l;
+		/* fall through */
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_long(XDR *xdrs, long *lp)
+{
+	if (xdrs->x_op == XDR_ENCODE
+	    && (sizeof(int32_t) == sizeof(long) || (int32_t)*lp == *lp))
+		return XDR_PUTLONG(xdrs, lp);
+	if (xdrs->x_op == XDR_DECODE)
+		return XDR_GETLONG(xdrs, lp);
+	if (xdrs->x_op == XDR_FREE)
+		return TRUE;
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_u_long(XDR *xdrs, u_long *ulp)
+{
+	switch (xdrs->x_op) {
+	case XDR_DECODE: {
+		long tmp;
+
+		if (XDR_GETLONG(xdrs, &tmp) == FALSE)
+			return FALSE;
+		*ulp = (uint32_t)tmp;
+		return TRUE;
+	}
+	case XDR_ENCODE: {
+		long tmp;
+
+		if (sizeof(uint32_t) != sizeof(u_long)
+		    && (uint32_t)*ulp != *ulp)
+			return FALSE;
+		tmp = (long)*ulp;
+		return XDR_PUTLONG(xdrs, &tmp);
+	}
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_hyper(XDR *xdrs, quad_t *llp)
+{
+	long t1, t2;
+	uint64_t v;
+
+	if (xdrs->x_op == XDR_ENCODE) {
+		v = (uint64_t)(u_quad_t)*llp;
+		t1 = (long)(uint32_t)(v >> 32);
+		t2 = (long)(uint32_t)v;
+		return XDR_PUTLONG(xdrs, &t1) && XDR_PUTLONG(xdrs, &t2);
+	}
+	if (xdrs->x_op == XDR_DECODE) {
+		if (!XDR_GETLONG(xdrs, &t1) || !XDR_GETLONG(xdrs, &t2))
+			return FALSE;
+		v = ((uint64_t)(uint32_t)t1 << 32) | (uint32_t)t2;
+		*llp = (quad_t)v;
+		return TRUE;
+	}
+	if (xdrs->x_op == XDR_FREE)
+		return TRUE;
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_u_hyper(XDR *xdrs, u_quad_t *ullp)
+{
+	long t1, t2;
+	uint64_t v;
+
+	if (xdrs->x_op == XDR_ENCODE) {
+		v = (uint64_t)*ullp;
+		t1 = (long)(uint32_t)(v >> 32);
+		t2 = (long)(uint32_t)v;
+		return XDR_PUTLONG(xdrs, &t1) && XDR_PUTLONG(xdrs, &t2);
+	}
+	if (xdrs->x_op == XDR_DECODE) {
+		if (!XDR_GETLONG(xdrs, &t1) || !XDR_GETLONG(xdrs, &t2))
+			return FALSE;
+		v = ((uint64_t)(uint32_t)t1 << 32) | (uint32_t)t2;
+		*ullp = (u_quad_t)v;
+		return TRUE;
+	}
+	if (xdrs->x_op == XDR_FREE)
+		return TRUE;
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_longlong_t(XDR *xdrs, quad_t *llp)
+{
+	return xdr_hyper(xdrs, llp);
+}
+
+G2M_EXPORT bool_t xdr_u_longlong_t(XDR *xdrs, u_quad_t *ullp)
+{
+	return xdr_u_hyper(xdrs, ullp);
+}
+
+G2M_EXPORT bool_t xdr_short(XDR *xdrs, short *sp)
+{
+	long l;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		l = (long)*sp;
+		return XDR_PUTLONG(xdrs, &l);
+	case XDR_DECODE:
+		if (!XDR_GETLONG(xdrs, &l))
+			return FALSE;
+		*sp = (short)l;
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_u_short(XDR *xdrs, u_short *usp)
+{
+	long l;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		l = (long)(u_long)*usp;
+		return XDR_PUTLONG(xdrs, &l);
+	case XDR_DECODE:
+		if (!XDR_GETLONG(xdrs, &l))
+			return FALSE;
+		*usp = (u_short)(u_long)l;
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_char(XDR *xdrs, char *cp)
+{
+	int i = (int)*cp;
+
+	if (!xdr_int(xdrs, &i))
+		return FALSE;
+	*cp = (char)i;
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_u_char(XDR *xdrs, u_char *cp)
+{
+	u_int u = (u_int)*cp;
+
+	if (!xdr_u_int(xdrs, &u))
+		return FALSE;
+	*cp = (u_char)u;
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_bool(XDR *xdrs, bool_t *bp)
+{
+	long lb;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		lb = *bp ? XDR_TRUE : XDR_FALSE;
+		return XDR_PUTLONG(xdrs, &lb);
+	case XDR_DECODE:
+		if (!XDR_GETLONG(xdrs, &lb))
+			return FALSE;
+		*bp = (lb == XDR_FALSE) ? FALSE : TRUE;
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_enum(XDR *xdrs, enum_t *ep)
+{
+	long l;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		l = (long)*ep;
+		return XDR_PUTLONG(xdrs, &l);
+	case XDR_DECODE:
+		if (!XDR_GETLONG(xdrs, &l))
+			return FALSE;
+		*ep = (enum_t)l;
+		/* fall through */
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_opaque(XDR *xdrs, caddr_t cp, u_int cnt)
+{
+	u_int rndup;
+	char crud[BYTES_PER_XDR_UNIT];
+
+	if (cnt == 0)
+		return TRUE;
+	rndup = cnt % BYTES_PER_XDR_UNIT;
+	if (rndup > 0)
+		rndup = BYTES_PER_XDR_UNIT - rndup;
+
+	switch (xdrs->x_op) {
+	case XDR_DECODE:
+		if (!XDR_GETBYTES(xdrs, cp, cnt))
+			return FALSE;
+		if (rndup == 0)
+			return TRUE;
+		return XDR_GETBYTES(xdrs, crud, rndup);
+	case XDR_ENCODE:
+		if (!XDR_PUTBYTES(xdrs, cp, cnt))
+			return FALSE;
+		if (rndup == 0)
+			return TRUE;
+		return XDR_PUTBYTES(xdrs, (char *)g2m_xdr_zero, rndup);
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_bytes(XDR *xdrs, char **cpp, u_int *sizep,
+			   u_int maxsize)
+{
+	char *sp = *cpp;
+	u_int nodesize;
+
+	if (!xdr_u_int(xdrs, sizep))
+		return FALSE;
+	nodesize = *sizep;
+	if (nodesize > maxsize && xdrs->x_op != XDR_FREE)
+		return FALSE;
+
+	switch (xdrs->x_op) {
+	case XDR_DECODE:
+		if (nodesize == 0)
+			return TRUE;
+		if (sp == NULL)
+			*cpp = sp = malloc(nodesize);
+		if (sp == NULL)
+			return FALSE;
+		/* fall through */
+	case XDR_ENCODE:
+		return xdr_opaque(xdrs, sp, nodesize);
+	case XDR_FREE:
+		if (sp != NULL) {
+			free(sp);
+			*cpp = NULL;
+		}
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_string(XDR *xdrs, char **cpp, u_int maxsize)
+{
+	char *sp = *cpp;
+	u_int size = 0;
+	u_int nodesize;
+
+	switch (xdrs->x_op) {
+	case XDR_FREE:
+		if (sp == NULL)
+			return TRUE;
+		/* fall through */
+	case XDR_ENCODE:
+		if (sp == NULL)
+			return FALSE;
+		size = (u_int)strlen(sp);
+		break;
+	case XDR_DECODE:
+		break;
+	}
+	if (!xdr_u_int(xdrs, &size))
+		return FALSE;
+	if (size > maxsize)
+		return FALSE;
+	nodesize = size + 1;
+	if (nodesize == 0)
+		return FALSE;
+
+	switch (xdrs->x_op) {
+	case XDR_DECODE:
+		if (sp == NULL)
+			*cpp = sp = malloc(nodesize);
+		if (sp == NULL)
+			return FALSE;
+		sp[size] = 0;
+		/* fall through */
+	case XDR_ENCODE:
+		return xdr_opaque(xdrs, sp, size);
+	case XDR_FREE:
+		free(sp);
+		*cpp = NULL;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_wrapstring(XDR *xdrs, char **cpp)
+{
+	return xdr_string(xdrs, cpp, LASTUNSIGNED);
+}
+
+G2M_EXPORT bool_t xdr_array(XDR *xdrs, caddr_t *addrp, u_int *sizep,
+			   u_int maxsize, u_int elsize, xdrproc_t elproc)
+{
+	u_int i;
+	caddr_t target = *addrp;
+	u_int c;
+	bool_t stat = TRUE;
+
+	if (!xdr_u_int(xdrs, sizep))
+		return FALSE;
+	c = *sizep;
+	if ((c > maxsize || (elsize != 0 && c > UINT_MAX / elsize))
+	    && xdrs->x_op != XDR_FREE)
+		return FALSE;
+
+	if (target == NULL) {
+		switch (xdrs->x_op) {
+		case XDR_DECODE:
+			if (c == 0)
+				return TRUE;
+			*addrp = target = calloc(c, elsize);
+			if (target == NULL)
+				return FALSE;
+			break;
+		case XDR_FREE:
+			return TRUE;
+		default:
+			break;
+		}
+	}
+
+	for (i = 0; i < c && stat; i++) {
+		stat = (*elproc)(xdrs, target, LASTUNSIGNED);
+		target += elsize;
+	}
+
+	if (xdrs->x_op == XDR_FREE) {
+		free(*addrp);
+		*addrp = NULL;
+	}
+	return stat;
+}
+
+G2M_EXPORT bool_t xdr_vector(XDR *xdrs, char *basep, u_int nelem,
+			    u_int elemsize, xdrproc_t xdr_elem)
+{
+	u_int i;
+	char *elptr = basep;
+
+	for (i = 0; i < nelem; i++) {
+		if (!(*xdr_elem)(xdrs, elptr, LASTUNSIGNED))
+			return FALSE;
+		elptr += elemsize;
+	}
+	return TRUE;
+}
+
+G2M_EXPORT bool_t xdr_reference(XDR *xdrs, caddr_t *pp, u_int size,
+			       xdrproc_t proc)
+{
+	caddr_t loc = *pp;
+	bool_t stat;
+
+	if (loc == NULL) {
+		switch (xdrs->x_op) {
+		case XDR_FREE:
+			return TRUE;
+		case XDR_DECODE:
+			*pp = loc = calloc(1, size);
+			if (loc == NULL)
+				return FALSE;
+			break;
+		default:
+			break;
+		}
+	}
+
+	stat = (*proc)(xdrs, loc, LASTUNSIGNED);
+
+	if (xdrs->x_op == XDR_FREE) {
+		free(loc);
+		*pp = NULL;
+	}
+	return stat;
+}
+
+G2M_EXPORT bool_t xdr_pointer(XDR *xdrs, char **objpp, u_int obj_size,
+			     xdrproc_t xdr_obj)
+{
+	bool_t more_data = (*objpp != NULL);
+
+	if (!xdr_bool(xdrs, &more_data))
+		return FALSE;
+	if (!more_data) {
+		*objpp = NULL;
+		return TRUE;
+	}
+	return xdr_reference(xdrs, (caddr_t *)objpp, obj_size, xdr_obj);
+}
+
+G2M_EXPORT bool_t xdr_union(XDR *xdrs, enum_t *dscmp, char *unp,
+			   const struct xdr_discrim *choices,
+			   xdrproc_t dfault)
+{
+	enum_t dscm;
+
+	if (!xdr_enum(xdrs, dscmp))
+		return FALSE;
+	dscm = *dscmp;
+	for (; choices->proc != NULL_xdrproc_t; choices++) {
+		if (choices->value == dscm)
+			return (*choices->proc)(xdrs, unp, LASTUNSIGNED);
+	}
+	return (dfault == NULL_xdrproc_t)
+		       ? FALSE
+		       : (*dfault)(xdrs, unp, LASTUNSIGNED);
+}
+
+G2M_EXPORT void xdr_free(xdrproc_t proc, char *objp)
+{
+	XDR x;
+
+	memset(&x, 0, sizeof x);
+	x.x_op = XDR_FREE;
+	(*proc)(&x, objp);
+}
+
+/* ------------------------------------------------------------------ */
+/* 8/16/32/64-bit fixed width types (glibc xdr_intXX_t.c).              */
+
+G2M_EXPORT bool_t xdr_int64_t(XDR *xdrs, int64_t *ip)
+{
+	int32_t t1, t2;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		t1 = (int32_t)((uint64_t)*ip >> 32);
+		t2 = (int32_t)(uint32_t)*ip;
+		return XDR_PUTINT32(xdrs, &t1) && XDR_PUTINT32(xdrs, &t2);
+	case XDR_DECODE:
+		if (!XDR_GETINT32(xdrs, &t1) || !XDR_GETINT32(xdrs, &t2))
+			return FALSE;
+		*ip = (int64_t)(((uint64_t)(uint32_t)t1 << 32)
+				| (uint32_t)t2);
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+G2M_EXPORT bool_t xdr_quad_t(XDR *xdrs, int64_t *ip)
+{
+	return xdr_int64_t(xdrs, ip);
+}
+
+G2M_EXPORT bool_t xdr_uint64_t(XDR *xdrs, uint64_t *uip)
+{
+	uint32_t t1, t2;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		t1 = (uint32_t)(*uip >> 32);
+		t2 = (uint32_t)*uip;
+		return XDR_PUTINT32(xdrs, (int32_t *)&t1)
+		       && XDR_PUTINT32(xdrs, (int32_t *)&t2);
+	case XDR_DECODE:
+		if (!XDR_GETINT32(xdrs, (int32_t *)&t1)
+		    || !XDR_GETINT32(xdrs, (int32_t *)&t2))
+			return FALSE;
+		*uip = ((uint64_t)t1) << 32;
+		*uip |= t2;
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+G2M_EXPORT bool_t xdr_u_quad_t(XDR *xdrs, uint64_t *ip)
+{
+	return xdr_uint64_t(xdrs, ip);
+}
+
+G2M_EXPORT bool_t xdr_int32_t(XDR *xdrs, int32_t *lp)
+{
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		return XDR_PUTINT32(xdrs, lp);
+	case XDR_DECODE:
+		return XDR_GETINT32(xdrs, lp);
+	case XDR_FREE:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+G2M_EXPORT bool_t xdr_uint32_t(XDR *xdrs, uint32_t *ulp)
+{
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		return XDR_PUTINT32(xdrs, (int32_t *)ulp);
+	case XDR_DECODE:
+		return XDR_GETINT32(xdrs, (int32_t *)ulp);
+	case XDR_FREE:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+G2M_EXPORT bool_t xdr_int16_t(XDR *xdrs, int16_t *ip)
+{
+	int32_t t;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		t = (int32_t)*ip;
+		return XDR_PUTINT32(xdrs, &t);
+	case XDR_DECODE:
+		if (!XDR_GETINT32(xdrs, &t))
+			return FALSE;
+		*ip = (int16_t)t;
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+G2M_EXPORT bool_t xdr_uint16_t(XDR *xdrs, uint16_t *uip)
+{
+	uint32_t ut;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		ut = (uint32_t)*uip;
+		return XDR_PUTINT32(xdrs, (int32_t *)&ut);
+	case XDR_DECODE:
+		if (!XDR_GETINT32(xdrs, (int32_t *)&ut))
+			return FALSE;
+		*uip = (uint16_t)ut;
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+G2M_EXPORT bool_t xdr_int8_t(XDR *xdrs, int8_t *ip)
+{
+	int32_t t;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		t = (int32_t)*ip;
+		return XDR_PUTINT32(xdrs, &t);
+	case XDR_DECODE:
+		if (!XDR_GETINT32(xdrs, &t))
+			return FALSE;
+		*ip = (int8_t)t;
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+G2M_EXPORT bool_t xdr_uint8_t(XDR *xdrs, uint8_t *uip)
+{
+	uint32_t ut;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		ut = (uint32_t)*uip;
+		return XDR_PUTINT32(xdrs, (int32_t *)&ut);
+	case XDR_DECODE:
+		if (!XDR_GETINT32(xdrs, (int32_t *)&ut))
+			return FALSE;
+		*uip = (uint8_t)ut;
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Floating point (glibc xdr_float.c), portable bit-pattern version.   */
+
+_Static_assert(sizeof(float) == 4, "XDR float is 32 bits");
+_Static_assert(sizeof(double) == 8, "XDR double is 64 bits");
+
+G2M_EXPORT bool_t xdr_float(XDR *xdrs, float *fp)
+{
+	uint32_t bits;
+	long l;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		memcpy(&bits, fp, sizeof bits);
+		l = (long)bits;
+		return XDR_PUTLONG(xdrs, &l);
+	case XDR_DECODE:
+		if (!XDR_GETLONG(xdrs, &l))
+			return FALSE;
+		bits = (uint32_t)l;
+		memcpy(fp, &bits, sizeof bits);
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_double(XDR *xdrs, double *dp)
+{
+	uint64_t bits;
+	long hi, lo;
+
+	switch (xdrs->x_op) {
+	case XDR_ENCODE:
+		memcpy(&bits, dp, sizeof bits);
+		hi = (long)(uint32_t)(bits >> 32);
+		lo = (long)(uint32_t)bits;
+		return XDR_PUTLONG(xdrs, &hi) && XDR_PUTLONG(xdrs, &lo);
+	case XDR_DECODE:
+		if (!XDR_GETLONG(xdrs, &hi) || !XDR_GETLONG(xdrs, &lo))
+			return FALSE;
+		bits = ((uint64_t)(uint32_t)hi << 32) | (uint32_t)lo;
+		memcpy(dp, &bits, sizeof bits);
+		return TRUE;
+	case XDR_FREE:
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/* ------------------------------------------------------------------ */
+/* xdr_sizeof (glibc xdr_sizeof.c).                                     */
+
+static bool_t g2m_size_putlong(XDR *xdrs, const long *longp)
+{
+	(void)longp;
+	xdrs->x_handy += BYTES_PER_XDR_UNIT;
+	return TRUE;
+}
+
+static bool_t g2m_size_putbytes(XDR *xdrs, const char *bp, u_int len)
+{
+	(void)bp;
+	xdrs->x_handy += len;
+	return TRUE;
+}
+
+static u_int g2m_size_getpos(const XDR *xdrs)
+{
+	return xdrs->x_handy;
+}
+
+static bool_t g2m_size_setpos(XDR *xdrs, u_int len)
+{
+	(void)xdrs;
+	(void)len;
+	return FALSE;
+}
+
+static int32_t *g2m_size_inline(XDR *xdrs, u_int len)
+{
+	(void)xdrs;
+	(void)len;
+	return NULL;
+}
+
+static void g2m_size_destroy(XDR *xdrs)
+{
+	(void)xdrs;
+}
+
+static bool_t g2m_size_getlong(XDR *xdrs, long *lp)
+{
+	(void)xdrs;
+	(void)lp;
+	return FALSE;
+}
+
+static bool_t g2m_size_getbytes(XDR *xdrs, char *addr, u_int len)
+{
+	(void)xdrs;
+	(void)addr;
+	(void)len;
+	return FALSE;
+}
+
+static bool_t g2m_size_getint32(XDR *xdrs, int32_t *ip)
+{
+	(void)xdrs;
+	(void)ip;
+	return FALSE;
+}
+
+static bool_t g2m_size_putint32(XDR *xdrs, const int32_t *ip)
+{
+	(void)ip;
+	xdrs->x_handy += BYTES_PER_XDR_UNIT;
+	return TRUE;
+}
+
+G2M_EXPORT unsigned long xdr_sizeof(xdrproc_t func, void *data)
+{
+	XDR x;
+	struct xdr_ops ops;
+	bool_t stat;
+
+	ops.x_getlong = g2m_size_getlong;
+	ops.x_putlong = g2m_size_putlong;
+	ops.x_getbytes = g2m_size_getbytes;
+	ops.x_putbytes = g2m_size_putbytes;
+	ops.x_getpostn = g2m_size_getpos;
+	ops.x_setpostn = g2m_size_setpos;
+	ops.x_inline = g2m_size_inline;
+	ops.x_destroy = g2m_size_destroy;
+	ops.x_getint32 = g2m_size_getint32;
+	ops.x_putint32 = g2m_size_putint32;
+
+	x.x_op = XDR_ENCODE;
+	x.x_ops = &ops;
+	x.x_public = NULL;
+	x.x_private = NULL;
+	x.x_base = NULL;
+	x.x_handy = 0;
+
+	stat = func(&x, data);
+	return stat == TRUE ? x.x_handy : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* RPC message and authentication types (glibc rpc/rpc_msg.h etc.).    */
+
+#define MAX_AUTH_BYTES 400
+#define MAX_NETOBJ_SZ 1024
+#define MAX_MACHINE_NAME 255
+#define NGRPS 16
+#define RPC_MSG_VERSION ((u_long)2)
+#define __dontcare__ (-1)
+
+#ifndef AUTH_NULL
+#define AUTH_NULL 0
+#define AUTH_SYS 1
+#define AUTH_UNIX AUTH_SYS
+#define AUTH_SHORT 2
+#define AUTH_DES 3
+#endif
+
+enum msg_type { CALL = 0, REPLY = 1 };
+enum reply_stat { MSG_ACCEPTED = 0, MSG_DENIED = 1 };
+enum accept_stat {
+	SUCCESS = 0,
+	PROG_UNAVAIL = 1,
+	PROG_MISMATCH = 2,
+	PROC_UNAVAIL = 3,
+	GARBAGE_ARGS = 4,
+	SYSTEM_ERR = 5
+};
+enum reject_stat { RPC_MISMATCH = 0, AUTH_ERROR = 1 };
+enum auth_stat {
+	AUTH_OK = 0,
+	AUTH_BADCRED = 1,
+	AUTH_REJECTEDCRED = 2,
+	AUTH_BADVERF = 3,
+	AUTH_REJECTEDVERF = 4,
+	AUTH_TOOWEAK = 5,
+	AUTH_INVALIDRESP = 6,
+	AUTH_FAILED = 7
+};
+
+struct opaque_auth {
+	enum_t oa_flavor;
+	caddr_t oa_base;
+	u_int oa_length;
+};
+
+struct netobj {
+	u_int n_len;
+	char *n_bytes;
+};
+
+union des_block {
+	struct {
+		uint32_t high;
+		uint32_t low;
+	} key;
+	char c[8];
+};
+typedef union des_block des_block;
+
+struct authunix_parms {
+	u_long aup_time;
+	char *aup_machname;
+	unsigned int aup_uid;
+	unsigned int aup_gid;
+	u_int aup_len;
+	unsigned int *aup_gids;
+};
+
+struct accepted_reply {
+	struct opaque_auth ar_verf;
+	enum accept_stat ar_stat;
+	union {
+		struct {
+			u_long low;
+			u_long high;
+		} AR_versions;
+		struct {
+			caddr_t where;
+			xdrproc_t proc;
+		} AR_results;
+	} ru;
+};
+#define ar_results ru.AR_results
+#define ar_vers ru.AR_versions
+
+struct rejected_reply {
+	enum reject_stat rj_stat;
+	union {
+		struct {
+			u_long low;
+			u_long high;
+		} RJ_versions;
+		enum auth_stat RJ_why;
+	} ru;
+};
+#define rj_vers ru.RJ_versions
+#define rj_why ru.RJ_why
+
+struct reply_body {
+	enum reply_stat rp_stat;
+	union {
+		struct accepted_reply RP_ar;
+		struct rejected_reply RP_dr;
+	} ru;
+};
+#define rp_acpt ru.RP_ar
+#define rp_rjct ru.RP_dr
+
+struct call_body {
+	u_long cb_rpcvers;
+	u_long cb_prog;
+	u_long cb_vers;
+	u_long cb_proc;
+	struct opaque_auth cb_cred;
+	struct opaque_auth cb_verf;
+};
+
+struct rpc_msg {
+	u_long rm_xid;
+	enum msg_type rm_direction;
+	union {
+		struct call_body RM_cmb;
+		struct reply_body RM_rmb;
+	} ru;
+};
+#define rm_call ru.RM_cmb
+#define rm_reply ru.RM_rmb
+#define acpted_rply ru.RM_rmb.ru.RP_ar
+#define rjcted_rply ru.RM_rmb.ru.RP_dr
+
+_Static_assert(sizeof(struct opaque_auth) == 24,
+	       "glibc x86-64 opaque_auth layout");
+_Static_assert(offsetof(struct opaque_auth, oa_base) == 8,
+	       "glibc x86-64 opaque_auth layout");
+_Static_assert(sizeof(struct netobj) == 16, "glibc x86-64 netobj layout");
+_Static_assert(sizeof(union des_block) == 8, "glibc x86-64 des_block layout");
+_Static_assert(sizeof(struct authunix_parms) == 40,
+	       "glibc x86-64 authunix_parms layout");
+_Static_assert(offsetof(struct authunix_parms, aup_gids) == 32,
+	       "glibc x86-64 authunix_parms layout");
+_Static_assert(sizeof(struct accepted_reply) == 48,
+	       "glibc x86-64 accepted_reply layout");
+_Static_assert(sizeof(struct rejected_reply) == 24,
+	       "glibc x86-64 rejected_reply layout");
+_Static_assert(sizeof(struct reply_body) == 56,
+	       "glibc x86-64 reply_body layout");
+_Static_assert(sizeof(struct call_body) == 80,
+	       "glibc x86-64 call_body layout");
+_Static_assert(sizeof(struct rpc_msg) == 96,
+	       "glibc x86-64 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru) == 16,
+	       "glibc x86-64 rpc_msg layout");
+
+G2M_EXPORT bool_t xdr_netobj(XDR *xdrs, struct netobj *np)
+{
+	return xdr_bytes(xdrs, &np->n_bytes, &np->n_len, MAX_NETOBJ_SZ);
+}
+
+G2M_EXPORT bool_t xdr_opaque_auth(XDR *xdrs, struct opaque_auth *ap)
+{
+	if (xdr_enum(xdrs, &ap->oa_flavor))
+		return xdr_bytes(xdrs, &ap->oa_base, &ap->oa_length,
+				 MAX_AUTH_BYTES);
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_des_block(XDR *xdrs, des_block *blkp)
+{
+	return xdr_opaque(xdrs, (caddr_t)blkp, (u_int)sizeof(des_block));
+}
+
+G2M_EXPORT bool_t xdr_accepted_reply(XDR *xdrs, struct accepted_reply *ar)
+{
+	if (!xdr_opaque_auth(xdrs, &ar->ar_verf))
+		return FALSE;
+	if (!xdr_enum(xdrs, (enum_t *)&ar->ar_stat))
+		return FALSE;
+	switch (ar->ar_stat) {
+	case SUCCESS:
+		if (ar->ar_results.proc == NULL)
+			return TRUE;
+		return (*ar->ar_results.proc)(xdrs, ar->ar_results.where);
+	case PROG_MISMATCH:
+		if (!xdr_u_long(xdrs, &ar->ar_vers.low))
+			return FALSE;
+		return xdr_u_long(xdrs, &ar->ar_vers.high);
+	default:
+		return TRUE;
+	}
+}
+
+G2M_EXPORT bool_t xdr_rejected_reply(XDR *xdrs, struct rejected_reply *rr)
+{
+	if (!xdr_enum(xdrs, (enum_t *)&rr->rj_stat))
+		return FALSE;
+	switch (rr->rj_stat) {
+	case RPC_MISMATCH:
+		if (!xdr_u_long(xdrs, &rr->rj_vers.low))
+			return FALSE;
+		return xdr_u_long(xdrs, &rr->rj_vers.high);
+	case AUTH_ERROR:
+		return xdr_enum(xdrs, (enum_t *)&rr->rj_why);
+	}
+	return FALSE;
+}
+
+static const struct xdr_discrim g2m_reply_dscrm[3] = {
+	{ (int)MSG_ACCEPTED, (xdrproc_t)xdr_accepted_reply },
+	{ (int)MSG_DENIED, (xdrproc_t)xdr_rejected_reply },
+	{ __dontcare__, NULL_xdrproc_t },
+};
+
+G2M_EXPORT bool_t xdr_replymsg(XDR *xdrs, struct rpc_msg *rmsg)
+{
+	if (xdr_u_long(xdrs, &rmsg->rm_xid)
+	    && xdr_enum(xdrs, (enum_t *)&rmsg->rm_direction)
+	    && rmsg->rm_direction == REPLY)
+		return xdr_union(xdrs, (enum_t *)&rmsg->rm_reply.rp_stat,
+				 (char *)&rmsg->rm_reply.ru, g2m_reply_dscrm,
+				 NULL_xdrproc_t);
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_callhdr(XDR *xdrs, struct rpc_msg *cmsg)
+{
+	cmsg->rm_direction = CALL;
+	cmsg->rm_call.cb_rpcvers = RPC_MSG_VERSION;
+	if (xdrs->x_op == XDR_ENCODE
+	    && xdr_u_long(xdrs, &cmsg->rm_xid)
+	    && xdr_enum(xdrs, (enum_t *)&cmsg->rm_direction)
+	    && xdr_u_long(xdrs, &cmsg->rm_call.cb_rpcvers)
+	    && xdr_u_long(xdrs, &cmsg->rm_call.cb_prog))
+		return xdr_u_long(xdrs, &cmsg->rm_call.cb_vers);
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_callmsg(XDR *xdrs, struct rpc_msg *cmsg)
+{
+	if (xdrs->x_op == XDR_ENCODE) {
+		if (cmsg->rm_call.cb_cred.oa_length > MAX_AUTH_BYTES
+		    || cmsg->rm_call.cb_verf.oa_length > MAX_AUTH_BYTES)
+			return FALSE;
+	}
+	if (xdr_u_long(xdrs, &cmsg->rm_xid)
+	    && xdr_enum(xdrs, (enum_t *)&cmsg->rm_direction)
+	    && cmsg->rm_direction == CALL
+	    && xdr_u_long(xdrs, &cmsg->rm_call.cb_rpcvers)
+	    && cmsg->rm_call.cb_rpcvers == RPC_MSG_VERSION
+	    && xdr_u_long(xdrs, &cmsg->rm_call.cb_prog)
+	    && xdr_u_long(xdrs, &cmsg->rm_call.cb_vers)
+	    && xdr_u_long(xdrs, &cmsg->rm_call.cb_proc)
+	    && xdr_opaque_auth(xdrs, &cmsg->rm_call.cb_cred))
+		return xdr_opaque_auth(xdrs, &cmsg->rm_call.cb_verf);
+	return FALSE;
+}
+
+G2M_EXPORT bool_t xdr_authunix_parms(XDR *xdrs,
+				    struct authunix_parms *p)
+{
+	if (xdr_u_long(xdrs, &p->aup_time)
+	    && xdr_string(xdrs, &p->aup_machname, MAX_MACHINE_NAME)
+	    && xdr_u_int(xdrs, &p->aup_uid)
+	    && xdr_u_int(xdrs, &p->aup_gid)
+	    && xdr_array(xdrs, (caddr_t *)&p->aup_gids, &p->aup_len, NGRPS,
+			 (u_int)sizeof(unsigned int),
+			 (xdrproc_t)xdr_u_int))
+		return TRUE;
+	return FALSE;
+}

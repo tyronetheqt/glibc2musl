@@ -12,12 +12,14 @@
  */
 #include "g2m.h"
 
+#include <aio.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <glob.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -226,6 +228,37 @@ G2M_EXPORT ssize_t pwritev64(int fd, const struct iovec *iov, int cnt, g2m_off64
 	return pwritev(fd, iov, cnt, (off_t)off);
 }
 
+/*
+ * POSIX AIO *64 aliases.  On x86-64 glibc's struct aiocb64 and musl's struct
+ * aiocb are both 168 bytes, and every public member (including aio_offset,
+ * which glibc only widens under _FILE_OFFSET_BITS=64) lives at the same
+ * offset.  The remaining members are implementation-private on both sides,
+ * so handing the caller's control block straight to musl is ABI-safe.
+ */
+_Static_assert(sizeof(struct aiocb) == 168,
+	       "musl aiocb must match the glibc x86-64 aiocb64 size");
+_Static_assert(offsetof(struct aiocb, aio_offset) == 128,
+	       "musl aiocb aio_offset must match glibc x86-64 aiocb64");
+
+G2M_EXPORT int aio_read64(void *cb) { return aio_read((struct aiocb *)cb); }
+G2M_EXPORT int aio_write64(void *cb) { return aio_write((struct aiocb *)cb); }
+G2M_EXPORT int aio_error64(const void *cb) { return aio_error((const struct aiocb *)cb); }
+G2M_EXPORT ssize_t aio_return64(void *cb) { return aio_return((struct aiocb *)cb); }
+G2M_EXPORT int aio_cancel64(int fd, void *cb) { return aio_cancel(fd, (struct aiocb *)cb); }
+G2M_EXPORT int aio_fsync64(int op, void *cb) { return aio_fsync(op, (struct aiocb *)cb); }
+
+G2M_EXPORT int aio_suspend64(const void *const list[], int nent,
+			    const struct timespec *timeout)
+{
+	return aio_suspend((const struct aiocb *const *)list, nent, timeout);
+}
+
+G2M_EXPORT int lio_listio64(int mode, void *const list[], int nent,
+			   struct sigevent *sig)
+{
+	return lio_listio(mode, (struct aiocb *const *)list, nent, sig);
+}
+
 G2M_EXPORT int truncate64(const char *path, g2m_off64_t len)
 {
 	return truncate(path, (off_t)len);
@@ -273,6 +306,23 @@ G2M_EXPORT void *mmap64(void *addr, size_t len, int prot, int flags, int fd, g2m
 
 /* ---- stat family ---------------------------------------------------- */
 
+/*
+ * glibc's compatibility xstat entry points take a version tag describing the
+ * layout of the caller's struct stat.  x86-64 only ever used the Linux
+ * layout: sysdeps/unix/sysv/linux/x86/xstatver.h defines _STAT_VER_KERNEL 0,
+ * _STAT_VER_LINUX 1 and _STAT_VER as _STAT_VER_LINUX.  A caller passing
+ * anything else gets EINVAL, exactly as glibc's xstat64.c does.
+ */
+#define G2M_STAT_VER 1
+
+static int g2m_stat_ver_ok(int ver)
+{
+	if (ver == G2M_STAT_VER)
+		return 1;
+	errno = EINVAL;
+	return 0;
+}
+
 G2M_EXPORT int stat64(const char *path, void *buf)
 {
 #if G2M_LP64
@@ -283,6 +333,15 @@ G2M_EXPORT int stat64(const char *path, void *buf)
 }
 
 G2M_EXPORT int fstat64(int fd, void *buf)
+{
+#if G2M_LP64
+	return fstat(fd, (struct stat *)buf);
+#else
+	(void)fd; (void)buf; errno = ENOSYS; return -1;
+#endif
+}
+
+G2M_EXPORT int __fstat64(int fd, void *buf)
 {
 #if G2M_LP64
 	return fstat(fd, (struct stat *)buf);
@@ -311,7 +370,7 @@ G2M_EXPORT int fstatat64(int dirfd, const char *path, void *buf, int flags)
 
 G2M_EXPORT int __xstat64(int ver, const char *path, void *buf)
 {
-	(void)ver;
+	if (!g2m_stat_ver_ok(ver)) return -1;
 #if G2M_LP64
 	return stat(path, (struct stat *)buf);
 #else
@@ -321,7 +380,7 @@ G2M_EXPORT int __xstat64(int ver, const char *path, void *buf)
 
 G2M_EXPORT int __fxstat64(int ver, int fd, void *buf)
 {
-	(void)ver;
+	if (!g2m_stat_ver_ok(ver)) return -1;
 #if G2M_LP64
 	return fstat(fd, (struct stat *)buf);
 #else
@@ -331,7 +390,7 @@ G2M_EXPORT int __fxstat64(int ver, int fd, void *buf)
 
 G2M_EXPORT int __lxstat64(int ver, const char *path, void *buf)
 {
-	(void)ver;
+	if (!g2m_stat_ver_ok(ver)) return -1;
 #if G2M_LP64
 	return lstat(path, (struct stat *)buf);
 #else
@@ -341,7 +400,7 @@ G2M_EXPORT int __lxstat64(int ver, const char *path, void *buf)
 
 G2M_EXPORT int __fxstatat64(int ver, int dirfd, const char *path, void *buf, int flags)
 {
-	(void)ver;
+	if (!g2m_stat_ver_ok(ver)) return -1;
 #if G2M_LP64
 	return fstatat(dirfd, path, (struct stat *)buf, flags);
 #else
@@ -468,6 +527,23 @@ G2M_EXPORT int _IO_fsetpos64(FILE *f, const void *pos) { return fsetpos64(f, pos
 G2M_EXPORT void *readdir64(DIR *d)
 {
 	return (void *)readdir(d);
+}
+
+/*
+ * glibc's struct dirent64 is the same as its struct dirent on x86-64: ino_t
+ * and off_t are already 64-bit.  musl's struct dirent uses the same field
+ * order and offsets (its d_name is a flexible array member), so the caller's
+ * dirent64 buffer is valid for readdir_r.
+ */
+_Static_assert(offsetof(struct dirent, d_ino) == 0, "dirent d_ino layout");
+_Static_assert(offsetof(struct dirent, d_off) == 8, "dirent d_off layout");
+_Static_assert(offsetof(struct dirent, d_reclen) == 16, "dirent d_reclen layout");
+_Static_assert(offsetof(struct dirent, d_type) == 18, "dirent d_type layout");
+_Static_assert(offsetof(struct dirent, d_name) == 19, "dirent d_name layout");
+
+G2M_EXPORT int readdir64_r(DIR *d, void *entry, void **result)
+{
+	return readdir_r(d, (struct dirent *)entry, (struct dirent **)result);
 }
 
 static int g2m_scandir_dir(DIR *d, void ***namelist,

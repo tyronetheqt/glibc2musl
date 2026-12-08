@@ -14,9 +14,14 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Long enough that only a real deadlock reaches it. */
 #define WAIT_MS 5000
@@ -487,6 +492,290 @@ static void test_yield(void)
 		CHECK_ERR(yield(), 0);
 }
 
+static void test_attr_affinity(void)
+{
+	typedef int (*getaff_fn)(const pthread_attr_t *, size_t, cpu_set_t *);
+	typedef int (*setaff_fn)(pthread_attr_t *, size_t, const cpu_set_t *);
+	getaff_fn getaff = (getaff_fn)shim_symbol("pthread_attr_getaffinity_np");
+	setaff_fn setaff = (setaff_fn)shim_symbol("pthread_attr_setaffinity_np");
+	pthread_attr_t attr;
+	cpu_set_t want, got;
+	int r, r2;
+
+	note("attr affinity");
+	if (!getaff || !setaff) return;
+	CHECK_ERR(pthread_attr_init(&attr), 0);
+	CPU_ZERO(&want);
+	CPU_SET(0, &want);
+
+	r = setaff(&attr, sizeof want, &want);
+	if (r == ENOTSUP || r == EINVAL) {
+		/* Documented unsupported: the getter must refuse too. */
+		CPU_ZERO(&got);
+		r2 = getaff(&attr, sizeof got, &got);
+		CHECK(r2 == ENOTSUP || r2 == EINVAL);
+		fprintf(stderr, "pthread_ext: attr affinity unsupported (%d), "
+			"skipped\n", r);
+	} else {
+		CHECK_ERR(r, 0);
+		CPU_ZERO(&got);
+		CHECK_ERR(getaff(&attr, sizeof got, &got), 0);
+		CHECK(CPU_EQUAL(&want, &got));
+	}
+	CHECK_ERR(pthread_attr_destroy(&attr), 0);
+}
+
+static void test_attr_sigmask(void)
+{
+	typedef int (*getsm_fn)(const pthread_attr_t *, sigset_t *);
+	typedef int (*setsm_fn)(pthread_attr_t *, const sigset_t *);
+	getsm_fn getsm = (getsm_fn)shim_symbol("pthread_attr_getsigmask_np");
+	setsm_fn setsm = (setsm_fn)shim_symbol("pthread_attr_setsigmask_np");
+	pthread_attr_t attr;
+	sigset_t want, got;
+	int r;
+
+	note("attr sigmask");
+	if (!getsm || !setsm) return;
+	CHECK_ERR(pthread_attr_init(&attr), 0);
+	sigemptyset(&want);
+	sigaddset(&want, SIGUSR1);
+
+	r = setsm(&attr, &want);
+	if (r == ENOTSUP || r == EINVAL) {
+		sigemptyset(&got);
+		r = getsm(&attr, &got);
+		CHECK(r == ENOTSUP || r == EINVAL);
+		fprintf(stderr, "pthread_ext: attr sigmask unsupported (%d), "
+			"skipped\n", r);
+	} else {
+		CHECK_ERR(r, 0);
+		sigemptyset(&got);
+		CHECK_ERR(getsm(&attr, &got), 0);
+		CHECK(sigismember(&got, SIGUSR1) == 1);
+		CHECK(sigismember(&got, SIGUSR2) == 0);
+	}
+	CHECK_ERR(pthread_attr_destroy(&attr), 0);
+}
+
+static void test_attr_stackaddr(void)
+{
+	typedef int (*getsa_fn)(const pthread_attr_t *, void **);
+	typedef int (*setsa_fn)(pthread_attr_t *, void *);
+	getsa_fn getsa = (getsa_fn)shim_symbol("pthread_attr_getstackaddr");
+	setsa_fn setsa = (setsa_fn)shim_symbol("pthread_attr_setstackaddr");
+	pthread_attr_t attr;
+	void *buf, *got;
+	size_t size;
+
+	note("attr stackaddr");
+	if (!getsa || !setsa) return;
+	buf = malloc(64 * 1024);
+	CHECK(buf != NULL);
+	if (!buf) return;
+
+	CHECK_ERR(pthread_attr_init(&attr), 0);
+	CHECK_ERR(pthread_attr_setstacksize(&attr, 64 * 1024), 0);
+
+	/* A fresh attribute has no stack address, as in glibc. */
+	got = (void *)1;
+	CHECK_ERR(getsa(&attr, &got), 0);
+	CHECK(got == NULL);
+
+	CHECK_ERR(setsa(&attr, buf), 0);
+	got = NULL;
+	CHECK_ERR(getsa(&attr, &got), 0);
+	CHECK(got == buf);
+
+	/* The same base address is what musl's getstack reports. */
+	got = NULL;
+	size = 0;
+	CHECK_ERR(pthread_attr_getstack(&attr, &got, &size), 0);
+	CHECK(got == buf);
+	CHECK(size == 64 * 1024);
+
+	CHECK_ERR(pthread_attr_destroy(&attr), 0);
+	free(buf);
+}
+
+static void test_mutexattr_prioceiling(void)
+{
+	typedef int (*getpc_fn)(const pthread_mutexattr_t *, int *);
+	typedef int (*setpc_fn)(pthread_mutexattr_t *, int);
+	getpc_fn getpc = (getpc_fn)shim_symbol("pthread_mutexattr_getprioceiling");
+	setpc_fn setpc = (setpc_fn)shim_symbol("pthread_mutexattr_setprioceiling");
+	pthread_mutexattr_t attr;
+	int v, r;
+
+	note("mutexattr prioceiling");
+	if (!getpc || !setpc) return;
+	CHECK_ERR(pthread_mutexattr_init(&attr), 0);
+
+	v = -1;
+	r = getpc(&attr, &v);
+	if (r == 0) {
+		CHECK(v >= 0);
+		CHECK_ERR(setpc(&attr, 42), 0);
+		v = -1;
+		CHECK_ERR(getpc(&attr, &v), 0);
+		CHECK(v == 42);
+	} else {
+		CHECK(r == ENOTSUP || r == EINVAL);
+		fprintf(stderr, "pthread_ext: mutexattr prioceiling "
+			"unsupported (%d), skipped\n", r);
+	}
+	CHECK_ERR(pthread_mutexattr_destroy(&attr), 0);
+}
+
+static void test_rwlock_clocklocks(void)
+{
+	pthread_rwlock_t lock;
+	struct timespec ts;
+
+	note("rwlock clock locks");
+	CHECK_ERR(pthread_rwlock_init(&lock, NULL), 0);
+
+	deadline_in(&ts, CLOCK_MONOTONIC, WAIT_MS);
+	CHECK_ERR(pthread_rwlock_clockrdlock(&lock, CLOCK_MONOTONIC, &ts), 0);
+	CHECK_ERR(pthread_rwlock_unlock(&lock), 0);
+
+	deadline_in(&ts, CLOCK_REALTIME, WAIT_MS);
+	CHECK_ERR(pthread_rwlock_clockwrlock(&lock, CLOCK_REALTIME, &ts), 0);
+	CHECK_ERR(pthread_rwlock_unlock(&lock), 0);
+
+	/* An unsupported clock is rejected instead of guessed. */
+	deadline_in(&ts, CLOCK_REALTIME, WAIT_MS);
+	CHECK_ERR(pthread_rwlock_clockrdlock(&lock, (clockid_t)-1, &ts), EINVAL);
+
+	CHECK_ERR(pthread_rwlock_destroy(&lock), 0);
+}
+
+static pthread_mutex_t cw_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cw_cond = PTHREAD_COND_INITIALIZER;
+static int cw_ready;
+static int cw_wake;
+static int cw_result;
+
+static void *cw_waiter(void *arg)
+{
+	struct timespec ts;
+	int r = 0;
+
+	(void)arg;
+	pthread_mutex_lock(&cw_mutex);
+	cw_ready = 1;
+	while (!cw_wake) {
+		deadline_in(&ts, CLOCK_MONOTONIC, WAIT_MS);
+		r = pthread_cond_clockwait(&cw_cond, &cw_mutex,
+					   CLOCK_MONOTONIC, &ts);
+		if (r == ETIMEDOUT && !cw_wake) break;
+	}
+	pthread_mutex_unlock(&cw_mutex);
+	cw_result = r;
+	return NULL;
+}
+
+static void test_cond_clockwait(void)
+{
+	struct timespec ts, pause = { 0, 1000000 };
+	pthread_t t;
+	void *ret = (void *)1;
+	int i, ready = 0, r;
+
+	note("cond clockwait");
+	cw_ready = 0;
+	cw_wake = 0;
+	cw_result = -1;
+	CHECK_ERR(pthread_create(&t, NULL, cw_waiter, NULL), 0);
+
+	for (i = 0; i < WAIT_MS && !ready; i++) {
+		pthread_mutex_lock(&cw_mutex);
+		ready = cw_ready;
+		pthread_mutex_unlock(&cw_mutex);
+		if (!ready) nanosleep(&pause, NULL);
+	}
+	CHECK(ready);
+
+	pthread_mutex_lock(&cw_mutex);
+	cw_wake = 1;
+	pthread_cond_broadcast(&cw_cond);
+	pthread_mutex_unlock(&cw_mutex);
+
+	deadline_in(&ts, CLOCK_REALTIME, WAIT_MS);
+	r = pthread_timedjoin_np(t, &ret, &ts);
+	CHECK_ERR(r, 0);
+	if (r == 0) {
+		CHECK(ret == NULL);
+		CHECK(cw_result == 0);
+	}
+}
+
+static void test_sigqueue(void)
+{
+	typedef int (*sigq_fn)(pthread_t, int, const union sigval);
+	sigq_fn sigq = (sigq_fn)shim_symbol("pthread_sigqueue");
+	sigset_t set, old;
+	struct timespec ts;
+	siginfo_t si;
+	union sigval val;
+	int r, got;
+
+	note("sigqueue");
+	if (!sigq) return;
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	CHECK_ERR(pthread_sigmask(SIG_BLOCK, &set, &old), 0);
+
+	val.sival_int = 0x1234;
+	r = sigq(pthread_self(), SIGUSR1, val);
+	if (r == ENOSYS || r == EINVAL) {
+		fprintf(stderr, "pthread_ext: pthread_sigqueue unsupported "
+			"(%d), skipped\n", r);
+	} else {
+		CHECK_ERR(r, 0);
+		memset(&si, 0, sizeof si);
+		deadline_in(&ts, CLOCK_REALTIME, WAIT_MS);
+		got = sigtimedwait(&set, &si, &ts);
+		CHECK(got == SIGUSR1);
+		if (got == SIGUSR1) {
+			CHECK(si.si_code == SI_QUEUE);
+			CHECK(si.si_value.sival_int == 0x1234);
+		}
+	}
+	CHECK_ERR(pthread_sigmask(SIG_SETMASK, &old, NULL), 0);
+}
+
+static void test_minstack(void)
+{
+	typedef size_t (*minstack_fn)(const pthread_attr_t *);
+	minstack_fn minstack = (minstack_fn)shim_symbol("__pthread_get_minstack");
+	pthread_attr_t attr;
+	size_t v, page;
+
+	note("minstack");
+	if (!minstack) return;
+	CHECK_ERR(pthread_attr_init(&attr), 0);
+	v = minstack(&attr);
+	page = (size_t)sysconf(_SC_PAGESIZE);
+	CHECK(v >= (size_t)PTHREAD_STACK_MIN);
+	CHECK(v >= 16384);
+	CHECK(page == 0 || page == (size_t)-1 || v % page == 0);
+	CHECK_ERR(pthread_attr_destroy(&attr), 0);
+}
+
+static void test_kill_other_threads(void)
+{
+	typedef void (*kill_fn)(void);
+	kill_fn kill = (kill_fn)shim_symbol("pthread_kill_other_threads_np");
+
+	note("kill other threads");
+	if (!kill) return;
+	/* Every helper thread has been joined: the call must be safe and,
+	 * in the shim, is a documented no-op. */
+	kill();
+	CHECK(1);
+}
+
 int main(void)
 {
 	test_rwlockattr();
@@ -495,6 +784,15 @@ int main(void)
 	test_mutex_consistent();
 	test_clockjoin();
 	test_yield();
+	test_attr_affinity();
+	test_attr_sigmask();
+	test_attr_stackaddr();
+	test_mutexattr_prioceiling();
+	test_rwlock_clocklocks();
+	test_cond_clockwait();
+	test_sigqueue();
+	test_minstack();
+	test_kill_other_threads();
 
 	if (failures) {
 		printf("pthread_ext: %d failure(s)\n", failures);

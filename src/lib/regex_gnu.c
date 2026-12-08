@@ -133,6 +133,13 @@ struct g2m_gnu_state {
 /* The 8-byte object glibc programs read and write directly. */
 G2M_EXPORT unsigned long re_syntax_options;
 
+/*
+ * Obsolete failure-count knob kept for source and ABI compatibility.  musl's
+ * engine has no equivalent, so the value is only stored.  glibc's default is
+ * 2000, kept here so programs that read it see the familiar value.
+ */
+G2M_EXPORT int re_max_failures = 2000;
+
 /* ---- real musl entry points ------------------------------------------ */
 
 static void *g2m_regcomp_sym;
@@ -1085,6 +1092,17 @@ G2M_EXPORT void re_set_registers(struct g2m_glibc_regex *bufp,
 	if (!bufp || !regs)
 		return;
 	if (num_regs) {
+		/*
+		 * glibc documents STARTS/ENDS as caller-owned malloc'ed
+		 * arrays but callers (and the original glibc path) also pass
+		 * NULL to mean "allocate for me".  Allocate whichever array
+		 * is missing; a failure leaves it NULL and the next match
+		 * reports an error rather than writing through it.
+		 */
+		if (!starts)
+			starts = malloc(num_regs * sizeof(*starts));
+		if (!ends)
+			ends = malloc(num_regs * sizeof(*ends));
 		bufp->flags = (bufp->flags & ~G2M_FLAG_REGS_MASK) |
 			      G2M_FLAG_REGS_REALLOCATE;
 		regs->num_regs = num_regs;
@@ -1095,4 +1113,144 @@ G2M_EXPORT void re_set_registers(struct g2m_glibc_regex *bufp,
 		regs->num_regs = 0;
 		regs->start = regs->end = NULL;
 	}
+}
+
+/* ---- two-string entry points ----------------------------------------- */
+
+/*
+ * Concatenate STRING1[0,LENGTH1) and STRING2[0,LENGTH2) into a fresh
+ * NUL-terminated buffer and report its length in *TOTAL.  A zero-length
+ * piece may have a NULL pointer.  Returns NULL on invalid arguments or
+ * allocation failure; callers map that to -2.
+ */
+static char *g2m_join(const char *string1, g2m_regoff_t length1,
+		      const char *string2, g2m_regoff_t length2, size_t *total)
+{
+	size_t l1, l2;
+	char *buf;
+
+	if (length1 < 0 || length2 < 0)
+		return NULL;
+	if ((length1 && !string1) || (length2 && !string2))
+		return NULL;
+	l1 = (size_t)length1;
+	l2 = (size_t)length2;
+	if (l1 > SIZE_MAX - l2 - 1)
+		return NULL;
+	buf = malloc(l1 + l2 + 1);
+	if (!buf)
+		return NULL;
+	if (l1)
+		memcpy(buf, string1, l1);
+	if (l2)
+		memcpy(buf + l1, string2, l2);
+	buf[l1 + l2] = '\0';
+	*total = l1 + l2;
+	return buf;
+}
+
+/*
+ * STOP bounds the part of the concatenation the engine may consider.  The
+ * bridge implements that by truncating the subject: a match may then neither
+ * start nor end past STOP.  (glibc keeps the full string and only stops the
+ * matcher, so a word-boundary or '$' exactly at STOP can differ; the
+ * truncation is the conservative reading of "no match exceeding STOP".)
+ */
+G2M_EXPORT g2m_regoff_t re_match_2(struct g2m_glibc_regex *bufp,
+				  const char *string1, g2m_regoff_t length1,
+				  const char *string2, g2m_regoff_t length2,
+				  g2m_regoff_t start,
+				  struct g2m_glibc_registers *regs,
+				  g2m_regoff_t stop)
+{
+	char *buf;
+	size_t total, limit;
+	g2m_regoff_t rc;
+
+	if (stop < 0)
+		return -2;
+	buf = g2m_join(string1, length1, string2, length2, &total);
+	if (!buf)
+		return -2;
+	limit = total;
+	if ((size_t)stop < limit)
+		limit = (size_t)stop;
+	if (limit > (size_t)INT_MAX) {
+		free(buf);
+		return -2;
+	}
+	rc = re_match(bufp, buf, (g2m_regoff_t)limit, start, regs);
+	free(buf);
+	return rc;
+}
+
+G2M_EXPORT g2m_regoff_t re_search_2(struct g2m_glibc_regex *bufp,
+				   const char *string1, g2m_regoff_t length1,
+				   const char *string2, g2m_regoff_t length2,
+				   g2m_regoff_t start, g2m_regoff_t range,
+				   struct g2m_glibc_registers *regs,
+				   g2m_regoff_t stop)
+{
+	char *buf;
+	size_t total, limit;
+	g2m_regoff_t rc;
+
+	if (stop < 0)
+		return -2;
+	buf = g2m_join(string1, length1, string2, length2, &total);
+	if (!buf)
+		return -2;
+	limit = total;
+	if ((size_t)stop < limit)
+		limit = (size_t)stop;
+	if (limit > (size_t)INT_MAX) {
+		free(buf);
+		return -2;
+	}
+	rc = re_search(bufp, buf, (g2m_regoff_t)limit, start, range, regs);
+	free(buf);
+	return rc;
+}
+
+/* ---- 4.2 BSD re_comp/re_exec ----------------------------------------- */
+
+/*
+ * BSD has one static pattern buffer.  It is compiled with the current
+ * re_syntax_options, like re_compile_pattern, and freed on the next compile.
+ * glibc is not thread-safe here either.
+ */
+static struct g2m_glibc_regex g2m_re_comp_buf;
+
+G2M_EXPORT char *re_comp(const char *regex)
+{
+	const char *error;
+
+	if (!regex) {
+		if (!g2m_gnu_state(&g2m_re_comp_buf))
+			return (char *)"No previous regular expression";
+		return NULL;
+	}
+
+	g2m_discard_handle(&g2m_re_comp_buf);
+	memset(&g2m_re_comp_buf, 0, sizeof g2m_re_comp_buf);
+
+	error = re_compile_pattern(regex, strlen(regex), &g2m_re_comp_buf);
+	return (char *)error;
+}
+
+G2M_EXPORT int re_exec(const char *string)
+{
+	g2m_regoff_t rc;
+	size_t len;
+
+	if (!string || !g2m_gnu_state(&g2m_re_comp_buf))
+		return -1;
+	len = strlen(string);
+	if (len > (size_t)INT_MAX)
+		return -1;
+	rc = re_search(&g2m_re_comp_buf, string, (g2m_regoff_t)len, 0,
+		       (g2m_regoff_t)len, NULL);
+	if (rc >= 0)
+		return 1;
+	return rc == -1 ? 0 : -1;
 }

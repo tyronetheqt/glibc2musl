@@ -13,13 +13,16 @@
 #include "g2m.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <mqueue.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
 G2M_EXPORT void __chk_fail(void);
+G2M_EXPORT void __fortify_fail(const char *msg);
 
 /*
  * glibc's checks compare the requested length against the compiler-provided
@@ -194,4 +197,19 @@ G2M_EXPORT int __wctomb_chk(char *s, wchar_t wc, size_t buflen)
 	if (buflen < MB_CUR_MAX)
 		__chk_fail();
 	return wctomb(s, wc);
+}
+
+/* ---- message queues -------------------------------------------------- */
+
+/*
+ * mq_open is variadic: mode and attributes are only read when O_CREAT is
+ * set.  The fortified two-argument form is used when the compiler cannot
+ * see any variadic arguments, so O_CREAT here would let mq_open consume
+ * indeterminate stack values.  glibc rejects that combination instead.
+ */
+G2M_EXPORT mqd_t __mq_open_2(const char *name, int oflag)
+{
+	if (oflag & O_CREAT)
+		__fortify_fail("invalid mq_open call: O_CREAT without mode and attr");
+	return mq_open(name, oflag);
 }

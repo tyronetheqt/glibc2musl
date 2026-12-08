@@ -1,0 +1,53 @@
+/*
+ * Internal argz aliases musl does not provide.
+ *
+ * The public argz/envz API lives in gnu_util.c; glibc additionally exports
+ * the __argz_* spellings declared by <argz.h>, and some applications (and
+ * glibc's own inline wrappers) reference them directly.  Implement them
+ * here with glibc's semantics instead of leaving the names unresolved.
+ */
+#include "g2m.h"
+#include <stddef.h>
+#include <string.h>
+
+G2M_EXPORT size_t __argz_count(const char *argz, size_t len)
+{
+	size_t count = 0;
+
+	while (len > 0) {
+		size_t part = strlen(argz);
+
+		if (part + 1 > len)
+			break;
+		argz += part + 1;
+		len -= part + 1;
+		count++;
+	}
+	return count;
+}
+
+G2M_EXPORT char *__argz_next(const char *argz, size_t argz_len,
+			     const char *entry)
+{
+	if (entry) {
+		if (entry < argz + argz_len)
+			entry = strchr(entry, '\0') + 1;
+		return entry >= argz + argz_len ? NULL : (char *)entry;
+	}
+	return argz_len > 0 ? (char *)argz : NULL;
+}
+
+G2M_EXPORT void __argz_stringify(char *argz, size_t len, int sep)
+{
+	if (len > 0) {
+		while (1) {
+			size_t part = strnlen(argz, len);
+
+			argz += part;
+			len -= part;
+			if (len-- <= 1)
+				break;
+			*argz++ = (char)sep;
+		}
+	}
+}

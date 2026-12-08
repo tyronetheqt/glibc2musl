@@ -55,6 +55,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -64,7 +66,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -213,6 +217,178 @@ _Static_assert(sizeof(struct pmap) == 32, "glibc x86-64 pmap layout");
 _Static_assert(sizeof(struct pmaplist) == 40, "glibc x86-64 pmaplist layout");
 _Static_assert(offsetof(struct pmaplist, pml_next) == 32,
 	       "glibc x86-64 pmaplist layout");
+
+/*
+ * Authentication, service transport and RPC message types.  These mirror
+ * glibc's <rpc/auth.h>, <rpc/svc.h> and <rpc/rpc_msg.h> on x86-64; the
+ * sizes below were checked against a program built with the glibc headers.
+ */
+struct opaque_auth {
+	int oa_flavor;
+	char *oa_base;
+	unsigned int oa_length;
+};
+
+union des_block {
+	struct {
+		uint32_t high;
+		uint32_t low;
+	} key;
+	char c[8];
+};
+
+typedef struct AUTH AUTH;
+struct AUTH {
+	struct opaque_auth ah_cred;
+	struct opaque_auth ah_verf;
+	union des_block ah_key;
+	struct auth_ops {
+		void (*ah_nextverf)(AUTH *);
+		int (*ah_marshal)(AUTH *, XDR *);
+		int (*ah_validate)(AUTH *, struct opaque_auth *);
+		int (*ah_refresh)(AUTH *);
+		void (*ah_destroy)(AUTH *);
+	} *ah_ops;
+	char *ah_private;
+};
+
+enum auth_stat {
+	AUTH_OK = 0,
+	AUTH_BADCRED = 1,
+	AUTH_REJECTEDCRED = 2,
+	AUTH_BADVERF = 3,
+	AUTH_REJECTEDVERF = 4,
+	AUTH_TOOWEAK = 5,
+	AUTH_INVALIDRESP = 6,
+	AUTH_FAILED = 7
+};
+
+struct rpc_msg {
+	unsigned long rm_xid;
+	int rm_direction; /* enum msg_type */
+	union {
+		struct {
+			unsigned long cb_rpcvers;
+			unsigned long cb_prog;
+			unsigned long cb_vers;
+			unsigned long cb_proc;
+			struct opaque_auth cb_cred;
+			struct opaque_auth cb_verf;
+		} RM_cmb;
+		struct {
+			int rp_stat; /* enum reply_stat */
+			union {
+				struct {
+					struct opaque_auth ar_verf;
+					int ar_stat; /* enum accept_stat */
+					union {
+						struct {
+							unsigned long low;
+							unsigned long high;
+						} AR_versions;
+						struct {
+							char *where;
+							g2m_xdrproc_t proc;
+						} AR_results;
+					} ru;
+				} RP_ar;
+				struct {
+					int rj_stat; /* enum reject_stat */
+					union {
+						struct {
+							unsigned long low;
+							unsigned long high;
+						} RJ_versions;
+						int RJ_why; /* enum auth_stat */
+					} ru;
+				} RP_dr;
+			} ru;
+		} RM_rmb;
+	} ru;
+};
+
+enum xprt_stat {
+	XPRT_DIED,
+	XPRT_MOREREQS,
+	XPRT_IDLE
+};
+
+typedef struct SVCXPRT SVCXPRT;
+struct SVCXPRT {
+	int xp_sock;
+	unsigned short xp_port;
+	const struct xp_ops {
+		bool_t (*xp_recv)(SVCXPRT *, struct rpc_msg *);
+		enum xprt_stat (*xp_stat)(SVCXPRT *);
+		bool_t (*xp_getargs)(SVCXPRT *, g2m_xdrproc_t, char *);
+		bool_t (*xp_reply)(SVCXPRT *, struct rpc_msg *);
+		bool_t (*xp_freeargs)(SVCXPRT *, g2m_xdrproc_t, char *);
+		void (*xp_destroy)(SVCXPRT *);
+	} *xp_ops;
+	int xp_addrlen;
+	struct sockaddr_in xp_raddr;
+	struct opaque_auth xp_verf;
+	char *xp_p1;
+	char *xp_p2;
+	char xp_pad[256];
+};
+
+struct svc_req {
+	unsigned long rq_prog;
+	unsigned long rq_vers;
+	unsigned long rq_proc;
+	struct opaque_auth rq_cred;
+	char *rq_clntcred;
+	SVCXPRT *rq_xprt;
+};
+
+struct rpc_createerr {
+	enum clnt_stat cf_stat;
+	struct rpc_err cf_error;
+};
+
+_Static_assert(sizeof(struct opaque_auth) == 24, "glibc opaque_auth layout");
+_Static_assert(offsetof(struct opaque_auth, oa_base) == 8,
+	       "glibc opaque_auth layout");
+_Static_assert(sizeof(AUTH) == 72, "glibc AUTH layout");
+_Static_assert(offsetof(AUTH, ah_verf) == 24, "glibc AUTH layout");
+_Static_assert(offsetof(AUTH, ah_ops) == 56, "glibc AUTH layout");
+_Static_assert(offsetof(AUTH, ah_private) == 64, "glibc AUTH layout");
+_Static_assert(sizeof(struct auth_ops) == 40, "glibc auth_ops layout");
+_Static_assert(sizeof(SVCXPRT) == 336, "glibc SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_ops) == 8, "glibc SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_addrlen) == 16, "glibc SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_raddr) == 20, "glibc SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_verf) == 40, "glibc SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_p1) == 64, "glibc SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_p2) == 72, "glibc SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_pad) == 80, "glibc SVCXPRT layout");
+_Static_assert(sizeof(struct xp_ops) == 48, "glibc xp_ops layout");
+_Static_assert(sizeof(struct svc_req) == 64, "glibc svc_req layout");
+_Static_assert(offsetof(struct svc_req, rq_cred) == 24,
+	       "glibc svc_req layout");
+_Static_assert(offsetof(struct svc_req, rq_clntcred) == 48,
+	       "glibc svc_req layout");
+_Static_assert(offsetof(struct svc_req, rq_xprt) == 56,
+	       "glibc svc_req layout");
+_Static_assert(sizeof(struct rpc_msg) == 96, "glibc rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru) == 16, "glibc rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_cmb.cb_prog) == 24,
+	       "glibc rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_cmb.cb_cred) == 48,
+	       "glibc rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_cmb.cb_verf) == 72,
+	       "glibc rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_rmb.ru.RP_ar) == 24,
+	       "glibc rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_rmb.ru.RP_ar.ar_stat) == 48,
+	       "glibc rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_rmb.ru.RP_ar.ru) == 56,
+	       "glibc rpc_msg layout");
+_Static_assert(sizeof(struct rpc_createerr) == 32,
+	       "glibc rpc_createerr layout");
+_Static_assert(offsetof(struct rpc_createerr, cf_error) == 8,
+	       "glibc rpc_createerr layout");
 
 /* ------------------------------------------------------------------ */
 /* Memory XDR stream (the equivalent of glibc's xdrmem_create).        */
@@ -490,12 +666,18 @@ G2M_EXPORT bool_t xdr_pmaplist(XDR *xdrs, struct pmaplist **rp)
 #define G2M_ACCEPT_SYSTEM_ERR 5u
 
 #define G2M_AUTH_NULL 0u
+#define G2M_AUTH_UNIX 1u
+
+#define G2M_REJECT_RPC_MISMATCH 0u
+#define G2M_REJECT_AUTH_ERROR 1u
 
 #define G2M_PMAPPORT 111u
 #define G2M_PMAPPROG 100000UL
 #define G2M_PMAPVERS 2UL
 #define G2M_PMAPPROC_GETPORT 3UL
 #define G2M_PMAPPROC_DUMP 4UL
+#define G2M_PMAPPROC_SET 1UL
+#define G2M_PMAPPROC_UNSET 2UL
 
 #define G2M_RPC_BUF_SIZE (64u * 1024u)
 #define G2M_PMAP_TIMEOUT_SEC 5
@@ -533,6 +715,307 @@ static const struct clnt_ops g2m_clnt_ops = {
 	g2m_clnt_destroy,
 	g2m_clnt_control,
 };
+
+/* ------------------------------------------------------------------ */
+/* Global RPC objects.                                                */
+
+G2M_EXPORT struct rpc_createerr rpc_createerr;
+G2M_EXPORT fd_set svc_fdset;
+G2M_EXPORT struct pollfd *svc_pollfd;
+G2M_EXPORT int svc_max_pollfd;
+G2M_EXPORT struct opaque_auth _null_auth;
+G2M_EXPORT struct {
+	unsigned long ncachehits;
+	unsigned long ncachereplays;
+	unsigned long ncachemisses;
+} svcauthdes_stats;
+
+/* ------------------------------------------------------------------ */
+/* Authentication.                                                    */
+
+#define G2M_MAX_AUTH_BYTES 400
+
+static bool_t g2m_xdr_opaque_auth(XDR *xdrs, const struct opaque_auth *oa)
+{
+	uint32_t v;
+	unsigned int pad;
+	char zero[3] = { 0, 0, 0 };
+
+	if (xdrs->x_op == XDR_FREE)
+		return G2M_TRUE;
+	v = (uint32_t)oa->oa_flavor;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	v = oa->oa_length;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	pad = (4u - (oa->oa_length & 3u)) & 3u;
+	if (oa->oa_length != 0) {
+		if (xdrs->x_op == XDR_ENCODE) {
+			if (!XDR_PUTBYTES(xdrs, oa->oa_base, oa->oa_length))
+				return G2M_FALSE;
+			if (pad && !XDR_PUTBYTES(xdrs, zero, pad))
+				return G2M_FALSE;
+		} else {
+			if (!XDR_GETBYTES(xdrs, oa->oa_base, oa->oa_length))
+				return G2M_FALSE;
+			if (pad && !XDR_GETBYTES(xdrs, zero, pad))
+				return G2M_FALSE;
+		}
+	}
+	return G2M_TRUE;
+}
+
+static void g2m_authnone_nextverf(AUTH *auth)
+{
+	(void)auth;
+}
+
+static int g2m_authnone_marshal(AUTH *auth, XDR *xdrs)
+{
+	if (auth == NULL || xdrs == NULL)
+		return 0;
+	return g2m_xdr_opaque_auth(xdrs, &auth->ah_cred) &&
+	       g2m_xdr_opaque_auth(xdrs, &auth->ah_verf);
+}
+
+static int g2m_authnone_validate(AUTH *auth, struct opaque_auth *verf)
+{
+	(void)auth;
+	(void)verf;
+	return 1;
+}
+
+static int g2m_authnone_refresh(AUTH *auth)
+{
+	(void)auth;
+	return 0;
+}
+
+static void g2m_authnone_destroy(AUTH *auth)
+{
+	(void)auth;
+}
+
+static const struct auth_ops g2m_authnone_ops = {
+	g2m_authnone_nextverf,
+	g2m_authnone_marshal,
+	g2m_authnone_validate,
+	g2m_authnone_refresh,
+	g2m_authnone_destroy,
+};
+
+G2M_EXPORT AUTH *authnone_create(void)
+{
+	static AUTH auth;
+	static int initialised;
+
+	if (!initialised) {
+		auth.ah_cred = _null_auth;
+		auth.ah_verf = _null_auth;
+		auth.ah_ops = (struct auth_ops *)&g2m_authnone_ops;
+		auth.ah_private = NULL;
+		initialised = 1;
+	}
+	return &auth;
+}
+
+struct g2m_audata {
+	struct opaque_auth au_cred;
+	char au_marshed[G2M_MAX_AUTH_BYTES];
+	unsigned int au_mpos;
+};
+
+static void g2m_authunix_nextverf(AUTH *auth)
+{
+	(void)auth;
+}
+
+static int g2m_authunix_marshal(AUTH *auth, XDR *xdrs)
+{
+	struct g2m_audata *au;
+
+	if (auth == NULL || xdrs == NULL || auth->ah_private == NULL)
+		return 0;
+	au = (struct g2m_audata *)auth->ah_private;
+	if (xdrs->x_op != XDR_ENCODE)
+		return 0;
+	return XDR_PUTBYTES(xdrs, au->au_marshed, au->au_mpos);
+}
+
+static int g2m_authunix_validate(AUTH *auth, struct opaque_auth *verf)
+{
+	(void)auth;
+	(void)verf;
+	return 1;
+}
+
+static int g2m_authunix_refresh(AUTH *auth)
+{
+	(void)auth;
+	return 0;
+}
+
+static void g2m_authunix_destroy(AUTH *auth)
+{
+	struct g2m_audata *au;
+
+	if (auth == NULL)
+		return;
+	au = (struct g2m_audata *)auth->ah_private;
+	if (au != NULL) {
+		free(au->au_cred.oa_base);
+		free(au);
+	}
+	free(auth);
+}
+
+static const struct auth_ops g2m_authunix_ops = {
+	g2m_authunix_nextverf,
+	g2m_authunix_marshal,
+	g2m_authunix_validate,
+	g2m_authunix_refresh,
+	g2m_authunix_destroy,
+};
+
+/*
+ * Serialises an AUTH_UNIX credential (RFC 1057 section 9.2) by hand: the
+ * XDR primitives are local to this file and xdr_opaque_auth belongs to the
+ * XDR layer.
+ */
+G2M_EXPORT AUTH *authunix_create(char *machname, unsigned int uid,
+				 unsigned int gid, int len,
+				 unsigned int *aup_gids)
+{
+	AUTH *auth;
+	struct g2m_audata *au;
+	XDR xdrs;
+	char tmp[G2M_MAX_AUTH_BYTES];
+	uint32_t v, credlen, start, mlen;
+	unsigned int pad, i;
+	size_t need;
+
+	if (len < 0)
+		len = 0;
+	mlen = machname != NULL ? (uint32_t)strlen(machname) : 0;
+	if (mlen > 255)
+		mlen = 255;
+	need = 4 + 4 + 4 + 4 + ((mlen + 3u) & ~3u) + 4 + 4 + 4 +
+	       (size_t)len * 4 + 8;
+	if (need > G2M_MAX_AUTH_BYTES) {
+		errno = EINVAL;
+		return NULL;
+	}
+
+	auth = calloc(1, sizeof(*auth));
+	au = calloc(1, sizeof(*au));
+	if (auth == NULL || au == NULL) {
+		free(auth);
+		free(au);
+		errno = ENOMEM;
+		return NULL;
+	}
+
+	g2m_mem_xdr_create(&xdrs, tmp, sizeof tmp, XDR_ENCODE);
+	v = G2M_AUTH_UNIX;
+	if (!g2m_xdr_uint32(&xdrs, &v))
+		goto fail;
+	v = 0; /* credential length, patched below */
+	if (!g2m_xdr_uint32(&xdrs, &v))
+		goto fail;
+	start = (uint32_t)(xdrs.x_private - xdrs.x_base);
+	v = (uint32_t)time(NULL);
+	if (!g2m_xdr_uint32(&xdrs, &v))
+		goto fail;
+	v = mlen;
+	if (!g2m_xdr_uint32(&xdrs, &v))
+		goto fail;
+	if (mlen != 0 && !XDR_PUTBYTES(&xdrs, machname, mlen))
+		goto fail;
+	pad = (4u - (mlen & 3u)) & 3u;
+	if (pad) {
+		char zero[3] = { 0, 0, 0 };
+
+		if (!XDR_PUTBYTES(&xdrs, zero, pad))
+			goto fail;
+	}
+	v = uid;
+	if (!g2m_xdr_uint32(&xdrs, &v))
+		goto fail;
+	v = gid;
+	if (!g2m_xdr_uint32(&xdrs, &v))
+		goto fail;
+	v = (uint32_t)len;
+	if (!g2m_xdr_uint32(&xdrs, &v))
+		goto fail;
+	for (i = 0; i < (unsigned int)len; i++) {
+		v = aup_gids != NULL ? (uint32_t)aup_gids[i] : 0;
+		if (!g2m_xdr_uint32(&xdrs, &v))
+			goto fail;
+	}
+	credlen = (uint32_t)(xdrs.x_private - xdrs.x_base) - start;
+	v = htonl(credlen);
+	memcpy(tmp + start - 4, &v, 4);
+
+	v = 0; /* verifier: AUTH_NULL, length 0 */
+	if (!g2m_xdr_uint32(&xdrs, &v) || !g2m_xdr_uint32(&xdrs, &v))
+		goto fail;
+	au->au_mpos = (unsigned int)(xdrs.x_private - xdrs.x_base);
+	memcpy(au->au_marshed, tmp, au->au_mpos);
+
+	au->au_cred.oa_flavor = (int)G2M_AUTH_UNIX;
+	au->au_cred.oa_length = credlen;
+	au->au_cred.oa_base = malloc(credlen);
+	if (au->au_cred.oa_base == NULL) {
+		errno = ENOMEM;
+		goto fail;
+	}
+	memcpy(au->au_cred.oa_base, tmp + start, credlen);
+
+	auth->ah_cred = au->au_cred;
+	auth->ah_verf = _null_auth;
+	auth->ah_ops = (struct auth_ops *)&g2m_authunix_ops;
+	auth->ah_private = (char *)au;
+	return auth;
+
+fail:
+	free(au);
+	free(auth);
+	errno = EINVAL;
+	return NULL;
+}
+
+G2M_EXPORT AUTH *authunix_create_default(void)
+{
+	char machname[256];
+	unsigned int *gids = NULL;
+	int ngroups, len;
+	unsigned int uid, gid;
+	AUTH *auth;
+
+	if (gethostname(machname, sizeof machname) < 0)
+		machname[0] = '\0';
+	machname[sizeof machname - 1] = '\0';
+	uid = (unsigned int)geteuid();
+	gid = (unsigned int)getegid();
+
+	ngroups = getgroups(0, NULL);
+	if (ngroups > 0) {
+		gids = malloc((size_t)ngroups * sizeof(*gids));
+		if (gids == NULL) {
+			errno = ENOMEM;
+			return NULL;
+		}
+		len = getgroups(ngroups, (gid_t *)gids);
+		if (len < 0)
+			len = 0;
+	} else {
+		len = 0;
+	}
+	auth = authunix_create(machname, uid, gid, len, gids);
+	free(gids);
+	return auth;
+}
 
 /* ------------------------------------------------------------------ */
 /* Time, poll and socket helpers.                                     */
@@ -728,19 +1211,9 @@ static bool_t g2m_xdr_skip(XDR *xdrs, uint32_t len)
 	return XDR_SETPOS(xdrs, (unsigned int)(pos + padded));
 }
 
-static bool_t g2m_xdr_auth_null(XDR *xdrs)
-{
-	uint32_t v = G2M_AUTH_NULL;
-
-	if (!g2m_xdr_uint32(xdrs, &v))
-		return G2M_FALSE;
-	v = 0; /* credential/verifier length */
-	return g2m_xdr_uint32(xdrs, &v);
-}
-
 static bool_t g2m_xdr_call_header(XDR *xdrs, uint32_t xid,
 				  unsigned long prog, unsigned long vers,
-				  unsigned long proc)
+				  unsigned long proc, AUTH *auth)
 {
 	uint32_t v;
 
@@ -766,9 +1239,11 @@ static bool_t g2m_xdr_call_header(XDR *xdrs, uint32_t xid,
 	v = (uint32_t)proc;
 	if (!g2m_xdr_uint32(xdrs, &v))
 		return G2M_FALSE;
-	if (!g2m_xdr_auth_null(xdrs)) /* credential */
+	if (auth == NULL)
+		auth = authnone_create();
+	if (!g2m_xdr_opaque_auth(xdrs, &auth->ah_cred))
 		return G2M_FALSE;
-	return g2m_xdr_auth_null(xdrs); /* verifier */
+	return g2m_xdr_opaque_auth(xdrs, &auth->ah_verf);
 }
 
 /*
@@ -928,7 +1403,8 @@ static enum clnt_stat g2m_rpc_call(CLIENT *cl, unsigned long proc,
 
 	xid = g2m_next_xid();
 	g2m_mem_xdr_create(&out_xdrs, callbuf, G2M_RPC_BUF_SIZE, XDR_ENCODE);
-	if (!g2m_xdr_call_header(&out_xdrs, xid, p->prog, p->vers, proc)) {
+	if (!g2m_xdr_call_header(&out_xdrs, xid, p->prog, p->vers, proc,
+				 (AUTH *)cl->cl_auth)) {
 		stat = RPC_CANTENCODEARGS;
 		goto done;
 	}
@@ -951,7 +1427,9 @@ static enum clnt_stat g2m_rpc_call(CLIENT *cl, unsigned long proc,
 				break;
 			}
 			if (now >= next_send) {
-				n = send(p->fd, callbuf, call_len, 0);
+				n = sendto(p->fd, callbuf, call_len, 0,
+					   (struct sockaddr *)&p->addr,
+					   sizeof(p->addr));
 				if (n < 0) {
 					if (errno == EINTR)
 						continue;
@@ -981,7 +1459,8 @@ static enum clnt_stat g2m_rpc_call(CLIENT *cl, unsigned long proc,
 			}
 			if (r == 0)
 				continue; /* retransmit */
-			n = recv(p->fd, replybuf, G2M_RPC_BUF_SIZE, 0);
+			n = recvfrom(p->fd, replybuf, G2M_RPC_BUF_SIZE, 0,
+				     NULL, NULL);
 			if (n < 0) {
 				if (errno == EINTR || errno == EAGAIN ||
 				    errno == EWOULDBLOCK)
@@ -1160,56 +1639,77 @@ static bool_t g2m_clnt_control(CLIENT *cl, int request, char *info)
 /* ------------------------------------------------------------------ */
 /* Client creation and the portmapper lookup.                         */
 
-static CLIENT *g2m_rpc_client_create(const struct sockaddr_in *addr,
-				     unsigned long prog, unsigned long vers,
-				     int proto)
+static void g2m_set_create_error(enum clnt_stat stat, int err)
+{
+	rpc_createerr.cf_stat = stat;
+	rpc_createerr.cf_error.re_status = stat;
+	if (stat == RPC_SYSTEMERROR)
+		rpc_createerr.cf_error.ru.RE_errno = err;
+	else
+		rpc_createerr.cf_error.ru.RE_errno = 0;
+}
+
+/*
+ * Allocates a CLIENT around an IPv4 socket.  When sockp is non-NULL the
+ * caller's descriptor is used as-is (and *sockp is updated when a socket
+ * had to be created); otherwise a private socket is created and owned.
+ */
+static CLIENT *g2m_client_make(struct sockaddr_in *addr, unsigned long prog,
+			       unsigned long vers, int proto, int *sockp)
 {
 	int type = proto == IPPROTO_UDP ? SOCK_DGRAM : SOCK_STREAM;
-	int fd;
+	int fd, made = 0;
 	struct g2m_rpc_priv *p;
 	CLIENT *cl;
 
-	if (proto != IPPROTO_UDP && proto != IPPROTO_TCP) {
+	if (addr == NULL || (proto != IPPROTO_UDP && proto != IPPROTO_TCP)) {
 		errno = EPFNOSUPPORT;
+		g2m_set_create_error(RPC_SYSTEMERROR, EPFNOSUPPORT);
 		return NULL;
 	}
-	fd = socket(AF_INET, type, proto);
-	if (fd < 0)
-		return NULL;
+	if (sockp != NULL && *sockp >= 0) {
+		fd = *sockp;
+	} else {
+		fd = socket(AF_INET, type, proto);
+		if (fd < 0) {
+			g2m_set_create_error(RPC_SYSTEMERROR, errno);
+			return NULL;
+		}
+		made = 1;
+		if (sockp != NULL)
+			*sockp = fd;
+	}
+
+	if (proto == IPPROTO_TCP && made) {
+		if (g2m_tcp_connect(fd, addr, G2M_TCP_CONNECT_TIMEOUT_MS) < 0) {
+			int saved = errno;
+
+			close(fd);
+			if (sockp != NULL)
+				*sockp = -1;
+			errno = saved;
+			g2m_set_create_error(RPC_SYSTEMERROR, saved);
+			return NULL;
+		}
+	}
+
 	p = calloc(1, sizeof(*p));
 	cl = calloc(1, sizeof(*cl));
 	if (p == NULL || cl == NULL) {
 		free(p);
 		free(cl);
-		close(fd);
+		if (made) {
+			close(fd);
+			if (sockp != NULL)
+				*sockp = -1;
+		}
 		errno = ENOMEM;
+		g2m_set_create_error(RPC_SYSTEMERROR, ENOMEM);
 		return NULL;
 	}
 
-	if (proto == IPPROTO_TCP) {
-		if (g2m_tcp_connect(fd, addr, G2M_TCP_CONNECT_TIMEOUT_MS) < 0) {
-			int saved = errno;
-
-			free(p);
-			free(cl);
-			close(fd);
-			errno = saved;
-			return NULL;
-		}
-	} else {
-		if (connect(fd, (const struct sockaddr *)addr, sizeof(*addr)) < 0) {
-			int saved = errno;
-
-			free(p);
-			free(cl);
-			close(fd);
-			errno = saved;
-			return NULL;
-		}
-	}
-
 	p->fd = fd;
-	p->closefd = 1;
+	p->closefd = made;
 	p->proto = proto;
 	p->addr = *addr;
 	p->prog = prog;
@@ -1220,10 +1720,81 @@ static CLIENT *g2m_rpc_client_create(const struct sockaddr_in *addr,
 	p->timeout.tv_usec = 0;
 	p->last_error.re_status = RPC_SUCCESS;
 
-	cl->cl_auth = NULL; /* AUTH_NULL */
+	cl->cl_auth = authnone_create();
 	cl->cl_ops = (struct clnt_ops *)&g2m_clnt_ops;
 	cl->cl_private = (char *)p;
 	return cl;
+}
+
+static CLIENT *g2m_rpc_client_create(const struct sockaddr_in *addr,
+				     unsigned long prog, unsigned long vers,
+				     int proto)
+{
+	return g2m_client_make((struct sockaddr_in *)addr, prog, vers, proto,
+			       NULL);
+}
+
+/* AUTH_NULL client creators over the caller's socket descriptor. */
+G2M_EXPORT CLIENT *clntudp_bufcreate(struct sockaddr_in *raddr,
+				    unsigned long program,
+				    unsigned long version,
+				    struct timeval wait, int *sockp,
+				    unsigned int sendsz, unsigned int recvsz)
+{
+	CLIENT *cl;
+
+	(void)sendsz;
+	(void)recvsz;
+	cl = g2m_client_make(raddr, program, version, IPPROTO_UDP, sockp);
+	if (cl != NULL) {
+		struct g2m_rpc_priv *p = (struct g2m_rpc_priv *)cl->cl_private;
+
+		p->retry = wait;
+	}
+	return cl;
+}
+
+G2M_EXPORT CLIENT *clntudp_create(struct sockaddr_in *raddr,
+				 unsigned long program, unsigned long version,
+				 struct timeval wait, int *sockp)
+{
+	return clntudp_bufcreate(raddr, program, version, wait, sockp,
+				G2M_RPC_BUF_SIZE, G2M_RPC_BUF_SIZE);
+}
+
+G2M_EXPORT CLIENT *clnttcp_create(struct sockaddr_in *raddr,
+				 unsigned long prog, unsigned long version,
+				 int *sockp, unsigned int sendsz,
+				 unsigned int recvsz)
+{
+	(void)sendsz;
+	(void)recvsz;
+	return g2m_client_make(raddr, prog, version, IPPROTO_TCP, sockp);
+}
+
+G2M_EXPORT CLIENT *clntraw_create(unsigned long prog, unsigned long vers)
+{
+	(void)prog;
+	(void)vers;
+	errno = ENOTSUP;
+	g2m_set_create_error(RPC_SYSTEMERROR, ENOTSUP);
+	return NULL;
+}
+
+G2M_EXPORT CLIENT *clntunix_create(struct sockaddr_un *raddr,
+				  unsigned long prog, unsigned long vers,
+				  int *sockp, unsigned int sendsz,
+				  unsigned int recvsz)
+{
+	(void)raddr;
+	(void)prog;
+	(void)vers;
+	(void)sockp;
+	(void)sendsz;
+	(void)recvsz;
+	errno = ENOTSUP;
+	g2m_set_create_error(RPC_SYSTEMERROR, ENOTSUP);
+	return NULL;
 }
 
 static unsigned short g2m_rpcbind_port(void)
@@ -1243,34 +1814,64 @@ static unsigned short g2m_rpcbind_port(void)
 static unsigned short g2m_pmap_getport(struct sockaddr_in *addr,
 				       unsigned long program,
 				       unsigned long version,
-				       unsigned int protocol)
+				       unsigned int protocol,
+				       enum clnt_stat *statp)
 {
 	struct sockaddr_in pmap_addr = *addr;
 	struct pmap parms;
 	struct timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
 	unsigned long port = 0;
+	enum clnt_stat stat;
+	int sock = -1;
 	CLIENT *cl;
 
+	if (statp != NULL)
+		*statp = RPC_SUCCESS;
 	pmap_addr.sin_port = htons(g2m_rpcbind_port());
-	cl = g2m_rpc_client_create(&pmap_addr, G2M_PMAPPROG, G2M_PMAPVERS,
-				   protocol == IPPROTO_TCP ? IPPROTO_TCP :
-							    IPPROTO_UDP);
-	if (cl == NULL)
+	cl = g2m_client_make(&pmap_addr, G2M_PMAPPROG, G2M_PMAPVERS,
+			     protocol == IPPROTO_TCP ? IPPROTO_TCP :
+						      IPPROTO_UDP,
+			     &sock);
+	if (cl == NULL) {
+		if (statp != NULL)
+			*statp = RPC_SYSTEMERROR;
 		return 0;
+	}
 
 	parms.pm_prog = program;
 	parms.pm_vers = version;
 	parms.pm_prot = protocol;
 	parms.pm_port = 0;
-	if (g2m_clnt_call(cl, G2M_PMAPPROC_GETPORT,
-			  (g2m_xdrproc_t)g2m_xdr_pmap_proc, &parms,
-			  (g2m_xdrproc_t)g2m_xdr_ulong, &port, tv) != RPC_SUCCESS)
-		port = 0;
+	stat = g2m_clnt_call(cl, G2M_PMAPPROC_GETPORT,
+			     (g2m_xdrproc_t)g2m_xdr_pmap_proc, &parms,
+			     (g2m_xdrproc_t)g2m_xdr_ulong, &port, tv);
 	g2m_clnt_destroy(cl);
 
+	if (stat == RPC_SUCCESS && port == 0)
+		stat = RPC_PROGNOTREGISTERED;
 	if (port > 65535)
 		port = 0;
+	if (statp != NULL)
+		*statp = stat;
 	return (unsigned short)port;
+}
+
+G2M_EXPORT unsigned short pmap_getport(struct sockaddr_in *address,
+				       unsigned long program,
+				       unsigned long version,
+				       unsigned int protocol)
+{
+	enum clnt_stat stat;
+	unsigned short port;
+
+	if (address == NULL) {
+		g2m_set_create_error(RPC_UNKNOWNADDR, EINVAL);
+		return 0;
+	}
+	port = g2m_pmap_getport(address, program, version, protocol, &stat);
+	if (port == 0)
+		g2m_set_create_error(stat, 0);
+	return port;
 }
 
 G2M_EXPORT CLIENT *clnt_create(const char *hostname, unsigned long prog,
@@ -1283,6 +1884,7 @@ G2M_EXPORT CLIENT *clnt_create(const char *hostname, unsigned long prog,
 
 	if (hostname == NULL || proto == NULL) {
 		errno = EINVAL;
+		g2m_set_create_error(RPC_SYSTEMERROR, EINVAL);
 		return NULL;
 	}
 	if (strcmp(proto, "udp") == 0)
@@ -1292,9 +1894,11 @@ G2M_EXPORT CLIENT *clnt_create(const char *hostname, unsigned long prog,
 	else if (strcmp(proto, "unix") == 0) {
 		/* AF_UNIX RPC transport is not implemented. */
 		errno = ENOTSUP;
+		g2m_set_create_error(RPC_SYSTEMERROR, ENOTSUP);
 		return NULL;
 	} else {
 		errno = EPFNOSUPPORT;
+		g2m_set_create_error(RPC_SYSTEMERROR, EPFNOSUPPORT);
 		return NULL;
 	}
 
@@ -1305,19 +1909,1384 @@ G2M_EXPORT CLIENT *clnt_create(const char *hostname, unsigned long prog,
 	rc = getaddrinfo(hostname, NULL, &hints, &res);
 	if (rc != 0 || res == NULL) {
 		errno = EHOSTUNREACH;
+		g2m_set_create_error(RPC_UNKNOWNHOST, 0);
 		return NULL;
 	}
 	memcpy(&sin, res->ai_addr, sizeof sin);
 	freeaddrinfo(res);
 	sin.sin_port = 0;
 
-	port = g2m_pmap_getport(&sin, prog, vers, (unsigned int)proto_num);
+	port = g2m_pmap_getport(&sin, prog, vers, (unsigned int)proto_num,
+				NULL);
 	if (port == 0) {
 		errno = ENOENT; /* no binder answer or program not registered */
+		g2m_set_create_error(RPC_PROGNOTREGISTERED, 0);
 		return NULL;
 	}
 	sin.sin_port = htons(port);
 	return g2m_rpc_client_create(&sin, prog, vers, proto_num);
+}
+
+/* ------------------------------------------------------------------ */
+/* Error reporting, matching glibc's clnt_perr.c strings.             */
+
+struct g2m_rpc_errtab {
+	enum clnt_stat status;
+	const char *message;
+};
+
+static const struct g2m_rpc_errtab g2m_rpc_errlist[] = {
+	{ RPC_SUCCESS, "RPC: Success" },
+	{ RPC_CANTENCODEARGS, "RPC: Can't encode arguments" },
+	{ RPC_CANTDECODERES, "RPC: Can't decode result" },
+	{ RPC_CANTSEND, "RPC: Unable to send" },
+	{ RPC_CANTRECV, "RPC: Unable to receive" },
+	{ RPC_TIMEDOUT, "RPC: Timed out" },
+	{ RPC_VERSMISMATCH, "RPC: Incompatible versions of RPC" },
+	{ RPC_AUTHERROR, "RPC: Authentication error" },
+	{ RPC_PROGUNAVAIL, "RPC: Program unavailable" },
+	{ RPC_PROGVERSMISMATCH, "RPC: Program/version mismatch" },
+	{ RPC_PROCUNAVAIL, "RPC: Procedure unavailable" },
+	{ RPC_CANTDECODEARGS, "RPC: Server can't decode arguments" },
+	{ RPC_SYSTEMERROR, "RPC: Remote system error" },
+	{ RPC_UNKNOWNHOST, "RPC: Unknown host" },
+	{ RPC_UNKNOWNPROTO, "RPC: Unknown protocol" },
+	{ RPC_RPCBFAILURE, "RPC: Port mapper failure" },
+	{ RPC_PROGNOTREGISTERED, "RPC: Program not registered" },
+	{ RPC_FAILED, "RPC: Failed (unspecified error)" },
+};
+
+static const char *g2m_auth_errmsg(enum auth_stat stat)
+{
+	switch (stat) {
+	case AUTH_OK:
+		return "Authentication OK";
+	case AUTH_BADCRED:
+		return "Invalid client credential";
+	case AUTH_REJECTEDCRED:
+		return "Server rejected credential";
+	case AUTH_BADVERF:
+		return "Invalid client verifier";
+	case AUTH_REJECTEDVERF:
+		return "Server rejected verifier";
+	case AUTH_TOOWEAK:
+		return "Client credential too weak";
+	case AUTH_INVALIDRESP:
+		return "Invalid server verifier";
+	case AUTH_FAILED:
+		return "Failed (unspecified error)";
+	}
+	return NULL;
+}
+
+G2M_EXPORT char *clnt_sperrno(enum clnt_stat stat)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof g2m_rpc_errlist / sizeof g2m_rpc_errlist[0];
+	     i++) {
+		if (g2m_rpc_errlist[i].status == stat)
+			return (char *)g2m_rpc_errlist[i].message;
+	}
+	return (char *)"RPC: (unknown error code)";
+}
+
+G2M_EXPORT void clnt_perrno(enum clnt_stat num)
+{
+	fputs(clnt_sperrno(num), stderr);
+}
+
+G2M_EXPORT char *clnt_sperror(CLIENT *cl, const char *msg)
+{
+	static char buf[1024];
+	struct rpc_err e;
+	const char *errstr;
+
+	memset(&e, 0, sizeof e);
+	if (cl != NULL && cl->cl_ops != NULL && cl->cl_ops->cl_geterr != NULL)
+		cl->cl_ops->cl_geterr(cl, &e);
+	else
+		e.re_status = RPC_FAILED;
+	errstr = clnt_sperrno(e.re_status);
+
+	switch (e.re_status) {
+	case RPC_CANTSEND:
+	case RPC_CANTRECV:
+		snprintf(buf, sizeof buf, "%s: %s; errno = %s\n", msg,
+			 errstr, strerror(e.ru.RE_errno));
+		break;
+	case RPC_VERSMISMATCH:
+	case RPC_PROGVERSMISMATCH:
+		snprintf(buf, sizeof buf,
+			 "%s: %s; low version = %lu, high version = %lu",
+			 msg, errstr, e.ru.RE_vers.low, e.ru.RE_vers.high);
+		break;
+	case RPC_AUTHERROR: {
+		const char *why = g2m_auth_errmsg((enum auth_stat)e.ru.RE_why);
+
+		if (why != NULL)
+			snprintf(buf, sizeof buf, "%s: %s; why = %s\n", msg,
+				 errstr, why);
+		else
+			snprintf(buf, sizeof buf,
+				 "%s: %s; why = (unknown authentication error - %d)\n",
+				 msg, errstr, (int)e.ru.RE_why);
+		break;
+	}
+	default:
+		snprintf(buf, sizeof buf, "%s: %s\n", msg, errstr);
+		break;
+	}
+	return buf;
+}
+
+G2M_EXPORT void clnt_perror(CLIENT *clnt, const char *msg)
+{
+	fputs(clnt_sperror(clnt, msg), stderr);
+}
+
+G2M_EXPORT char *clnt_spcreateerror(const char *msg)
+{
+	static char buf[1024];
+	const char *connector = "";
+	const char *errstr = "";
+
+	switch (rpc_createerr.cf_stat) {
+	case RPC_RPCBFAILURE:
+		connector = " - ";
+		errstr = clnt_sperrno(rpc_createerr.cf_error.re_status);
+		break;
+	case RPC_SYSTEMERROR:
+		connector = " - ";
+		errstr = strerror(rpc_createerr.cf_error.ru.RE_errno);
+		break;
+	default:
+		break;
+	}
+	snprintf(buf, sizeof buf, "%s: %s%s%s\n", msg,
+		 clnt_sperrno(rpc_createerr.cf_stat), connector, errstr);
+	return buf;
+}
+
+G2M_EXPORT void clnt_pcreateerror(const char *msg)
+{
+	fputs(clnt_spcreateerror(msg), stderr);
+}
+
+/* ------------------------------------------------------------------ */
+/* Service side: transports, dispatch and the poll/select interface.  */
+
+#define G2M_SVC_BUF_SIZE (64u * 1024u)
+#define G2M_SVC_TCP_TIMEOUT_MS 5000
+
+struct g2m_svc_callout {
+	struct g2m_svc_callout *next;
+	unsigned long prog;
+	unsigned long vers;
+	void (*dispatch)(struct svc_req *, SVCXPRT *);
+	int mapped;
+};
+
+static struct g2m_svc_callout *g2m_svc_head;
+static SVCXPRT **g2m_xports;
+static int g2m_xports_size;
+static int g2m_svc_exit_flag;
+
+G2M_EXPORT bool_t pmap_set(unsigned long program, unsigned long vers,
+			  int protocol, unsigned short port);
+G2M_EXPORT bool_t pmap_unset(unsigned long program, unsigned long vers);
+
+G2M_EXPORT int _rpc_dtablesize(void)
+{
+	static int size;
+
+	if (size == 0) {
+		long n = sysconf(_SC_OPEN_MAX);
+
+		size = (n > 0 && n < 65536) ? (int)n : FD_SETSIZE;
+	}
+	return size;
+}
+
+G2M_EXPORT void xprt_register(SVCXPRT *xprt)
+{
+	int sock, i;
+	struct pollfd *newp;
+
+	if (xprt == NULL)
+		return;
+	sock = xprt->xp_sock;
+	if (g2m_xports == NULL) {
+		g2m_xports_size = _rpc_dtablesize();
+		if (g2m_xports_size <= 0)
+			g2m_xports_size = FD_SETSIZE;
+		g2m_xports = calloc((size_t)g2m_xports_size,
+				    sizeof(*g2m_xports));
+		if (g2m_xports == NULL)
+			return;
+	}
+	if (sock >= 0 && sock < g2m_xports_size)
+		g2m_xports[sock] = xprt;
+	if (sock >= 0 && sock < FD_SETSIZE)
+		FD_SET(sock, &svc_fdset);
+
+	for (i = 0; i < svc_max_pollfd; i++) {
+		if (svc_pollfd[i].fd == -1) {
+			svc_pollfd[i].fd = sock;
+			svc_pollfd[i].events = POLLIN | POLLPRI;
+			return;
+		}
+	}
+	newp = realloc(svc_pollfd,
+		       sizeof(*svc_pollfd) * (size_t)(svc_max_pollfd + 1));
+	if (newp == NULL)
+		return;
+	svc_pollfd = newp;
+	svc_pollfd[svc_max_pollfd].fd = sock;
+	svc_pollfd[svc_max_pollfd].events = POLLIN | POLLPRI;
+	svc_pollfd[svc_max_pollfd].revents = 0;
+	svc_max_pollfd++;
+}
+
+G2M_EXPORT void xprt_unregister(SVCXPRT *xprt)
+{
+	int sock, i;
+
+	if (xprt == NULL)
+		return;
+	sock = xprt->xp_sock;
+	if (g2m_xports != NULL && sock >= 0 && sock < g2m_xports_size &&
+	    g2m_xports[sock] == xprt)
+		g2m_xports[sock] = NULL;
+	if (sock >= 0 && sock < FD_SETSIZE)
+		FD_CLR(sock, &svc_fdset);
+	for (i = 0; i < svc_max_pollfd; i++) {
+		if (svc_pollfd[i].fd == sock)
+			svc_pollfd[i].fd = -1;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Service transports.                                                */
+
+struct g2m_svc_priv {
+	int tcp;	 /* TCP record framing (connection or rendezvous) */
+	int rendezvous;	 /* listening socket: xp_recv accepts */
+	unsigned int bufsize;
+	char *buf;
+	XDR xdrs;
+	uint32_t xid;
+	int dead;
+};
+
+#define G2M_SVC_DATA(x) ((struct g2m_svc_priv *)(x)->xp_p1)
+
+static bool_t g2m_svc_decode_auth(XDR *xdrs, struct opaque_auth *oa)
+{
+	uint32_t flavor = 0, len = 0;
+
+	if (!g2m_xdr_uint32(xdrs, &flavor) || !g2m_xdr_uint32(xdrs, &len))
+		return G2M_FALSE;
+	oa->oa_flavor = (int)flavor;
+	oa->oa_length = len;
+	if (len == 0) {
+		oa->oa_base = NULL;
+		return G2M_TRUE;
+	}
+	oa->oa_base = xdrs->x_private;
+	if (xdrs->x_handy < len)
+		return G2M_FALSE;
+	{
+		uint32_t padded = (len + 3u) & ~3u;
+
+		if (xdrs->x_handy < padded)
+			return G2M_FALSE;
+		xdrs->x_private += padded;
+		xdrs->x_handy -= padded;
+	}
+	return G2M_TRUE;
+}
+
+static bool_t g2m_svc_decode_call(XDR *xdrs, struct rpc_msg *msg)
+{
+	uint32_t v = 0;
+
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	msg->rm_xid = v;
+	if (!g2m_xdr_uint32(xdrs, &v) || v != G2M_MSG_CALL)
+		return G2M_FALSE;
+	msg->rm_direction = G2M_MSG_CALL;
+	if (!g2m_xdr_uint32(xdrs, &v) || v != G2M_RPC_VERSION)
+		return G2M_FALSE;
+	msg->ru.RM_cmb.cb_rpcvers = v;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	msg->ru.RM_cmb.cb_prog = v;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	msg->ru.RM_cmb.cb_vers = v;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	msg->ru.RM_cmb.cb_proc = v;
+	if (!g2m_svc_decode_auth(xdrs, &msg->ru.RM_cmb.cb_cred))
+		return G2M_FALSE;
+	return g2m_svc_decode_auth(xdrs, &msg->ru.RM_cmb.cb_verf);
+}
+
+static bool_t g2m_svc_encode_reply(XDR *xdrs, uint32_t xid,
+				   struct rpc_msg *msg)
+{
+	uint32_t v;
+
+	v = xid;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	v = G2M_MSG_REPLY;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+
+	if (msg->ru.RM_rmb.rp_stat == (int)G2M_MSG_ACCEPTED) {
+		v = G2M_MSG_ACCEPTED;
+		if (!g2m_xdr_uint32(xdrs, &v))
+			return G2M_FALSE;
+		if (!g2m_xdr_opaque_auth(xdrs,
+					&msg->ru.RM_rmb.ru.RP_ar.ar_verf))
+			return G2M_FALSE;
+		v = (uint32_t)msg->ru.RM_rmb.ru.RP_ar.ar_stat;
+		if (!g2m_xdr_uint32(xdrs, &v))
+			return G2M_FALSE;
+		if (msg->ru.RM_rmb.ru.RP_ar.ar_stat ==
+		    (int)G2M_ACCEPT_PROG_MISMATCH) {
+			v = (uint32_t)msg->ru.RM_rmb.ru.RP_ar.ru.AR_versions.low;
+			if (!g2m_xdr_uint32(xdrs, &v))
+				return G2M_FALSE;
+			v = (uint32_t)msg->ru.RM_rmb.ru.RP_ar.ru.AR_versions.high;
+			if (!g2m_xdr_uint32(xdrs, &v))
+				return G2M_FALSE;
+		}
+		if (msg->ru.RM_rmb.ru.RP_ar.ar_stat ==
+		    (int)G2M_ACCEPT_SUCCESS &&
+		    msg->ru.RM_rmb.ru.RP_ar.ru.AR_results.proc != NULL)
+			return (*msg->ru.RM_rmb.ru.RP_ar.ru.AR_results.proc)(
+				xdrs,
+				msg->ru.RM_rmb.ru.RP_ar.ru.AR_results.where,
+				0);
+		return G2M_TRUE;
+	}
+
+	v = G2M_MSG_DENIED;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	v = (uint32_t)msg->ru.RM_rmb.ru.RP_dr.rj_stat;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	if (msg->ru.RM_rmb.ru.RP_dr.rj_stat == (int)G2M_REJECT_AUTH_ERROR) {
+		v = (uint32_t)msg->ru.RM_rmb.ru.RP_dr.ru.RJ_why;
+		return g2m_xdr_uint32(xdrs, &v);
+	}
+	v = (uint32_t)msg->ru.RM_rmb.ru.RP_dr.ru.RJ_versions.low;
+	if (!g2m_xdr_uint32(xdrs, &v))
+		return G2M_FALSE;
+	v = (uint32_t)msg->ru.RM_rmb.ru.RP_dr.ru.RJ_versions.high;
+	return g2m_xdr_uint32(xdrs, &v);
+}
+
+static bool_t g2m_svcudp_recv(SVCXPRT *xprt, struct rpc_msg *msg)
+{
+	struct g2m_svc_priv *p = G2M_SVC_DATA(xprt);
+	socklen_t len = sizeof(xprt->xp_raddr);
+	ssize_t n;
+
+	do {
+		n = recvfrom(xprt->xp_sock, p->buf, p->bufsize, 0,
+			     (struct sockaddr *)&xprt->xp_raddr, &len);
+	} while (n < 0 && errno == EINTR);
+	xprt->xp_addrlen = (int)len;
+	if (n < 16)
+		return G2M_FALSE;
+	g2m_mem_xdr_create(&p->xdrs, p->buf, (unsigned int)n, XDR_DECODE);
+	if (!g2m_svc_decode_call(&p->xdrs, msg))
+		return G2M_FALSE;
+	p->xid = (uint32_t)msg->rm_xid;
+	return G2M_TRUE;
+}
+
+static enum xprt_stat g2m_svcudp_stat(SVCXPRT *xprt)
+{
+	(void)xprt;
+	return XPRT_IDLE;
+}
+
+static bool_t g2m_svcudp_getargs(SVCXPRT *xprt, g2m_xdrproc_t xdr_args,
+				char *args_ptr)
+{
+	struct g2m_svc_priv *p = G2M_SVC_DATA(xprt);
+
+	if (xdr_args == NULL)
+		return G2M_TRUE;
+	return (*xdr_args)(&p->xdrs, args_ptr, 0);
+}
+
+static bool_t g2m_svcudp_reply(SVCXPRT *xprt, struct rpc_msg *msg)
+{
+	struct g2m_svc_priv *p = G2M_SVC_DATA(xprt);
+	unsigned int len;
+	ssize_t n;
+
+	g2m_mem_xdr_create(&p->xdrs, p->buf, p->bufsize, XDR_ENCODE);
+	if (!g2m_svc_encode_reply(&p->xdrs, p->xid, msg))
+		return G2M_FALSE;
+	len = (unsigned int)(p->xdrs.x_private - p->xdrs.x_base);
+	n = sendto(xprt->xp_sock, p->buf, len, 0,
+		   (struct sockaddr *)&xprt->xp_raddr, (socklen_t)xprt->xp_addrlen);
+	return n == (ssize_t)len;
+}
+
+static bool_t g2m_svcudp_freeargs(SVCXPRT *xprt, g2m_xdrproc_t xdr_args,
+				 char *args_ptr)
+{
+	struct g2m_svc_priv *p = G2M_SVC_DATA(xprt);
+
+	p->xdrs.x_op = XDR_FREE;
+	if (xdr_args == NULL)
+		return G2M_TRUE;
+	return (*xdr_args)(&p->xdrs, args_ptr, 0);
+}
+
+static void g2m_svcudp_destroy(SVCXPRT *xprt)
+{
+	struct g2m_svc_priv *p;
+
+	if (xprt == NULL)
+		return;
+	p = G2M_SVC_DATA(xprt);
+	xprt_unregister(xprt);
+	close(xprt->xp_sock);
+	if (p != NULL) {
+		free(p->buf);
+		free(p);
+	}
+	free(xprt);
+}
+
+static const struct xp_ops g2m_svcudp_ops = {
+	g2m_svcudp_recv,
+	g2m_svcudp_stat,
+	g2m_svcudp_getargs,
+	g2m_svcudp_reply,
+	g2m_svcudp_freeargs,
+	g2m_svcudp_destroy,
+};
+
+static SVCXPRT *g2m_svc_alloc(int fd, unsigned int bufsize)
+{
+	SVCXPRT *xprt;
+	struct g2m_svc_priv *p;
+
+	if (bufsize < 1024)
+		bufsize = 1024;
+	bufsize = (bufsize + 3u) & ~3u;
+	xprt = calloc(1, sizeof(*xprt));
+	p = calloc(1, sizeof(*p));
+	if (xprt == NULL || p == NULL) {
+		free(xprt);
+		free(p);
+		errno = ENOMEM;
+		return NULL;
+	}
+	p->buf = malloc(bufsize);
+	if (p->buf == NULL) {
+		free(p);
+		free(xprt);
+		errno = ENOMEM;
+		return NULL;
+	}
+	p->bufsize = bufsize;
+	xprt->xp_sock = fd;
+	xprt->xp_verf = _null_auth;
+	xprt->xp_p1 = (char *)p;
+	return xprt;
+}
+
+G2M_EXPORT SVCXPRT *svcudp_bufcreate(int sock, unsigned int sendsz,
+				     unsigned int recvsz)
+{
+	struct sockaddr_in addr;
+	socklen_t len = sizeof(addr);
+	unsigned int bufsize = sendsz > recvsz ? sendsz : recvsz;
+	int made = 0;
+	SVCXPRT *xprt;
+
+	if (sock == -1) {
+		sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		if (sock < 0)
+			return NULL;
+		made = 1;
+	}
+	memset(&addr, 0, sizeof addr);
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	addr.sin_port = 0;
+	(void)bind(sock, (struct sockaddr *)&addr, sizeof addr);
+	if (getsockname(sock, (struct sockaddr *)&addr, &len) < 0) {
+		if (made)
+			close(sock);
+		return NULL;
+	}
+	xprt = g2m_svc_alloc(sock, bufsize);
+	if (xprt == NULL) {
+		if (made)
+			close(sock);
+		return NULL;
+	}
+	xprt->xp_port = ntohs(addr.sin_port);
+	xprt->xp_ops = &g2m_svcudp_ops;
+	xprt_register(xprt);
+	return xprt;
+}
+
+G2M_EXPORT SVCXPRT *svcudp_create(int sock)
+{
+	return svcudp_bufcreate(sock, 8800, 8800);
+}
+
+static bool_t g2m_svctcp_conn_recv(SVCXPRT *xprt, struct rpc_msg *msg)
+{
+	struct g2m_svc_priv *p = G2M_SVC_DATA(xprt);
+	int64_t deadline = g2m_now_ms() + G2M_SVC_TCP_TIMEOUT_MS;
+	ssize_t n;
+
+	n = g2m_tcp_recv_record(xprt->xp_sock, p->buf, p->bufsize, deadline);
+	if (n < 0) {
+		p->dead = 1;
+		return G2M_FALSE;
+	}
+	g2m_mem_xdr_create(&p->xdrs, p->buf, (unsigned int)n, XDR_DECODE);
+	if (!g2m_svc_decode_call(&p->xdrs, msg)) {
+		p->dead = 1;
+		return G2M_FALSE;
+	}
+	p->xid = (uint32_t)msg->rm_xid;
+	return G2M_TRUE;
+}
+
+static enum xprt_stat g2m_svctcp_conn_stat(SVCXPRT *xprt)
+{
+	struct g2m_svc_priv *p = G2M_SVC_DATA(xprt);
+
+	return p->dead ? XPRT_DIED : XPRT_IDLE;
+}
+
+static bool_t g2m_svctcp_conn_getargs(SVCXPRT *xprt, g2m_xdrproc_t xdr_args,
+				     char *args_ptr)
+{
+	struct g2m_svc_priv *p = G2M_SVC_DATA(xprt);
+
+	if (xdr_args == NULL)
+		return G2M_TRUE;
+	return (*xdr_args)(&p->xdrs, args_ptr, 0);
+}
+
+static bool_t g2m_svctcp_conn_reply(SVCXPRT *xprt, struct rpc_msg *msg)
+{
+	struct g2m_svc_priv *p = G2M_SVC_DATA(xprt);
+	unsigned int len;
+
+	g2m_mem_xdr_create(&p->xdrs, p->buf, p->bufsize, XDR_ENCODE);
+	if (!g2m_svc_encode_reply(&p->xdrs, p->xid, msg))
+		return G2M_FALSE;
+	len = (unsigned int)(p->xdrs.x_private - p->xdrs.x_base);
+	return g2m_tcp_send_record(xprt->xp_sock, p->buf, len,
+				  g2m_now_ms() + G2M_SVC_TCP_TIMEOUT_MS) == 0;
+}
+
+static bool_t g2m_svctcp_conn_freeargs(SVCXPRT *xprt, g2m_xdrproc_t xdr_args,
+				      char *args_ptr)
+{
+	struct g2m_svc_priv *p = G2M_SVC_DATA(xprt);
+
+	p->xdrs.x_op = XDR_FREE;
+	if (xdr_args == NULL)
+		return G2M_TRUE;
+	return (*xdr_args)(&p->xdrs, args_ptr, 0);
+}
+
+static const struct xp_ops g2m_svctcp_conn_ops = {
+	g2m_svctcp_conn_recv,
+	g2m_svctcp_conn_stat,
+	g2m_svctcp_conn_getargs,
+	g2m_svctcp_conn_reply,
+	g2m_svctcp_conn_freeargs,
+	g2m_svcudp_destroy, /* identical resource ownership */
+};
+
+static bool_t g2m_svctcp_rendezvous_recv(SVCXPRT *xprt, struct rpc_msg *msg)
+{
+	struct g2m_svc_priv *rp = G2M_SVC_DATA(xprt);
+	struct sockaddr_in addr;
+	socklen_t len = sizeof addr;
+	SVCXPRT *conn;
+	int fd;
+
+	(void)msg;
+	for (;;) {
+		len = sizeof addr;
+		fd = accept(xprt->xp_sock, (struct sockaddr *)&addr, &len);
+		if (fd >= 0)
+			break;
+		if (errno == EINTR)
+			continue;
+		return G2M_FALSE;
+	}
+	conn = g2m_svc_alloc(fd, rp->bufsize);
+	if (conn == NULL) {
+		close(fd);
+		return G2M_FALSE;
+	}
+	conn->xp_ops = &g2m_svctcp_conn_ops;
+	conn->xp_raddr = addr;
+	conn->xp_addrlen = (int)len;
+	conn->xp_port = 0;
+	xprt_register(conn);
+	return G2M_FALSE;
+}
+
+static enum xprt_stat g2m_svctcp_rendezvous_stat(SVCXPRT *xprt)
+{
+	(void)xprt;
+	return XPRT_IDLE;
+}
+
+static bool_t g2m_svctcp_rendezvous_getargs(SVCXPRT *xprt,
+					   g2m_xdrproc_t xdr_args,
+					   char *args_ptr)
+{
+	(void)xprt;
+	(void)xdr_args;
+	(void)args_ptr;
+	return G2M_FALSE;
+}
+
+static bool_t g2m_svctcp_rendezvous_reply(SVCXPRT *xprt, struct rpc_msg *msg)
+{
+	(void)xprt;
+	(void)msg;
+	return G2M_FALSE;
+}
+
+static bool_t g2m_svctcp_rendezvous_freeargs(SVCXPRT *xprt,
+					    g2m_xdrproc_t xdr_args,
+					    char *args_ptr)
+{
+	(void)xprt;
+	(void)xdr_args;
+	(void)args_ptr;
+	return G2M_FALSE;
+}
+
+static const struct xp_ops g2m_svctcp_rendezvous_ops = {
+	g2m_svctcp_rendezvous_recv,
+	g2m_svctcp_rendezvous_stat,
+	g2m_svctcp_rendezvous_getargs,
+	g2m_svctcp_rendezvous_reply,
+	g2m_svctcp_rendezvous_freeargs,
+	g2m_svcudp_destroy,
+};
+
+G2M_EXPORT SVCXPRT *svctcp_create(int sock, unsigned int send_size,
+				  unsigned int recv_size)
+{
+	struct sockaddr_in addr;
+	socklen_t len = sizeof addr;
+	unsigned int bufsize = send_size > recv_size ? send_size : recv_size;
+	int made = 0;
+	SVCXPRT *xprt;
+
+	if (sock == -1) {
+		sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (sock < 0)
+			return NULL;
+		made = 1;
+	}
+	memset(&addr, 0, sizeof addr);
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	addr.sin_port = 0;
+	(void)bind(sock, (struct sockaddr *)&addr, sizeof addr);
+	if (getsockname(sock, (struct sockaddr *)&addr, &len) < 0 ||
+	    listen(sock, 16) < 0) {
+		if (made)
+			close(sock);
+		return NULL;
+	}
+	xprt = g2m_svc_alloc(sock, bufsize);
+	if (xprt == NULL) {
+		if (made)
+			close(sock);
+		return NULL;
+	}
+	G2M_SVC_DATA(xprt)->tcp = 1;
+	G2M_SVC_DATA(xprt)->rendezvous = 1;
+	xprt->xp_port = ntohs(addr.sin_port);
+	xprt->xp_ops = &g2m_svctcp_rendezvous_ops;
+	xprt_register(xprt);
+	return xprt;
+}
+
+G2M_EXPORT SVCXPRT *svcfd_create(int fd, unsigned int send_size,
+				 unsigned int recv_size)
+{
+	SVCXPRT *xprt;
+	unsigned int bufsize = send_size > recv_size ? send_size : recv_size;
+
+	xprt = g2m_svc_alloc(fd, bufsize);
+	if (xprt == NULL)
+		return NULL;
+	G2M_SVC_DATA(xprt)->tcp = 1;
+	xprt->xp_ops = &g2m_svctcp_conn_ops;
+	xprt_register(xprt);
+	return xprt;
+}
+
+G2M_EXPORT SVCXPRT *svcraw_create(void)
+{
+	errno = ENOTSUP;
+	return NULL;
+}
+
+G2M_EXPORT SVCXPRT *svcunix_create(int sock, unsigned int sendsize,
+				   unsigned int recvsize, char *path)
+{
+	(void)sock;
+	(void)sendsize;
+	(void)recvsize;
+	(void)path;
+	errno = ENOTSUP;
+	return NULL;
+}
+
+G2M_EXPORT SVCXPRT *svcunixfd_create(int fd, unsigned int sendsize,
+				     unsigned int recvsize)
+{
+	(void)fd;
+	(void)sendsize;
+	(void)recvsize;
+	errno = ENOTSUP;
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Service registration and dispatch.                                 */
+
+static struct g2m_svc_callout *g2m_svc_find(unsigned long prog,
+					    unsigned long vers,
+					    struct g2m_svc_callout **prev)
+{
+	struct g2m_svc_callout *s, *p = NULL;
+
+	for (s = g2m_svc_head; s != NULL; s = s->next) {
+		if (s->prog == prog && s->vers == vers)
+			break;
+		p = s;
+	}
+	if (prev != NULL)
+		*prev = p;
+	return s;
+}
+
+G2M_EXPORT bool_t svc_register(SVCXPRT *xprt, unsigned long prog,
+			       unsigned long vers,
+			       void (*dispatch)(struct svc_req *, SVCXPRT *),
+			       unsigned long protocol)
+{
+	struct g2m_svc_callout *s, *prev;
+	int mapped = 0;
+
+	if (xprt == NULL || dispatch == NULL)
+		return G2M_FALSE;
+	s = g2m_svc_find(prog, vers, &prev);
+	if (s != NULL) {
+		if (s->dispatch != dispatch)
+			return G2M_FALSE;
+	} else {
+		s = calloc(1, sizeof(*s));
+		if (s == NULL)
+			return G2M_FALSE;
+		s->prog = prog;
+		s->vers = vers;
+		s->dispatch = dispatch;
+		s->next = g2m_svc_head;
+		g2m_svc_head = s;
+	}
+	if (protocol != 0) {
+		if (!pmap_set(prog, vers, (int)protocol,
+			      (unsigned short)xprt->xp_port))
+			return G2M_FALSE;
+		mapped = 1;
+	}
+	s->mapped = s->mapped || mapped;
+	return G2M_TRUE;
+}
+
+G2M_EXPORT void svc_unregister(unsigned long prog, unsigned long vers)
+{
+	struct g2m_svc_callout *s, *prev;
+
+	s = g2m_svc_find(prog, vers, &prev);
+	if (s == NULL)
+		return;
+	if (prev == NULL)
+		g2m_svc_head = s->next;
+	else
+		prev->next = s->next;
+	if (s->mapped)
+		(void)pmap_unset(prog, vers);
+	free(s);
+}
+
+G2M_EXPORT bool_t svc_sendreply(SVCXPRT *xprt, g2m_xdrproc_t xdr_results,
+			       char *xdr_location)
+{
+	struct rpc_msg msg;
+
+	memset(&msg, 0, sizeof msg);
+	msg.rm_direction = G2M_MSG_REPLY;
+	msg.ru.RM_rmb.rp_stat = G2M_MSG_ACCEPTED;
+	msg.ru.RM_rmb.ru.RP_ar.ar_verf = xprt->xp_verf;
+	msg.ru.RM_rmb.ru.RP_ar.ar_stat = G2M_ACCEPT_SUCCESS;
+	msg.ru.RM_rmb.ru.RP_ar.ru.AR_results.where = xdr_location;
+	msg.ru.RM_rmb.ru.RP_ar.ru.AR_results.proc = xdr_results;
+	return xprt->xp_ops->xp_reply(xprt, &msg);
+}
+
+static void g2m_svc_err_reply(SVCXPRT *xprt, int ar_stat)
+{
+	struct rpc_msg msg;
+
+	memset(&msg, 0, sizeof msg);
+	msg.rm_direction = G2M_MSG_REPLY;
+	msg.ru.RM_rmb.rp_stat = G2M_MSG_ACCEPTED;
+	msg.ru.RM_rmb.ru.RP_ar.ar_verf = xprt->xp_verf;
+	msg.ru.RM_rmb.ru.RP_ar.ar_stat = ar_stat;
+	(void)xprt->xp_ops->xp_reply(xprt, &msg);
+}
+
+G2M_EXPORT void svcerr_decode(SVCXPRT *xprt)
+{
+	g2m_svc_err_reply(xprt, G2M_ACCEPT_GARBAGE_ARGS);
+}
+
+G2M_EXPORT void svcerr_noproc(SVCXPRT *xprt)
+{
+	g2m_svc_err_reply(xprt, G2M_ACCEPT_PROC_UNAVAIL);
+}
+
+G2M_EXPORT void svcerr_noprog(SVCXPRT *xprt)
+{
+	g2m_svc_err_reply(xprt, G2M_ACCEPT_PROG_UNAVAIL);
+}
+
+G2M_EXPORT void svcerr_systemerr(SVCXPRT *xprt)
+{
+	g2m_svc_err_reply(xprt, G2M_ACCEPT_SYSTEM_ERR);
+}
+
+G2M_EXPORT void svcerr_progvers(SVCXPRT *xprt, unsigned long low_vers,
+			       unsigned long high_vers)
+{
+	struct rpc_msg msg;
+
+	memset(&msg, 0, sizeof msg);
+	msg.rm_direction = G2M_MSG_REPLY;
+	msg.ru.RM_rmb.rp_stat = G2M_MSG_ACCEPTED;
+	msg.ru.RM_rmb.ru.RP_ar.ar_verf = xprt->xp_verf;
+	msg.ru.RM_rmb.ru.RP_ar.ar_stat = G2M_ACCEPT_PROG_MISMATCH;
+	msg.ru.RM_rmb.ru.RP_ar.ru.AR_versions.low = low_vers;
+	msg.ru.RM_rmb.ru.RP_ar.ru.AR_versions.high = high_vers;
+	(void)xprt->xp_ops->xp_reply(xprt, &msg);
+}
+
+G2M_EXPORT void svcerr_auth(SVCXPRT *xprt, enum auth_stat why)
+{
+	struct rpc_msg msg;
+
+	memset(&msg, 0, sizeof msg);
+	msg.rm_direction = G2M_MSG_REPLY;
+	msg.ru.RM_rmb.rp_stat = G2M_MSG_DENIED;
+	msg.ru.RM_rmb.ru.RP_dr.rj_stat = G2M_REJECT_AUTH_ERROR;
+	msg.ru.RM_rmb.ru.RP_dr.ru.RJ_why = (int)why;
+	(void)xprt->xp_ops->xp_reply(xprt, &msg);
+}
+
+G2M_EXPORT void svcerr_weakauth(SVCXPRT *xprt)
+{
+	svcerr_auth(xprt, AUTH_TOOWEAK);
+}
+
+G2M_EXPORT void svc_getreq_common(const int fd)
+{
+	SVCXPRT *xprt;
+	struct rpc_msg msg;
+	enum xprt_stat stat;
+
+	if (fd < 0 || g2m_xports == NULL || fd >= g2m_xports_size)
+		return;
+	xprt = g2m_xports[fd];
+	if (xprt == NULL)
+		return;
+	do {
+		memset(&msg, 0, sizeof msg);
+		if (xprt->xp_ops->xp_recv(xprt, &msg)) {
+			struct svc_req r;
+			struct g2m_svc_callout *s;
+			unsigned long low = ~0UL, high = 0;
+			int prog_found = 0;
+
+			memset(&r, 0, sizeof r);
+			r.rq_prog = msg.ru.RM_cmb.cb_prog;
+			r.rq_vers = msg.ru.RM_cmb.cb_vers;
+			r.rq_proc = msg.ru.RM_cmb.cb_proc;
+			r.rq_cred = msg.ru.RM_cmb.cb_cred;
+			r.rq_xprt = xprt;
+
+			if (r.rq_cred.oa_flavor != (int)G2M_AUTH_NULL) {
+				svcerr_auth(xprt, AUTH_TOOWEAK);
+				goto call_done;
+			}
+			xprt->xp_verf = _null_auth;
+			for (s = g2m_svc_head; s != NULL; s = s->next) {
+				if (s->prog != r.rq_prog)
+					continue;
+				if (s->vers == r.rq_vers) {
+					s->dispatch(&r, xprt);
+					goto call_done;
+				}
+				prog_found = 1;
+				if (s->vers < low)
+					low = s->vers;
+				if (s->vers > high)
+					high = s->vers;
+			}
+			if (prog_found)
+				svcerr_progvers(xprt, low, high);
+			else
+				svcerr_noprog(xprt);
+		}
+call_done:
+		stat = xprt->xp_ops->xp_stat(xprt);
+		if (stat == XPRT_DIED) {
+			xprt->xp_ops->xp_destroy(xprt);
+			break;
+		}
+	} while (stat == XPRT_MOREREQS);
+}
+
+G2M_EXPORT void svc_getreq(int rdfds)
+{
+	int i;
+
+	for (i = 0; i < 32 && i < _rpc_dtablesize(); i++) {
+		if (rdfds & (1 << i))
+			svc_getreq_common(i);
+	}
+}
+
+G2M_EXPORT void svc_getreqset(fd_set *readfds)
+{
+	int setsize = _rpc_dtablesize();
+	int fd;
+
+	if (readfds == NULL)
+		return;
+	if (setsize > FD_SETSIZE)
+		setsize = FD_SETSIZE;
+	for (fd = 0; fd < setsize; fd++) {
+		if (FD_ISSET(fd, readfds))
+			svc_getreq_common(fd);
+	}
+}
+
+G2M_EXPORT void svc_getreq_poll(struct pollfd *pfdp, int pollretval)
+{
+	int i, fds_found;
+
+	if (pfdp == NULL || pollretval == 0)
+		return;
+	for (i = fds_found = 0; i < svc_max_pollfd; i++) {
+		struct pollfd *p = &pfdp[i];
+
+		if (p->fd != -1 && p->revents) {
+			if (p->revents & POLLNVAL) {
+				if (g2m_xports != NULL &&
+				    p->fd < g2m_xports_size)
+					xprt_unregister(g2m_xports[p->fd]);
+			} else {
+				svc_getreq_common(p->fd);
+			}
+			if (++fds_found >= pollretval)
+				break;
+		}
+	}
+}
+
+G2M_EXPORT void svc_exit(void)
+{
+	g2m_svc_exit_flag = 1;
+}
+
+G2M_EXPORT void svc_run(void)
+{
+	struct pollfd *local = NULL;
+	int local_max = 0;
+
+	while (!g2m_svc_exit_flag) {
+		int i, r;
+
+		if (svc_max_pollfd == 0 || svc_pollfd == NULL)
+			break;
+		if (local_max != svc_max_pollfd) {
+			struct pollfd *n = realloc(local, sizeof(*local) *
+						  (size_t)svc_max_pollfd);
+
+			if (n == NULL)
+				break;
+			local = n;
+			local_max = svc_max_pollfd;
+		}
+		for (i = 0; i < svc_max_pollfd; i++) {
+			local[i].fd = svc_pollfd[i].fd;
+			local[i].events = svc_pollfd[i].events;
+			local[i].revents = 0;
+		}
+		r = poll(local, (nfds_t)svc_max_pollfd, -1);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (r == 0)
+			continue;
+		svc_getreq_poll(local, r);
+	}
+	g2m_svc_exit_flag = 0;
+	free(local);
+}
+
+/* ------------------------------------------------------------------ */
+/* Portmapper client helpers, registerrpc and local address lookup.   */
+
+static bool_t g2m_xdr_void_proc(XDR *xdrs, void *obj, ...)
+{
+	(void)xdrs;
+	(void)obj;
+	return G2M_TRUE;
+}
+
+G2M_EXPORT void get_myaddress(struct sockaddr_in *addr)
+{
+	struct ifaddrs *ifa = NULL, *run;
+	int loopback = 1;
+
+	if (addr == NULL)
+		return;
+	memset(addr, 0, sizeof *addr);
+	addr->sin_family = AF_INET;
+	addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr->sin_port = htons(g2m_rpcbind_port());
+
+	if (getifaddrs(&ifa) != 0)
+		return;
+again:
+	for (run = ifa; run != NULL; run = run->ifa_next) {
+		if ((run->ifa_flags & IFF_UP) != 0 &&
+		    run->ifa_addr != NULL &&
+		    run->ifa_addr->sa_family == AF_INET &&
+		    ((run->ifa_flags & IFF_LOOPBACK) != 0 || loopback == 0)) {
+			*addr = *(struct sockaddr_in *)run->ifa_addr;
+			addr->sin_port = htons(g2m_rpcbind_port());
+			break;
+		}
+	}
+	if (run == NULL && loopback == 1) {
+		loopback = 0;
+		goto again;
+	}
+	freeifaddrs(ifa);
+}
+
+static CLIENT *g2m_binder_client(void)
+{
+	struct sockaddr_in addr;
+	int sock = -1;
+
+	get_myaddress(&addr);
+	return g2m_client_make(&addr, G2M_PMAPPROG, G2M_PMAPVERS,
+			       IPPROTO_UDP, &sock);
+}
+
+G2M_EXPORT bool_t pmap_set(unsigned long program, unsigned long vers,
+			  int protocol, unsigned short port)
+{
+	struct pmap parms;
+	struct timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
+	bool_t rslt = G2M_FALSE;
+	CLIENT *cl = g2m_binder_client();
+
+	if (cl == NULL)
+		return G2M_FALSE;
+	parms.pm_prog = program;
+	parms.pm_vers = vers;
+	parms.pm_prot = (unsigned long)protocol;
+	parms.pm_port = port;
+	if (g2m_clnt_call(cl, G2M_PMAPPROC_SET,
+			  (g2m_xdrproc_t)g2m_xdr_pmap_proc, &parms,
+			  (g2m_xdrproc_t)g2m_xdr_bool, &rslt, tv) != RPC_SUCCESS)
+		rslt = G2M_FALSE;
+	g2m_clnt_destroy(cl);
+	return rslt;
+}
+
+G2M_EXPORT bool_t pmap_unset(unsigned long program, unsigned long vers)
+{
+	struct pmap parms;
+	struct timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
+	bool_t rslt = G2M_FALSE;
+	CLIENT *cl = g2m_binder_client();
+
+	if (cl == NULL)
+		return G2M_FALSE;
+	parms.pm_prog = program;
+	parms.pm_vers = vers;
+	parms.pm_prot = 0;
+	parms.pm_port = 0;
+	if (g2m_clnt_call(cl, G2M_PMAPPROC_UNSET,
+			  (g2m_xdrproc_t)g2m_xdr_pmap_proc, &parms,
+			  (g2m_xdrproc_t)g2m_xdr_bool, &rslt, tv) != RPC_SUCCESS)
+		rslt = G2M_FALSE;
+	g2m_clnt_destroy(cl);
+	return rslt;
+}
+
+G2M_EXPORT struct pmaplist *pmap_getmaps(struct sockaddr_in *address)
+{
+	struct pmaplist *list = NULL;
+	struct timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
+	int sock = -1;
+	CLIENT *cl;
+
+	if (address == NULL)
+		return NULL;
+	cl = g2m_client_make(address, G2M_PMAPPROG, G2M_PMAPVERS,
+			     IPPROTO_UDP, &sock);
+	if (cl == NULL)
+		return NULL;
+	if (g2m_clnt_call(cl, G2M_PMAPPROC_DUMP,
+			  (g2m_xdrproc_t)g2m_xdr_void_proc, NULL,
+			  (g2m_xdrproc_t)xdr_pmaplist, &list, tv) != RPC_SUCCESS)
+		list = NULL;
+	g2m_clnt_destroy(cl);
+	return list;
+}
+
+G2M_EXPORT enum clnt_stat pmap_rmtcall(struct sockaddr_in *addr,
+				      unsigned long prog, unsigned long vers,
+				      unsigned long proc,
+				      g2m_xdrproc_t xdrargs, char *argsp,
+				      g2m_xdrproc_t xdrres, char *resp,
+				      struct timeval tout,
+				      unsigned long *port_ptr)
+{
+	struct sockaddr_in a;
+	unsigned short port;
+	enum clnt_stat stat;
+	int sock = -1;
+	CLIENT *cl;
+
+	if (addr == NULL)
+		return RPC_UNKNOWNADDR;
+	port = pmap_getport(addr, prog, vers, IPPROTO_UDP);
+	if (port == 0)
+		return rpc_createerr.cf_stat != RPC_SUCCESS ?
+			rpc_createerr.cf_stat : RPC_PROGNOTREGISTERED;
+	a = *addr;
+	a.sin_port = htons(port);
+	cl = g2m_client_make(&a, prog, vers, IPPROTO_UDP, &sock);
+	if (cl == NULL)
+		return RPC_SYSTEMERROR;
+	stat = g2m_clnt_call(cl, proc, xdrargs, argsp, xdrres, resp, tout);
+	g2m_clnt_destroy(cl);
+	if (port_ptr != NULL)
+		*port_ptr = port;
+	return stat;
+}
+
+G2M_EXPORT int getrpcport(const char *host, unsigned long prognum,
+			  unsigned long versnum, unsigned int proto)
+{
+	struct addrinfo hints, *res = NULL;
+	struct sockaddr_in sin;
+	int rc;
+
+	if (host == NULL)
+		return 0;
+	memset(&hints, 0, sizeof hints);
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = proto == IPPROTO_TCP ? SOCK_STREAM : SOCK_DGRAM;
+	hints.ai_protocol = proto;
+	rc = getaddrinfo(host, NULL, &hints, &res);
+	if (rc != 0 || res == NULL)
+		return 0;
+	memcpy(&sin, res->ai_addr, sizeof sin);
+	freeaddrinfo(res);
+	return (int)pmap_getport(&sin, prognum, versnum, proto);
+}
+
+struct g2m_simple_proc {
+	struct g2m_simple_proc *next;
+	unsigned long prog;
+	unsigned long vers;
+	unsigned long proc;
+	char *(*progname)(char *);
+	g2m_xdrproc_t inproc;
+	g2m_xdrproc_t outproc;
+};
+
+static struct g2m_simple_proc *g2m_simple_list;
+static SVCXPRT *g2m_simple_transp;
+
+static void g2m_simple_dispatch(struct svc_req *rqstp, SVCXPRT *xprt)
+{
+	char inbuf[8800];
+	struct g2m_simple_proc *pl;
+	char *outdata;
+
+	if (rqstp->rq_proc == 0) {
+		(void)svc_sendreply(xprt, (g2m_xdrproc_t)g2m_xdr_void_proc,
+				    NULL);
+		return;
+	}
+	for (pl = g2m_simple_list; pl != NULL; pl = pl->next) {
+		if (pl->prog == rqstp->rq_prog &&
+		    pl->proc == rqstp->rq_proc)
+			break;
+	}
+	if (pl == NULL) {
+		svcerr_noproc(xprt);
+		return;
+	}
+	memset(inbuf, 0, sizeof inbuf);
+	if (!xprt->xp_ops->xp_getargs(xprt, pl->inproc, inbuf)) {
+		svcerr_decode(xprt);
+		return;
+	}
+	outdata = (*pl->progname)(inbuf);
+	if (outdata != NULL || pl->outproc == (g2m_xdrproc_t)g2m_xdr_void_proc)
+		(void)svc_sendreply(xprt, pl->outproc, outdata);
+	(void)xprt->xp_ops->xp_freeargs(xprt, pl->inproc, inbuf);
+}
+
+G2M_EXPORT int registerrpc(unsigned long prognum, unsigned long versnum,
+			   unsigned long procnum,
+			   char *(*progname)(char *),
+			   g2m_xdrproc_t inproc, g2m_xdrproc_t outproc)
+{
+	struct g2m_simple_proc *pl;
+
+	if (procnum == 0)
+		return -1;
+	if (g2m_simple_transp == NULL) {
+		g2m_simple_transp = svcudp_create(-1);
+		if (g2m_simple_transp == NULL)
+			return -1;
+	}
+	(void)pmap_unset(prognum, versnum);
+	if (!svc_register(g2m_simple_transp, prognum, versnum,
+			  g2m_simple_dispatch, IPPROTO_UDP))
+		return -1;
+	pl = malloc(sizeof(*pl));
+	if (pl == NULL)
+		return -1;
+	pl->prog = prognum;
+	pl->vers = versnum;
+	pl->proc = procnum;
+	pl->progname = progname;
+	pl->inproc = inproc;
+	pl->outproc = outproc;
+	pl->next = g2m_simple_list;
+	g2m_simple_list = pl;
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* DES/key helpers: honestly unavailable without a keyserver or DES.  */
+
+struct key_netstarg;
+
+G2M_EXPORT int key_secretkey_is_set(void)
+{
+	return 0;
+}
+
+G2M_EXPORT int key_gendes(union des_block *key)
+{
+	(void)key;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int key_setsecret(char *secretkey)
+{
+	(void)secretkey;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int key_setnet(struct key_netstarg *arg)
+{
+	(void)arg;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int key_encryptsession(char *remotename, union des_block *deskey)
+{
+	(void)remotename;
+	(void)deskey;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int key_decryptsession(char *remotename, union des_block *deskey)
+{
+	(void)remotename;
+	(void)deskey;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int key_get_conv(char *pkey, union des_block *deskey)
+{
+	(void)pkey;
+	(void)deskey;
+	errno = ENOSYS;
+	return -1;
+}
+
+G2M_EXPORT int xencrypt(char *secret, char *passwd)
+{
+	(void)secret;
+	(void)passwd;
+	errno = ENOSYS;
+	return 0;
+}
+
+G2M_EXPORT int xdecrypt(char *secret, char *passwd)
+{
+	(void)secret;
+	(void)passwd;
+	errno = ENOSYS;
+	return 0;
 }
 
 /* ------------------------------------------------------------------ */

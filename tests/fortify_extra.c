@@ -8,8 +8,10 @@
  * child because the expected result is an abort.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mqueue.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +23,7 @@
 #include <wchar.h>
 
 extern int __wctomb_chk(char *, wchar_t, size_t);
+extern mqd_t __mq_open_2(const char *, int);
 extern wchar_t *__fgetws_chk(wchar_t *, size_t, int, FILE *);
 extern wchar_t *__fgetws_unlocked_chk(wchar_t *, size_t, int, FILE *);
 extern int __ptsname_r_chk(int, char *, size_t, size_t);
@@ -33,6 +36,7 @@ extern size_t __wcsnrtombs_chk(char *, const wchar_t **, size_t, size_t,
 			       mbstate_t *, size_t);
 
 static int (*volatile p_wctomb_chk)(char *, wchar_t, size_t) = __wctomb_chk;
+static mqd_t (*volatile p_mq_open_2)(const char *, int) = __mq_open_2;
 static wchar_t *(*volatile p_fgetws_chk)(wchar_t *, size_t, int, FILE *) =
 	__fgetws_chk;
 static wchar_t *(*volatile p_fgetws_unlocked_chk)(wchar_t *, size_t, int,
@@ -402,6 +406,41 @@ static void test_ptsname(void)
 	abort_pts_fd = -1;
 }
 
+/* ---- __mq_open_2 ----------------------------------------------------- */
+
+static void abort_mq_open(void)
+{
+	(void)p_mq_open_2("/g2m-fortify-abort", O_CREAT | O_RDWR);
+}
+
+static void test_mq_open(void)
+{
+	char name[64];
+	mqd_t q, q2;
+
+	snprintf(name, sizeof name, "/g2m-fortify-%ld", (long)getpid());
+	q = mq_open(name, O_CREAT | O_RDWR, 0600, NULL);
+	CHECK(q != (mqd_t)-1);
+	if (q != (mqd_t)-1) {
+		/* Without O_CREAT the two-argument form is exactly mq_open. */
+		q2 = p_mq_open_2(name, O_RDONLY);
+		CHECK(q2 != (mqd_t)-1);
+		if (q2 != (mqd_t)-1)
+			CHECK(mq_close(q2) == 0);
+		CHECK(mq_close(q) == 0);
+		CHECK(mq_unlink(name) == 0);
+	}
+
+	/* A missing queue reports ENOENT instead of aborting. */
+	errno = 0;
+	q = p_mq_open_2("/g2m-fortify-does-not-exist", O_RDONLY);
+	CHECK(q == (mqd_t)-1);
+	CHECK(errno == ENOENT);
+
+	/* O_CREAT needs mode and attributes; the two-argument form aborts. */
+	CHECK(expect_abort(abort_mq_open));
+}
+
 int main(void)
 {
 	test_fgetws();
@@ -410,6 +449,7 @@ int main(void)
 	test_wcsrtombs();
 	test_wctomb();
 	test_ptsname();
+	test_mq_open();
 
 	if (failures) {
 		printf("%d fortify_extra check(s) failed\n", failures);

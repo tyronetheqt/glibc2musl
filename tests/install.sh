@@ -45,6 +45,7 @@ for f in \
 	"$stage/usr/bin/glibc2musl-setup" \
 	"$stage/usr/lib/glibc2musl/ld-linux-x86-64.so.2" \
 	"$stage/usr/lib/glibc2musl/libglibc2musl.so.1" \
+	"$stage/usr/lib/glibc2musl/libcrypt.so.1" \
 	"$stage/usr/lib/glibc2musl/libresolv.so.2" \
 	"$stage/usr/lib/glibc2musl/libtirpc.so.3" \
 	"$stage/usr/lib/glibc2musl/libmvec.so.1" \
@@ -58,6 +59,7 @@ for f in \
 	"$stage/usr/bin/glibc2musl-setup" \
 	"$stage/usr/lib/glibc2musl/ld-linux-x86-64.so.2" \
 	"$stage/usr/lib/glibc2musl/libglibc2musl.so.1" \
+	"$stage/usr/lib/glibc2musl/libcrypt.so.1" \
 	"$stage/usr/lib/glibc2musl/libresolv.so.2" \
 	"$stage/usr/lib/glibc2musl/libtirpc.so.3" \
 	"$stage/usr/lib/glibc2musl/libmvec.so.1"

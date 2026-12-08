@@ -39,10 +39,37 @@
  *     pthread_yield                            (glibc's is sched_yield)
  *     pthread_clockjoin_np                     (clock conversion + musl
  *                                               pthread_timedjoin_np)
+ *     pthread_attr_getstackaddr/setstackaddr   (deprecated pair mapped onto
+ *                                               musl's getstack/setstack; the
+ *                                               stored address is the stack
+ *                                               base, as glibc defines it)
+ *     __pthread_get_minstack                   (conservative constant: the
+ *                                               musl PTHREAD_STACK_MIN rounded
+ *                                               to a page plus a guard page,
+ *                                               never below glibc's 16 KiB)
+ *
+ *   Provided as honest refusals or documented no-ops:
+ *     pthread_attr_getaffinity_np: ENOTSUP (setaffinity_np already lives in
+ *       src/lib/linux_compat.c).  musl's pthread_attr_t is seven words with
+ *       no spare field (stack size, guard size, stack address, flags, policy,
+ *       priority, sched param), and pthread_create would not apply a cpuset
+ *       anyway.
+ *     pthread_attr_getsigmask_np/setsigmask_np: ENOTSUP for the same reason.
+ *     pthread_sigqueue: real delivery with SI_QUEUE siginfo for the calling
+ *       thread (rt_tgsigqueueinfo); ENOSYS for any other thread, because musl
+ *       has no public pthread_t -> tid mapping and the shim does not read
+ *       musl's private TCB.
+ *     pthread_kill_other_threads_np: documented no-op.  musl exposes no
+ *       thread list to walk and the shim does not touch musl internals.
  *
  *   Already covered by src/lib/pthread_clock.c:
  *     pthread_cond_clockwait, pthread_mutex_clocklock,
  *     pthread_rwlock_clockrdlock, pthread_rwlock_clockwrlock, sem_clockwait
+ *
+ *   Already provided by src/lib/pthread_object.c:
+ *     pthread_mutexattr_getprioceiling/setprioceiling (attribute storage; the
+ *       ceiling is metadata because musl does not implement priority
+ *       protection)
  *
  *   Already provided by musl (do not redefine):
  *     pthread_getattr_default_np, pthread_setattr_default_np,
@@ -51,31 +78,19 @@
  *     pthread_getname_np/setname_np, pthread_getaffinity_np/setaffinity_np,
  *     pthread_tryjoin_np/timedjoin_np, pthread_getcpuclockid,
  *     pthread_mutex_consistent, pthread_mutexattr_getrobust/setrobust
- *
- *   Deliberately not provided (would be a lie without changing musl):
- *     pthread_attr_getaffinity_np/setaffinity_np, pthread_attr_getsigmask_np/
- *       setsigmask_np: musl's pthread_attr_t has no cpuset/sigmask field and
- *       musl's pthread_create would not apply one (glibc keeps them in an
- *       extension object).
- *     pthread_mutexattr_getprioceiling/setprioceiling: musl's mutexattr is a
- *       single unsigned holding type/robust/protocol/pshared; it stores no
- *       priority ceiling, and musl's mutexes do not implement priority
- *       protection.
- *     pthread_sigqueue: musl has no public pthread_t -> tid mapping, so the
- *       signal value cannot be delivered to the right thread portably.
- *     pthread_kill_other_threads_np: needs musl's internal thread list.
- *     pthread_attr_getstackaddr/setstackaddr: deprecated pair with no
- *       order-independent mapping onto musl's setstack/setstacksize.
- *     _pthread_cleanup_push_defer/_pthread_cleanup_pop_restore: cancellation
- *       bookkeeping tied to glibc's unwinder ABI.
  */
 #include "g2m.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stddef.h>
+#include <string.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 
 /* glibc's <pthread.h> values; musl does not define them. */
 #ifndef PTHREAD_RWLOCK_PREFER_READER_NP
@@ -120,6 +135,81 @@ G2M_EXPORT int pthread_rwlockattr_getkind_np(
 }
 
 /*
+ * musl's pthread_attr_t is a union of seven unsigned longs on x86-64 and all
+ * seven are used by pthread_create (stack size, guard size, stack address,
+ * flags, scheduling policy, priority and sched param).  There is no cpuset or
+ * signal-mask field, and even if one were hidden in padding it would not be
+ * applied at thread creation.  Refuse rather than silently discard the
+ * caller's request.
+ */
+G2M_EXPORT int pthread_attr_getaffinity_np(const pthread_attr_t *attr,
+					  size_t cpusetsize, cpu_set_t *cpuset)
+{
+	(void)attr;
+	(void)cpusetsize;
+	(void)cpuset;
+	return ENOTSUP;
+}
+
+G2M_EXPORT int pthread_attr_getsigmask_np(const pthread_attr_t *attr,
+					 sigset_t *sigmask)
+{
+	(void)attr;
+	(void)sigmask;
+	return ENOTSUP;
+}
+
+G2M_EXPORT int pthread_attr_setsigmask_np(pthread_attr_t *attr,
+					 const sigset_t *sigmask)
+{
+	(void)attr;
+	(void)sigmask;
+	return ENOTSUP;
+}
+
+/*
+ * Deprecated glibc pair.  glibc stores a stack base address and a separate
+ * size; musl's getstack/setstack use the same base-address convention, so the
+ * mapping is direct.  setstackaddr keeps the size already in the attribute
+ * (pthread_attr_init supplies the default), because musl's setstack rejects a
+ * zero size.
+ */
+G2M_EXPORT int pthread_attr_getstackaddr(const pthread_attr_t *attr,
+					void **stackaddr)
+{
+	size_t size;
+	int r;
+
+	if (!attr || !stackaddr) return EINVAL;
+	r = pthread_attr_getstack(attr, stackaddr, &size);
+	/*
+	 * musl reports EINVAL while no stack address is stored; glibc's
+	 * deprecated getter simply returns a null address in that case.
+	 */
+	if (r == EINVAL && pthread_attr_getstacksize(attr, &size) == 0) {
+		*stackaddr = NULL;
+		return 0;
+	}
+	return r;
+}
+
+G2M_EXPORT int pthread_attr_setstackaddr(pthread_attr_t *attr,
+					void *stackaddr)
+{
+	size_t size;
+	int r;
+
+	if (!attr) return EINVAL;
+	/*
+	 * musl's getstack fails with EINVAL until a stack address is set, so
+	 * read the size through getstacksize, which works on a fresh attr.
+	 */
+	r = pthread_attr_getstacksize(attr, &size);
+	if (r) return r;
+	return pthread_attr_setstack(attr, stackaddr, size);
+}
+
+/*
  * glibc's kind names are aliases of the type names (same function, same
  * values).  The pthread object layer accepts glibc's ADAPTIVE_NP for
  * glibc-classified callers: it maps the kind to normal locking semantics
@@ -161,6 +251,42 @@ G2M_EXPORT int pthread_mutexattr_setrobust_np(pthread_mutexattr_t *attr,
 G2M_EXPORT int pthread_yield(void)
 {
 	return sched_yield();
+}
+
+/*
+ * Signal delivery with a queued siginfo.  The kernel interface
+ * (rt_tgsigqueueinfo) needs the target tid.  For the calling thread that is
+ * gettid(); for another thread musl offers no public pthread_t -> tid
+ * mapping, and this shim deliberately does not read musl's private TCB.
+ * Returning ENOSYS is honest: the signal is not sent to the wrong thread.
+ */
+G2M_EXPORT int pthread_sigqueue(pthread_t thread, int sig,
+				const union sigval value)
+{
+	siginfo_t info;
+
+	if (thread != pthread_self())
+		return ENOSYS;
+
+	memset(&info, 0, sizeof info);
+	info.si_signo = sig;
+	info.si_code = SI_QUEUE;
+	info.si_pid = getpid();
+	info.si_uid = getuid();
+	info.si_value = value;
+	if (syscall(SYS_rt_tgsigqueueinfo, getpid(), gettid(), sig, &info) < 0)
+		return errno;
+	return 0;
+}
+
+/*
+ * glibc uses this after fork to terminate every thread except the caller.  It
+ * needs a walkable thread list, which musl keeps private.  Doing nothing is
+ * the only behavior that neither lies nor depends on musl internals; callers
+ * that need it must not rely on it.
+ */
+G2M_EXPORT void pthread_kill_other_threads_np(void)
+{
 }
 
 /* Convert an absolute deadline on CLOCK to the CLOCK_REALTIME deadline
@@ -213,4 +339,23 @@ G2M_EXPORT int pthread_clockjoin_np(pthread_t thread, void **thread_return,
 	r = g2m_ext_to_realtime(clock, abstime, &rt);
 	if (r) return r;
 	return pthread_timedjoin_np(thread, thread_return, &rt);
+}
+
+/*
+ * glibc's internal minimum-stack query.  musl's PTHREAD_STACK_MIN is small
+ * (2048 on x86-64), so round it up to a page and add one guard page, and
+ * never report less than glibc's own 16 KiB floor.  A larger answer only
+ * makes callers more conservative; it cannot make a thread run out of stack.
+ */
+G2M_EXPORT size_t __pthread_get_minstack(const pthread_attr_t *attr)
+{
+	size_t page, min;
+
+	(void)attr;
+	page = (size_t)sysconf(_SC_PAGESIZE);
+	if (page == 0 || page == (size_t)-1) page = 4096;
+	min = ((size_t)PTHREAD_STACK_MIN + page - 1) & ~(page - 1);
+	min += page;
+	if (min < 16 * 1024) min = 16 * 1024;
+	return min;
 }

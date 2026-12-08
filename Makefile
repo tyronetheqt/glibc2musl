@@ -31,6 +31,7 @@ SHIM       := $(BUILD)/lib/libglibc2musl.so.1
 # glibc library.  Other library dependencies must be supplied by the user or
 # handled by the glibc runtime.
 EXTRA_SHIM_MAP := \
+	libcrypt.so.1:src/shims/crypt.c \
 	libresolv.so.2:src/shims/empty.c \
 	libtirpc.so.3:src/shims/empty.c \
 	libselinux.so.1:src/shims/selinux.c \

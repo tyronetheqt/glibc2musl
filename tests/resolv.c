@@ -1,16 +1,436 @@
 #define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <arpa/nameser.h>
+#include <dlfcn.h>
+#include <netinet/in.h>
 #include <resolv.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
+
+/* Private glibc-compatibility entry points implemented by the shim.  */
+extern int __libc_res_hnok(const char *);
+extern int __libc_res_dnok(const char *);
+extern struct sockaddr *__res_get_nsaddr(struct __res_state *, unsigned int);
+extern void __res_iclose(struct __res_state *, int);
+extern __thread struct __res_state *__resp;
+extern int __libc_dn_expand(const unsigned char *, const unsigned char *,
+			   const unsigned char *, char *, int);
+extern int __libc_dn_skipname(const unsigned char *, const unsigned char *);
+
+/* The __res_* / __dn_* compat aliases live in libresolv.so.2 in glibc,
+   which is not part of the test link, so resolve them with dlsym at
+   runtime instead.  */
+typedef int (*name_check_fn)(const char *);
+typedef int (*dn_comp_fn)(const char *, unsigned char *, int,
+			  unsigned char **, unsigned char **);
+typedef int (*dn_expand_fn)(const unsigned char *, const unsigned char *,
+			    const unsigned char *, char *, int);
+typedef int (*dn_skipname_fn)(const unsigned char *,
+			      const unsigned char *);
+
+static name_check_fn p_res_hnok, p_res_dnok, p_res_mailok, p_res_ownok;
+static dn_comp_fn p_dn_comp;
+static dn_expand_fn p_dn_expand;
+static dn_skipname_fn p_dn_skipname;
+
+extern int __libc_res_nameinquery(const char *, int, int,
+				  const unsigned char *,
+				  const unsigned char *);
+extern int __libc_res_queriesmatch(const unsigned char *,
+				   const unsigned char *,
+				   const unsigned char *,
+				   const unsigned char *);
+
+struct resolv_context;
+extern struct resolv_context *__resolv_context_get(void);
+extern struct resolv_context *__resolv_context_get_preinit(void);
+extern struct resolv_context *
+__resolv_context_get_override(struct __res_state *);
+extern void __resolv_context_put(struct resolv_context *);
+extern int __res_nopt(struct resolv_context *, int, unsigned char *, int, int);
+
+static int failures;
+
+#define CHECK(cond) \
+	do { \
+		if (!(cond)) { \
+			printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			failures++; \
+		} \
+	} while (0)
+
+/* Like CHECK, but only call FN if the (weak) symbol was resolved.  */
+#define CHECK_FN(fn, cond) \
+	do { \
+		if ((fn) == NULL) { \
+			printf("FAIL %s:%d: %s missing\n", \
+			       __FILE__, __LINE__, #fn); \
+			failures++; \
+		} else { \
+			CHECK(cond); \
+		} \
+	} while (0)
+
+static void
+load_private(void)
+{
+	p_res_hnok = (name_check_fn)dlsym(RTLD_DEFAULT, "__res_hnok");
+	p_res_dnok = (name_check_fn)dlsym(RTLD_DEFAULT, "__res_dnok");
+	p_res_mailok = (name_check_fn)dlsym(RTLD_DEFAULT, "__res_mailok");
+	p_res_ownok = (name_check_fn)dlsym(RTLD_DEFAULT, "__res_ownok");
+	p_dn_comp = (dn_comp_fn)dlsym(RTLD_DEFAULT, "__dn_comp");
+	p_dn_expand = (dn_expand_fn)dlsym(RTLD_DEFAULT, "__dn_expand");
+	p_dn_skipname = (dn_skipname_fn)dlsym(RTLD_DEFAULT, "__dn_skipname");
+}
+
+static void
+check_name(const char *name, int hnok, int dnok, int mailok, int ownok)
+{
+	CHECK(res_hnok(name) == hnok);
+	CHECK_FN(p_res_hnok, p_res_hnok(name) == hnok);
+	CHECK(__libc_res_hnok(name) == hnok);
+	CHECK(res_dnok(name) == dnok);
+	CHECK_FN(p_res_dnok, p_res_dnok(name) == dnok);
+	CHECK(__libc_res_dnok(name) == dnok);
+	CHECK(res_mailok(name) == mailok);
+	CHECK_FN(p_res_mailok, p_res_mailok(name) == mailok);
+	CHECK(res_ownok(name) == ownok);
+	CHECK_FN(p_res_ownok, p_res_ownok(name) == ownok);
+}
+
+/* Return the wire-format length of an uncompressed encoded name.  */
+static int
+wire_length(const unsigned char *p)
+{
+	int n = 0;
+
+	while (p[n] != 0)
+		n += p[n] + 1;
+	return n + 1;
+}
+
+static void
+test_ns_name(void)
+{
+	static const char *const names[] = {
+		"www.example.com",
+		"a\\.b.example",
+		".",
+		"foo_bar.example.com",
+	};
+	unsigned char wire[NS_MAXCDNAME], wire2[NS_MAXCDNAME];
+	char text[NS_MAXDNAME];
+	size_t i;
+
+	for (i = 0; i < sizeof names / sizeof names[0]; i++) {
+		int n = ns_name_pton(names[i], wire, sizeof wire);
+		int t;
+
+		CHECK(n >= 0);
+		t = ns_name_ntop(wire, text, sizeof text);
+		CHECK(t > 0);
+		CHECK(ns_name_pton(text, wire2, sizeof wire2) >= 0);
+		CHECK(wire_length(wire) == wire_length(wire2));
+		CHECK(memcmp(wire, wire2, (size_t)wire_length(wire)) == 0);
+	}
+
+	/* Numeric escape produces the same label as a quoted dot.  */
+	CHECK(ns_name_pton("a\\046b.example", wire, sizeof wire) >= 0);
+	CHECK(ns_name_ntop(wire, text, sizeof text) > 0);
+	CHECK(strcmp(text, "a\\.b.example") == 0);
+
+	/* Maximal 255-byte name: 63 + 63 + 63 + 61 labels.  */
+	{
+		char maxname[300];
+		int pos = 0, j;
+
+		for (j = 0; j < 3; j++) {
+			memset(maxname + pos, 'a' + j, 63);
+			pos += 63;
+			maxname[pos++] = '.';
+		}
+		memset(maxname + pos, 'z', 61);
+		pos += 61;
+		maxname[pos++] = '.';
+		maxname[pos] = '\0';
+		CHECK(pos == 254);
+		CHECK(ns_name_pton(maxname, wire, sizeof wire) == 1);
+		CHECK(wire_length(wire) == 255);
+		CHECK(ns_name_ntop(wire, text, sizeof text) > 0);
+		CHECK(ns_name_pton(text, wire2, sizeof wire2) == 0);
+		CHECK(wire_length(wire2) == 255);
+		CHECK(memcmp(wire, wire2, 255) == 0);
+	}
+
+	/* Overlong label is rejected.  */
+	{
+		char bad[80];
+
+		memset(bad, 'x', 64);
+		bad[64] = '\0';
+		CHECK(ns_name_pton(bad, wire, sizeof wire) < 0);
+	}
+}
+
+static void
+test_ns_name_compress(void)
+{
+	unsigned char msg[512];
+	unsigned char *dnptrs[10];
+	unsigned char **lastdnptr = dnptrs + 10;
+	char out[NS_MAXDNAME];
+	int n1, n2, n;
+
+	memset(msg, 0, sizeof msg);
+	dnptrs[0] = msg;
+	dnptrs[1] = NULL;
+	n1 = ns_name_compress("www.example.com", msg, sizeof msg,
+			      (const unsigned char **)dnptrs,
+			      (const unsigned char **)lastdnptr);
+	CHECK(n1 > 0);
+
+	n2 = ns_name_compress("mail.example.com", msg + n1, sizeof msg - n1,
+			      (const unsigned char **)dnptrs,
+			      (const unsigned char **)lastdnptr);
+	CHECK(n2 > 0);
+	/* "mail" label plus a compression pointer, not 18 bytes.  */
+	CHECK(n2 < 18);
+	/* The tail must be a compression pointer.  */
+	CHECK((msg[n1 + 5] & NS_CMPRSFLGS) == NS_CMPRSFLGS);
+
+	n = ns_name_uncompress(msg, msg + n1 + n2, msg + n1, out, sizeof out);
+	CHECK(n == n2);
+	CHECK(strcmp(out, "mail.example.com") == 0);
+
+	/* __ns_name_uncompress is the shim's internal alias.  */
+	{
+		extern int __ns_name_uncompress(const unsigned char *,
+						const unsigned char *,
+						const unsigned char *, char *,
+						size_t);
+		n = __ns_name_uncompress(msg, msg + n1 + n2, msg + n1, out,
+					 sizeof out);
+		CHECK(n == n2);
+		CHECK(strcmp(out, "mail.example.com") == 0);
+	}
+}
+
+static void
+test_dn(void)
+{
+	unsigned char buf[256];
+	unsigned char *dnptrs[10];
+	char out[NS_MAXDNAME];
+	int n, m;
+
+	memset(buf, 0, sizeof buf);
+	dnptrs[0] = buf;
+	dnptrs[1] = NULL;
+	n = -1;
+	CHECK_FN(p_dn_comp,
+		 (n = p_dn_comp("foo.example.com", buf, sizeof buf,
+				dnptrs, dnptrs + 10)) > 0);
+
+	if (n > 0) {
+		CHECK_FN(p_dn_expand,
+			 (m = p_dn_expand(buf, buf + n, buf, out,
+					  sizeof out)) == n);
+		CHECK(strcmp(out, "foo.example.com") == 0);
+
+		CHECK_FN(p_dn_skipname, p_dn_skipname(buf, buf + n) == n);
+		CHECK(__libc_dn_skipname(buf, buf + n) == n);
+		CHECK(__libc_dn_expand(buf, buf + n, buf, out, sizeof out) == n);
+		CHECK(strcmp(out, "foo.example.com") == 0);
+	}
+
+	/* The public musl entry points round-trip the same name.  */
+	memset(buf, 0, sizeof buf);
+	dnptrs[0] = buf;
+	dnptrs[1] = NULL;
+	n = dn_comp("bar.example.com", buf, sizeof buf, dnptrs, dnptrs + 10);
+	CHECK(n > 0);
+	m = dn_expand(buf, buf + n, buf, out, sizeof out);
+	CHECK(m == n);
+	CHECK(strcmp(out, "bar.example.com") == 0);
+	CHECK(dn_skipname(buf, buf + n) == n);
+}
+
+static void
+test_name_checks(void)
+{
+	check_name("example.com", 1, 1, 1, 1);
+	check_name("example.com.", 1, 1, 1, 1);
+	check_name("foo_bar.example.com", 1, 1, 1, 1);
+	check_name("-foo.example.com", 0, 1, 1, 0);
+	check_name("foo..example.com", 0, 0, 0, 0);
+	check_name("exa$mple.com", 0, 1, 1, 0);
+	check_name("user@example.com", 0, 1, 1, 0);
+	check_name("user@example", 0, 1, 0, 0);
+	check_name("user@example.com.", 0, 1, 1, 0);
+	check_name("a b", 0, 0, 0, 0);
+	check_name("*", 0, 1, 0, 1);
+	/* mailok only validates the tail after the first label.  */
+	check_name("*.example.com", 0, 1, 1, 1);
+	check_name(".", 1, 1, 1, 1);
+	check_name("", 1, 1, 1, 1);
+	check_name("host", 1, 1, 0, 1);
+}
+
+static void
+test_nsaddr(void)
+{
+	struct __res_state *st = __res_state();
+	struct sockaddr *sa;
+	static struct sockaddr_in6 v6;
+	struct in6_addr loopback;
+
+	CHECK(st != NULL);
+	memset(st, 0, sizeof *st);
+	st->nscount = 1;
+	st->nsaddr_list[0].sin_family = AF_INET;
+	st->nsaddr_list[0].sin_port = htons(53);
+	st->nsaddr_list[0].sin_addr.s_addr = htonl(0x7f000001);
+
+	sa = __res_get_nsaddr(st, 0);
+	CHECK(sa == (struct sockaddr *)(void *)&st->nsaddr_list[0]);
+	CHECK(((struct sockaddr_in *)sa)->sin_addr.s_addr ==
+	      htonl(0x7f000001));
+
+	/* An IPv6 address stored only in the extended area is returned
+	   directly.  */
+	memset(&v6, 0, sizeof v6);
+	v6.sin6_family = AF_INET6;
+	v6.sin6_port = htons(53);
+	inet_pton(AF_INET6, "::1", &loopback);
+	v6.sin6_addr = loopback;
+	st->nsaddr_list[0].sin_family = 0;
+	st->_u._ext.nsaddrs[0] = &v6;
+	sa = __res_get_nsaddr(st, 0);
+	CHECK(sa == (struct sockaddr *)(void *)&v6);
+	CHECK(((struct sockaddr_in6 *)sa)->sin6_port == htons(53));
+
+	st->_u._ext.nsaddrs[0] = NULL;
+	st->nscount = 0;
+
+	/* Closing an uninitialized state must not close stdin.  */
+	memset(st, 0, sizeof *st);
+	st->_vcsock = -1;
+	__res_iclose(st, 1);
+}
+
+static void
+test_context(void)
+{
+	struct resolv_context *ctx;
+	struct __res_state local;
+
+	ctx = __resolv_context_get();
+	CHECK(ctx != NULL);
+	__resolv_context_put(ctx);
+
+	ctx = __resolv_context_get_preinit();
+	CHECK(ctx != NULL);
+	__resolv_context_put(ctx);
+
+	memset(&local, 0, sizeof local);
+	ctx = __resolv_context_get_override(&local);
+	CHECK(ctx != NULL);
+	__resolv_context_put(ctx);
+
+	/* NULL is explicitly tolerated by glibc as well.  */
+	__resolv_context_put(NULL);
+
+	CHECK(__resp != NULL);
+	CHECK(__resp == __res_state());
+}
+
+/* Build a minimal DNS query for NAME/TYPE/CLASS.  Returns the length.  */
+static int
+make_query(unsigned char *buf, int buflen, const char *name, int type,
+	   int class)
+{
+	HEADER *h = (HEADER *)buf;
+	unsigned char *p = buf + HFIXEDSZ;
+	int n;
+
+	if (buflen < HFIXEDSZ + QFIXEDSZ)
+		return -1;
+	memset(buf, 0, (size_t)buflen);
+	h->id = htons(0x1234);
+	h->rd = 1;
+	h->qdcount = htons(1);
+
+	n = dn_comp(name, p, buflen - HFIXEDSZ, NULL, NULL);
+	if (n < 0)
+		return -1;
+	p += n;
+	if (p + QFIXEDSZ > buf + buflen)
+		return -1;
+	NS_PUT16(type, p);
+	NS_PUT16(class, p);
+	return (int)(p - buf);
+}
+
+static void
+test_query_helpers(void)
+{
+	unsigned char q1[512], q2[512], q3[512];
+	int n1 = make_query(q1, sizeof q1, "example.com", ns_t_a, ns_c_in);
+	int n2 = make_query(q2, sizeof q2, "example.com", ns_t_a, ns_c_in);
+	int n3 = make_query(q3, sizeof q3, "other.com", ns_t_a, ns_c_in);
+
+	CHECK(n1 > 0);
+	CHECK(n2 == n1);
+	CHECK(n3 > 0);
+
+	CHECK(__libc_res_nameinquery("example.com", ns_c_in, ns_t_a,
+				     q1, q1 + n1) == 1);
+	CHECK(__libc_res_nameinquery("other.com", ns_c_in, ns_t_a,
+				     q1, q1 + n1) == 0);
+	CHECK(__libc_res_queriesmatch(q1, q1 + n1, q2, q2 + n2) == 1);
+	CHECK(__libc_res_queriesmatch(q1, q1 + n1, q3, q3 + n3) == 0);
+
+	/* EDNS0 OPT record.  */
+	{
+		struct resolv_context *ctx = __resolv_context_get();
+		int m;
+
+		CHECK(ctx != NULL);
+		m = __res_nopt(ctx, n1, q1, sizeof q1, 512);
+		CHECK(m == n1 + 11);
+		CHECK(q1[10] == 0 && q1[11] == 1);	/* arcount == 1 */
+		CHECK(q1[n1] == 0);			/* root label */
+		CHECK(q1[n1 + 1] == 0 && q1[n1 + 2] == 41); /* T_OPT */
+		__resolv_context_put(ctx);
+	}
+}
 
 int main(void)
 {
 	struct __res_state st;
 
-	if (__res_init() != 0) return 1;
+	if (__res_init() != 0)
+		return 1;
 	memset(&st, 0, sizeof st);
-	if (res_ninit(&st) != 0) return 2;
+	if (res_ninit(&st) != 0)
+		return 2;
 	res_nclose(&st);
+
+	load_private();
+
+	test_ns_name();
+	test_ns_name_compress();
+	test_dn();
+	test_name_checks();
+	test_nsaddr();
+	test_context();
+	test_query_helpers();
+
+	if (failures) {
+		printf("resolv: %d failure(s)\n", failures);
+		return 1;
+	}
 	puts("resolv OK");
 	return 0;
 }

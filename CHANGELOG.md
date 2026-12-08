@@ -8,8 +8,26 @@ and this project adheres to
 
 ## [Unreleased]
 
-Nothing yet. 0.2.0 is the current version in the tree; its entries stay below
-until it is tagged.
+### Added
+
+- Native shim coverage for glibc's `_IO_*` stdio entry points, C23
+  `<stdbit.h>`, locale `_l` variants and `strfrom*`/`strtof32*` families,
+  argz/envz internals, IPv6 option and source-filter helpers, legacy signal
+  descriptions and BSD signal APIs, utmp/utmpx iteration, `_nss_files_*`
+  parsers and backend entry points, GNU `re_*`, XDR primitives, Sun RPC
+  client/service entry points, `dlinfo`, malloc introspection and hooks,
+  `__ctype32_*`/`_tolower`/`_toupper`, libc-internal `__*` aliases, and
+  additional pthread, fortify and LFS `*64` entry points.
+- A `libcrypt.so.1` companion shim that forwards to a host libxcrypt at run
+  time without linking against it.
+- Expanded `_Float128` string, classification, math and complex bridges, and
+  an iconv/gconv compatibility surface.
+- New glibc-linked tests for each area; `make check` now runs 57 shim tests.
+
+### Fixed
+
+- `gethostent_r` read past the field array because the line splitter did not
+  NUL-terminate it (found by the UBSan suite).
 
 ## [0.2.0] - Unreleased
 

@@ -241,8 +241,10 @@ offsets above `INT_MAX` return `REG_ESPACE`. The emulation first matches the
 `[0, rm_eo)` prefix so anchors stay correct; if the leftmost match starts
 before `rm_so` it retries with one preceding character of context, and if
 that context itself matches it falls back to the plain slice with
-`REG_NOTBOL`. GNU `re_*` entry points are not supplied, and only the x86-64
-layouts are supported, guarded by static assertions.
+`REG_NOTBOL`. The GNU `re_*` entry points are supplied by `regex_gnu.c` on
+top of the same bridge; `re_match_2`/`re_search_2` concatenate the two
+strings and truncate at `stop`, which is conservative at anchors. Only the
+x86-64 layouts are supported, guarded by static assertions.
 
 ### GNU aliases and descriptor wrappers
 

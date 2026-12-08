@@ -75,6 +75,38 @@ _Static_assert(sizeof(struct pmaplist) == 40, "glibc x86-64 pmaplist layout");
 _Static_assert(offsetof(struct pmaplist, pml_next) == 32,
 	       "glibc x86-64 pmaplist layout");
 
+/* glibc-layout authentication handle (<rpc/auth.h>). */
+struct opaque_auth {
+	int oa_flavor;
+	char *oa_base;
+	unsigned int oa_length;
+};
+
+typedef struct AUTH AUTH;
+struct AUTH {
+	struct opaque_auth ah_cred;
+	struct opaque_auth ah_verf;
+	union {
+		struct {
+			uint32_t high;
+			uint32_t low;
+		} key;
+		char c[8];
+	} ah_key;
+	struct auth_ops *ah_ops;
+	char *ah_private;
+};
+
+/* Only the leading fields of SVCXPRT are inspected by the test. */
+struct svcxprt_head {
+	int xp_sock;
+	unsigned short xp_port;
+};
+
+_Static_assert(sizeof(struct opaque_auth) == 24, "glibc opaque_auth layout");
+_Static_assert(sizeof(AUTH) == 72, "glibc AUTH layout");
+_Static_assert(offsetof(AUTH, ah_ops) == 56, "glibc AUTH layout");
+
 /*
  * glibc 2.41 keeps the SunRPC entry points as non-default GLIBC_2.2.5 compat
  * symbols, so an ordinary unversioned reference cannot link against libc.
@@ -86,14 +118,81 @@ extern CLIENT *g2m_test_clnt_create(const char *, unsigned long,
 				    unsigned long, const char *);
 extern int g2m_test_xdr_void(void);
 extern int g2m_test_xdr_pmaplist(void *, void *);
+extern char *g2m_test_clnt_sperrno(int);
+extern void g2m_test_clnt_perrno(int);
+extern char *g2m_test_clnt_sperror(CLIENT *, const char *);
+extern char *g2m_test_clnt_spcreateerror(const char *);
+extern void g2m_test_clnt_perror(CLIENT *, const char *);
+extern void g2m_test_clnt_pcreateerror(const char *);
+extern AUTH *g2m_test_authnone_create(void);
+extern AUTH *g2m_test_authunix_create(char *, unsigned int, unsigned int,
+				      int, unsigned int *);
+extern unsigned short g2m_test_pmap_getport(struct sockaddr_in *,
+					   unsigned long, unsigned long,
+					   unsigned int);
+extern void *g2m_test_svcudp_create(int);
+extern int g2m_test_svc_register(void *, unsigned long, unsigned long,
+				 void (*)(void *, void *), unsigned long);
+extern void g2m_test_svc_unregister(unsigned long, unsigned long);
+extern void g2m_test_svc_exit(void);
+extern void g2m_test_svc_run(void);
+extern void g2m_test_svcerr_decode(void *);
+extern void g2m_test_svcerr_noproc(void *);
+extern void g2m_test_svcerr_noprog(void *);
+extern void g2m_test_svcerr_progvers(void *, unsigned long, unsigned long);
+extern void g2m_test_svcerr_systemerr(void *);
+extern void g2m_test_svcerr_weakauth(void *);
+extern void g2m_test_svcerr_auth(void *, int);
 
 __asm__(".symver g2m_test_clnt_create,clnt_create@GLIBC_2.2.5");
 __asm__(".symver g2m_test_xdr_void,xdr_void@GLIBC_2.2.5");
 __asm__(".symver g2m_test_xdr_pmaplist,xdr_pmaplist@GLIBC_2.2.5");
+__asm__(".symver g2m_test_clnt_sperrno,clnt_sperrno@GLIBC_2.2.5");
+__asm__(".symver g2m_test_clnt_perrno,clnt_perrno@GLIBC_2.2.5");
+__asm__(".symver g2m_test_clnt_sperror,clnt_sperror@GLIBC_2.2.5");
+__asm__(".symver g2m_test_clnt_spcreateerror,clnt_spcreateerror@GLIBC_2.2.5");
+__asm__(".symver g2m_test_clnt_perror,clnt_perror@GLIBC_2.2.5");
+__asm__(".symver g2m_test_clnt_pcreateerror,clnt_pcreateerror@GLIBC_2.2.5");
+__asm__(".symver g2m_test_authnone_create,authnone_create@GLIBC_2.2.5");
+__asm__(".symver g2m_test_authunix_create,authunix_create@GLIBC_2.2.5");
+__asm__(".symver g2m_test_pmap_getport,pmap_getport@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcudp_create,svcudp_create@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svc_register,svc_register@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svc_unregister,svc_unregister@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svc_exit,svc_exit@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svc_run,svc_run@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcerr_decode,svcerr_decode@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcerr_noproc,svcerr_noproc@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcerr_noprog,svcerr_noprog@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcerr_progvers,svcerr_progvers@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcerr_systemerr,svcerr_systemerr@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcerr_weakauth,svcerr_weakauth@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcerr_auth,svcerr_auth@GLIBC_2.2.5");
 
 #define clnt_create g2m_test_clnt_create
 #define xdr_void g2m_test_xdr_void
 #define xdr_pmaplist g2m_test_xdr_pmaplist
+#define clnt_sperrno g2m_test_clnt_sperrno
+#define clnt_perrno g2m_test_clnt_perrno
+#define clnt_sperror g2m_test_clnt_sperror
+#define clnt_spcreateerror g2m_test_clnt_spcreateerror
+#define clnt_perror g2m_test_clnt_perror
+#define clnt_pcreateerror g2m_test_clnt_pcreateerror
+#define authnone_create g2m_test_authnone_create
+#define authunix_create g2m_test_authunix_create
+#define pmap_getport g2m_test_pmap_getport
+#define svcudp_create g2m_test_svcudp_create
+#define svc_register g2m_test_svc_register
+#define svc_unregister g2m_test_svc_unregister
+#define svc_exit g2m_test_svc_exit
+#define svc_run g2m_test_svc_run
+#define svcerr_decode g2m_test_svcerr_decode
+#define svcerr_noproc g2m_test_svcerr_noproc
+#define svcerr_noprog g2m_test_svcerr_noprog
+#define svcerr_progvers g2m_test_svcerr_progvers
+#define svcerr_systemerr g2m_test_svcerr_systemerr
+#define svcerr_weakauth g2m_test_svcerr_weakauth
+#define svcerr_auth g2m_test_svcerr_auth
 
 /* ------------------------------------------------------------------ */
 /* Minimal XDR helpers for the test-side RPC server.                   */
@@ -493,6 +592,133 @@ static void test_unsupported(void)
 	CHECK(errno == ENOTSUP);
 }
 
+static void test_error_strings(void)
+{
+	char *s;
+
+	CHECK(strcmp(clnt_sperrno(0), "RPC: Success") == 0);
+	CHECK(strcmp(clnt_sperrno(15), "RPC: Program not registered") == 0);
+	CHECK(strlen(clnt_sperrno(12345)) > 0);
+
+	s = clnt_sperror(NULL, "call");
+	CHECK(s != NULL && strlen(s) > 0);
+	s = clnt_spcreateerror("create");
+	CHECK(s != NULL && strlen(s) > 0);
+
+	/* stderr variants must not crash; output is not inspected. */
+	clnt_perrno(0);
+	clnt_perror(NULL, "call");
+	clnt_pcreateerror("create");
+}
+
+static void test_auth(void)
+{
+	AUTH *a, *u;
+	unsigned int gids[2] = { 10, 20 };
+	const unsigned char *p, *end;
+	uint32_t v, mlen, uid, gid, glen;
+
+	a = authnone_create();
+	CHECK(a != NULL);
+	if (a != NULL) {
+		CHECK(a->ah_cred.oa_flavor == 0); /* AUTH_NONE */
+		CHECK(a->ah_ops != NULL);
+	}
+
+	u = authunix_create("testhost", 1000, 1000, 2, gids);
+	CHECK(u != NULL);
+	if (u == NULL)
+		return;
+	CHECK(u->ah_cred.oa_flavor == 1); /* AUTH_UNIX */
+	CHECK(u->ah_cred.oa_length > 0);
+	CHECK(u->ah_cred.oa_base != NULL);
+	if (u->ah_cred.oa_base == NULL)
+		return;
+
+	p = (const unsigned char *)u->ah_cred.oa_base;
+	end = p + u->ah_cred.oa_length;
+	CHECK(get32(&p, end, &v) == 0); /* stamp */
+	CHECK(get32(&p, end, &mlen) == 0);
+	CHECK(mlen == strlen("testhost"));
+	CHECK((size_t)(end - p) >= ((mlen + 3u) & ~3u));
+	CHECK(memcmp(p, "testhost", mlen) == 0);
+	p += (mlen + 3u) & ~3u;
+	CHECK(get32(&p, end, &uid) == 0 && uid == 1000);
+	CHECK(get32(&p, end, &gid) == 0 && gid == 1000);
+	CHECK(get32(&p, end, &glen) == 0 && glen == 2);
+	CHECK(get32(&p, end, &v) == 0 && v == 10);
+	CHECK(get32(&p, end, &v) == 0 && v == 20);
+}
+
+static void test_pmap_getport(void)
+{
+	struct server s;
+	struct sockaddr_in addr;
+	char portstr[16];
+	unsigned short port;
+
+	if (server_start(&s, IPPROTO_UDP) != 0) {
+		CHECK(0);
+		return;
+	}
+	snprintf(portstr, sizeof portstr, "%u", (unsigned)s.port);
+	CHECK(setenv("G2M_RPCBIND_PORT", portstr, 1) == 0);
+
+	memset(&addr, 0, sizeof addr);
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	port = pmap_getport(&addr, 0x31230001UL, 1, IPPROTO_UDP);
+	/* Either the fixture's port or a clean "not registered" answer. */
+	CHECK(port == s.port || port == 0);
+
+	unsetenv("G2M_RPCBIND_PORT");
+	server_stop(&s);
+}
+
+static int dispatch_count;
+
+static void dummy_dispatch(void *rqst, void *xprt)
+{
+	(void)rqst;
+	(void)xprt;
+	dispatch_count++;
+}
+
+static void test_service(void)
+{
+	struct svcxprt_head *h;
+	void *xprt;
+
+	xprt = svcudp_create(-1);
+	CHECK(xprt != NULL);
+	if (xprt == NULL)
+		return;
+	h = (struct svcxprt_head *)xprt;
+	CHECK(h->xp_sock >= 0);
+	CHECK(h->xp_port != 0);
+
+	CHECK(svc_register(xprt, 0x31230002UL, 1,
+			   (void (*)(void *, void *))dummy_dispatch, 0) == 1);
+	svc_unregister(0x31230002UL, 1);
+	svc_unregister(0x31230002UL, 1); /* idempotent */
+
+	/* Error replies on a dummy transport must not crash. */
+	svcerr_decode(xprt);
+	svcerr_noproc(xprt);
+	svcerr_noprog(xprt);
+	svcerr_progvers(xprt, 1, 3);
+	svcerr_systemerr(xprt);
+	svcerr_weakauth(xprt);
+	svcerr_auth(xprt, 1);
+
+	/* svc_exit makes the next svc_run return instead of blocking. */
+	svc_exit();
+	alarm(5);
+	svc_run();
+	alarm(0);
+}
+
 int main(void)
 {
 	test_xdr_void();
@@ -500,6 +726,10 @@ int main(void)
 	test_rpc("udp", IPPROTO_UDP);
 	test_rpc("tcp", IPPROTO_TCP);
 	test_unsupported();
+	test_error_strings();
+	test_auth();
+	test_pmap_getport();
+	test_service();
 
 	if (failures != 0) {
 		printf("%d failure(s)\n", failures);
