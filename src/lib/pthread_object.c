@@ -38,6 +38,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <link.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -128,6 +129,12 @@ static void g2m_dbg_d(long v)
 	write(2, p, (size_t)(buf + sizeof buf - p));
 }
 
+/* Raw-syscall helpers, defined with the mirror below. */
+static long g2m_raw_openat(const char *path, int flags);
+static long g2m_raw_read(int fd, void *buf, size_t n);
+static long g2m_raw_close(int fd);
+static long g2m_raw_futex(void *addr, int op, int val);
+
 /* ---- caller ABI identification --------------------------------------- */
 
 /*
@@ -208,7 +215,6 @@ static int g2m_parse_maps_line(const char *line, uintptr_t *start,
 
 static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 {
-	int fd;
 	char buf[4096];
 	char line[G2M_MAPS_LINE];
 	size_t linelen = 0;
@@ -216,16 +222,15 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 	char cpath[G2M_MAPS_PATH] = "";
 	int have = 0, pass;
 
-	fd = open("/proc/self/maps", O_RDONLY);
-	if (fd < 0)
-		return 0;
 	for (pass = 0; pass < 2; pass++) {
-		ssize_t n;
+		long fd, n;
 
-		lseek(fd, 0, SEEK_SET);
+		fd = g2m_raw_openat("/proc/self/maps", O_RDONLY);
+		if (fd < 0)
+			return 0;
 		linelen = 0;
-		while ((n = read(fd, buf, sizeof buf)) > 0) {
-			ssize_t i;
+		while ((n = g2m_raw_read((int)fd, buf, sizeof buf)) > 0) {
+			long i;
 
 			for (i = 0; i < n; i++) {
 				char c = buf[i];
@@ -259,15 +264,15 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 				} else if (have && off == 0
 					   && strcmp(path, cpath) == 0) {
 					*base_out = start;
-					close(fd);
+					g2m_raw_close((int)fd);
 					return 1;
 				}
 			}
 		}
+		g2m_raw_close((int)fd);
 		if (pass == 0 && !have)
 			break;
 	}
-	close(fd);
 	if (have) {
 		*base_out = cstart - coff;
 		return 1;
@@ -275,43 +280,15 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 	return 0;
 }
 
-/* Does the ELF object whose header is at BASE list libc.so.6 in DT_NEEDED? */
-static int g2m_object_needs_glibc(uintptr_t base)
+/* Does DYNAMIC, mapped at BIAS, list libc.so.6 in DT_NEEDED? */
+static int g2m_dyn_needs_glibc(uintptr_t bias, const Elf64_Dyn *dyn,
+			      uintptr_t lo, uintptr_t hi)
 {
-	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
-	const Elf64_Phdr *ph;
-	const Elf64_Dyn *dyn = NULL, *d;
+	const Elf64_Dyn *d;
 	Elf64_Addr strtab = 0;
 	Elf64_Xword strsz = 0;
-	uintptr_t lo = UINTPTR_MAX, hi = 0;
 	uintptr_t st;
-	uintptr_t bias;
-	int i;
 
-	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0
-	    || eh->e_ident[EI_CLASS] != ELFCLASS64
-	    || eh->e_phentsize != sizeof(Elf64_Phdr) || !eh->e_phnum
-	    || eh->e_phnum > 128)
-		return 0;
-	/* The header address is the load bias only for ET_DYN; ET_EXEC
-	 * segments are already absolute. */
-	bias = eh->e_type == ET_EXEC ? 0 : base;
-	ph = (const Elf64_Phdr *)(base + eh->e_phoff);
-	for (i = 0; i < eh->e_phnum; i++) {
-		if (ph[i].p_type == PT_LOAD) {
-			uintptr_t start = bias + ph[i].p_vaddr;
-			uintptr_t end = start + ph[i].p_memsz;
-
-			if (end < start)
-				end = UINTPTR_MAX;
-			if (start < lo)
-				lo = start;
-			if (end > hi)
-				hi = end;
-		} else if (ph[i].p_type == PT_DYNAMIC) {
-			dyn = (const Elf64_Dyn *)(bias + ph[i].p_vaddr);
-		}
-	}
 	if (!dyn)
 		return 0;
 	for (d = dyn; d->d_tag != DT_NULL; d++) {
@@ -344,15 +321,123 @@ static int g2m_object_needs_glibc(uintptr_t base)
 	return 0;
 }
 
+/* Does the ELF object whose header is at BASE list libc.so.6 in DT_NEEDED? */
+static int g2m_object_needs_glibc(uintptr_t base)
+{
+	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
+	const Elf64_Phdr *ph;
+	const Elf64_Dyn *dyn = NULL;
+	uintptr_t lo = UINTPTR_MAX, hi = 0;
+	uintptr_t bias;
+	int i;
+
+	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0
+	    || eh->e_ident[EI_CLASS] != ELFCLASS64
+	    || eh->e_phentsize != sizeof(Elf64_Phdr) || !eh->e_phnum
+	    || eh->e_phnum > 128)
+		return 0;
+	/* The header address is the load bias only for ET_DYN; ET_EXEC
+	 * segments are already absolute. */
+	bias = eh->e_type == ET_EXEC ? 0 : base;
+	ph = (const Elf64_Phdr *)(base + eh->e_phoff);
+	for (i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type == PT_LOAD) {
+			uintptr_t start = bias + ph[i].p_vaddr;
+			uintptr_t end = start + ph[i].p_memsz;
+
+			if (end < start)
+				end = UINTPTR_MAX;
+			if (start < lo)
+				lo = start;
+			if (end > hi)
+				hi = end;
+		} else if (ph[i].p_type == PT_DYNAMIC) {
+			dyn = (const Elf64_Dyn *)(bias + ph[i].p_vaddr);
+		}
+	}
+	return g2m_dyn_needs_glibc(bias, dyn, lo, hi);
+}
+
+/*
+ * Startup snapshot of module ranges.  In a raw-clone child (Chromium's
+ * zygote after CLONE_NEWPID) /proc/self/maps returns ESRCH, so the maps
+ * lookup fails and every caller would be mistaken for musl.  The snapshot is
+ * taken once in a constructor (loader lock not held there) and inherited
+ * across fork/clone; modules dlopen'ed later are simply absent and fall back
+ * to the safe "musl" answer when /proc is unavailable.
+ */
+#define G2M_SNAPSHOT_RANGES 256
+
+struct g2m_snapshot_range {
+	uintptr_t start;
+	uintptr_t end;
+	unsigned char glibc;
+};
+
+static struct g2m_snapshot_range g2m_snapshot[G2M_SNAPSHOT_RANGES];
+static int g2m_snapshot_count;
+
+static int g2m_snapshot_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+	const Elf64_Phdr *dynph = NULL;
+	uintptr_t lo = UINTPTR_MAX, hi = 0;
+	int i;
+	(void)size;
+	(void)data;
+
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+
+		if (ph->p_type == PT_LOAD) {
+			uintptr_t start = (uintptr_t)info->dlpi_addr + ph->p_vaddr;
+			uintptr_t end = start + ph->p_memsz;
+
+			if (end < start)
+				end = UINTPTR_MAX;
+			if (start < lo)
+				lo = start;
+			if (end > hi)
+				hi = end;
+		} else if (ph->p_type == PT_DYNAMIC) {
+			dynph = ph;
+		}
+	}
+	if (lo == UINTPTR_MAX || g2m_snapshot_count >= G2M_SNAPSHOT_RANGES)
+		return 0;
+	g2m_snapshot[g2m_snapshot_count].start = lo;
+	g2m_snapshot[g2m_snapshot_count].end = hi;
+	g2m_snapshot[g2m_snapshot_count].glibc =
+		g2m_dyn_needs_glibc((uintptr_t)info->dlpi_addr,
+				   dynph ? (const Elf64_Dyn *)((uintptr_t)info->dlpi_addr
+							      + dynph->p_vaddr)
+					 : NULL,
+				   lo, hi);
+	g2m_snapshot_count++;
+	return 0;
+}
+
+static int g2m_snapshot_lookup(uintptr_t address)
+{
+	int i;
+
+	for (i = 0; i < g2m_snapshot_count; i++)
+		if (address >= g2m_snapshot[i].start
+		    && address < g2m_snapshot[i].end)
+			return g2m_snapshot[i].glibc;
+	return 0;
+}
+
 static int g2m_caller_is_glibc(uintptr_t address)
 {
 	uintptr_t base;
 
 	if (!address)
 		return 0;
-	if (!g2m_mapping_for(address, &base))
-		return 0;
-	return g2m_object_needs_glibc(base);
+	if (g2m_mapping_for(address, &base))
+		return g2m_object_needs_glibc(base);
+	/* /proc unavailable (sandboxed clone child): use the inherited
+	 * startup snapshot. */
+	return g2m_snapshot_lookup(address);
 }
 
 /*
@@ -483,8 +568,7 @@ static void g2m_registry_lock(void)
 		return;
 	for (;;) {
 		while (__atomic_load_n(lock, __ATOMIC_RELAXED))
-			syscall(SYS_futex, lock, G2M_FUTEX_WAIT, 1,
-				NULL, NULL, 0);
+			g2m_raw_futex(lock, G2M_FUTEX_WAIT, 1);
 		if (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) == 0)
 			return;
 	}
@@ -493,8 +577,7 @@ static void g2m_registry_lock(void)
 static void g2m_registry_unlock(void)
 {
 	__atomic_store_n(&g2m_registry_lock_word, 0, __ATOMIC_RELEASE);
-	syscall(SYS_futex, &g2m_registry_lock_word, G2M_FUTEX_WAKE, 1,
-		NULL, NULL, 0);
+	g2m_raw_futex(&g2m_registry_lock_word, G2M_FUTEX_WAKE, 1);
 }
 
 static size_t g2m_slot_hash(uintptr_t address)
@@ -723,6 +806,59 @@ static int g2m_kernel_gettid(void)
 	return (int)r;
 }
 
+/*
+ * Raw syscalls for the classification path and the registry lock.  In a
+ * raw-clone child with a foreign thread pointer, musl's syscall wrappers
+ * may write errno through that foreign TP; these helpers touch no TLS.
+ */
+static long g2m_raw_openat(const char *path, int flags)
+{
+	long r;
+
+	__asm__ __volatile__("syscall"
+			     : "=a"(r)
+			     : "a"((long)SYS_openat), "D"((long)-100),
+			       "S"(path), "d"((long)flags)
+			     : "rcx", "r11", "memory");
+	return r;
+}
+
+static long g2m_raw_read(int fd, void *buf, size_t n)
+{
+	long r;
+
+	__asm__ __volatile__("syscall"
+			     : "=a"(r)
+			     : "a"((long)SYS_read), "D"((long)fd),
+			       "S"(buf), "d"((long)n)
+			     : "rcx", "r11", "memory");
+	return r;
+}
+
+static long g2m_raw_close(int fd)
+{
+	long r;
+
+	__asm__ __volatile__("syscall"
+			     : "=a"(r)
+			     : "a"((long)SYS_close), "D"((long)fd)
+			     : "rcx", "r11", "memory");
+	return r;
+}
+
+static long g2m_raw_futex(void *addr, int op, int val)
+{
+	register long r10 __asm__("r10") = 0;
+	long r;
+
+	__asm__ __volatile__("syscall"
+			     : "=a"(r)
+			     : "a"((long)SYS_futex), "D"(addr), "S"((long)op),
+			       "d"((long)val), "r"(r10)
+			     : "rcx", "r11", "memory");
+	return r;
+}
+
 static void g2m_mirror_owner(pthread_mutex_t *m, int owned)
 {
 	int tid = owned ? g2m_kernel_gettid() : 0;
@@ -910,28 +1046,106 @@ G2M_EXPORT int pthread_mutex_init(pthread_mutex_t *m,
 	return 0;
 }
 
+/* Log routing for main-stack mutexes (the Chromium tid-cache mutex). */
+static void g2m_debug_stack_mutex(pthread_mutex_t *m, int caller_glibc,
+				 struct g2m_mutex_slot *slot, uintptr_t ra)
+{
+	int owner, kind, lockw;
+	uintptr_t base = 0;
+	int mapped, needs = -1;
+
+	if (!g2m_debug_enabled() || (uintptr_t)m < 0x7ff000000000ULL)
+		return;
+	mapped = g2m_mapping_for(ra, &base);
+	if (mapped)
+		needs = g2m_object_needs_glibc(base);
+	{
+		long mfd = g2m_raw_openat("/proc/self/maps", O_RDONLY);
+		long mn, mlines = 0, mvesk = 0;
+		char mbuf[4096];
+		size_t carry = 0;
+
+		g2m_dbg_s(" mapsfd=");
+		g2m_dbg_d(mfd);
+		if (mfd >= 0) {
+			while ((mn = g2m_raw_read((int)mfd, mbuf + carry,
+						  sizeof mbuf - carry)) > 0) {
+				size_t total = carry + (size_t)mn, k;
+
+				for (k = 0; k < total; k++)
+					if (mbuf[k] == '\n')
+						mlines++;
+				for (k = 0; k + 7 < total; k++)
+					if (!memcmp(mbuf + k, "vesktop", 7))
+						mvesk++;
+				carry = total < 8 ? total : 7;
+				memmove(mbuf, mbuf + total - carry, carry);
+			}
+			g2m_raw_close((int)mfd);
+		}
+		g2m_dbg_s(" maplines=");
+		g2m_dbg_d(mlines);
+		g2m_dbg_s(" veskhits=");
+		g2m_dbg_d(mvesk);
+	}
+	memcpy(&owner, (char *)m + 8, sizeof owner);
+	memcpy(&kind, (char *)m + 16, sizeof kind);
+	memcpy(&lockw, (char *)m + 4, sizeof lockw);
+	g2m_dbg_s("PO stackmutex m=");
+	g2m_dbg_x((uintptr_t)m);
+	g2m_dbg_s(" glibc=");
+	g2m_dbg_d(caller_glibc);
+	g2m_dbg_s(" shadow=");
+	g2m_dbg_d(slot != NULL);
+	g2m_dbg_s(" ra=");
+	g2m_dbg_x(ra);
+	g2m_dbg_s(" base=");
+	g2m_dbg_x(base);
+	g2m_dbg_s(" mapped=");
+	g2m_dbg_d(mapped);
+	g2m_dbg_s(" needs=");
+	g2m_dbg_d(needs);
+	g2m_dbg_s(" owner=");
+	g2m_dbg_d(owner);
+	g2m_dbg_s(" kind=");
+	g2m_dbg_d(kind);
+	g2m_dbg_s(" lock=");
+	g2m_dbg_d(lockw);
+	g2m_dbg_s(" gettid=");
+	g2m_dbg_d(g2m_kernel_gettid());
+	g2m_dbg_s("\n");
+}
+
 G2M_EXPORT int pthread_mutex_lock(pthread_mutex_t *m)
 {
 	struct g2m_real_pthread *r = g2m_real();
 	struct g2m_mutex_slot *slot;
 	int err, forward;
 
-	if (!G2M_CALLER_IS_GLIBC())
-		return r->mutex_lock(m);
-	slot = g2m_slot_for(m, &err, &forward);
-	if (!slot) {
-		int ret = forward ? r->mutex_lock(m) : err;
-
-		g2m_debug_recursive_lock(m, NULL, ret);
-		return ret;
-	}
 	{
-		int ret = r->mutex_lock(&slot->shadow);
+		int g = G2M_CALLER_IS_GLIBC();
 
-		if (ret == 0)
-			g2m_mirror_owner(m, 1);
-		g2m_debug_recursive_lock(m, slot, ret);
-		return ret;
+		if (!g) {
+			g2m_debug_stack_mutex(m, 0, NULL, (uintptr_t)__builtin_return_address(0));
+			return r->mutex_lock(m);
+		}
+		slot = g2m_slot_for(m, &err, &forward);
+		if (!slot) {
+			int ret = forward ? r->mutex_lock(m) : err;
+
+			g2m_debug_stack_mutex(m, g, NULL, (uintptr_t)__builtin_return_address(0));
+			g2m_debug_recursive_lock(m, NULL, ret);
+			return ret;
+		}
+		g2m_debug_stack_mutex(m, g, slot, (uintptr_t)__builtin_return_address(0));
+		{
+			int ret = r->mutex_lock(&slot->shadow);
+
+			if (ret == 0)
+				g2m_mirror_owner(m, 1);
+			g2m_debug_recursive_lock(m, slot, ret);
+			return ret;
+		}
 	}
 }
 
@@ -1298,6 +1512,7 @@ static void g2m_atfork_child(void)
 __attribute__((constructor))
 static void g2m_pthread_object_init(void)
 {
+	dl_iterate_phdr(g2m_snapshot_cb, 0);
 	pthread_atfork(g2m_atfork_prepare, g2m_atfork_parent,
 		       g2m_atfork_child);
 }
