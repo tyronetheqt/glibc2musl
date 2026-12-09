@@ -3,9 +3,11 @@
 #include <errno.h>
 #include <limits.h>
 #include <link.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -17,6 +19,84 @@ static void check(int ok, const char *what)
 	}
 }
 
+/* Find the loaded object whose PT_LOAD segments contain ADDRESS.  The
+ * reported base is dlpi_addr (the load bias), not dladdr's dli_fbase. */
+struct object {
+	uintptr_t address;
+	uintptr_t base;
+	const char *name;
+	int found;
+};
+
+static int object_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+	struct object *o = data;
+	(void)size;
+
+	for (int i = 0; i < info->dlpi_phnum; i++) {
+		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+		uintptr_t start;
+
+		if (ph->p_type != PT_LOAD) continue;
+		start = info->dlpi_addr + ph->p_vaddr;
+		if (o->address >= start && o->address < start + ph->p_memsz) {
+			o->base = info->dlpi_addr;
+			o->name = info->dlpi_name ? info->dlpi_name : "";
+			o->found = 1;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int count_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+	int *n = data;
+	(void)info;
+	(void)size;
+	(*n)++;
+	return 0;
+}
+
+static int object_count(void)
+{
+	int n = 0;
+	dl_iterate_phdr(count_cb, &n);
+	return n;
+}
+
+static struct link_map *check_link_map(const char *what, void *addr)
+{
+	Dl_info info;
+	void *extra = NULL;
+	struct link_map *lm;
+	struct object o;
+	char msg[256];
+
+	memset(&info, 0, sizeof info);
+	memset(&o, 0, sizeof o);
+	o.address = (uintptr_t)addr;
+	snprintf(msg, sizeof msg, "dladdr1(%s, RTLD_DL_LINKMAP)", what);
+	check(dladdr1(addr, &info, &extra, RTLD_DL_LINKMAP) != 0, msg);
+	snprintf(msg, sizeof msg, "dladdr1(%s) returned a link_map", what);
+	check(extra != 0, msg);
+	lm = extra;
+	if (!lm) return 0;
+
+	dl_iterate_phdr(object_cb, &o);
+	snprintf(msg, sizeof msg, "%s is in a dl_iterate_phdr object", what);
+	check(o.found, msg);
+	if (o.found) {
+		snprintf(msg, sizeof msg,
+			 "%s link_map l_addr matches the load bias", what);
+		check((uintptr_t)lm->l_addr == o.base, msg);
+		snprintf(msg, sizeof msg,
+			 "%s link_map l_name matches the object path", what);
+		check(lm->l_name && strcmp(lm->l_name, o.name) == 0, msg);
+	}
+	return lm;
+}
+
 int main(void)
 {
 	Dl_info info;
@@ -24,6 +104,7 @@ int main(void)
 	void *h;
 	struct dl_find_object r;
 	struct link_map *lm = 0;
+	struct link_map *main_map, *main_map2;
 	char origin[PATH_MAX];
 	long lmid = -1;
 	Dl_serinfo counts;
@@ -34,11 +115,15 @@ int main(void)
 	void *sym, *vsym;
 	int n;
 
-	/* A function in this executable has a link map. */
-	memset(&info, 0, sizeof info);
-	check(dladdr1((void *)main, &info, &extra, RTLD_DL_LINKMAP) != 0,
-	      "dladdr1(main, RTLD_DL_LINKMAP)");
-	check(extra != 0, "dladdr1(main) returned a link_map");
+	/* A function in this executable has a stable, per-object link map. */
+	main_map = check_link_map("main", (void *)main);
+	main_map2 = check_link_map("main again", (void *)main);
+	check(main_map && main_map2 && main_map == main_map2,
+	      "dladdr1(main) link_map is stable across lookups");
+	if (main_map)
+		printf("dl: main link_map load bias is %s\n",
+		       main_map->l_addr ? "nonzero (PIE/ET_DYN)"
+					: "zero (ET_EXEC)");
 
 	/* The same, with the symbol table entry of an exported function. */
 	memset(&info, 0, sizeof info);
@@ -54,15 +139,47 @@ int main(void)
 	check(h != 0, "dlmopen(LM_ID_BASE, libm.so.6)");
 	if (h) dlclose(h);
 
-	/* A new namespace either works or fails cleanly. */
-	errno = 0;
-	h = dlmopen(LM_ID_NEWLM, "libm.so.6", RTLD_LAZY);
-	if (h) {
-		dlclose(h);
-	} else {
-		check(errno == ENOSYS || errno == EINVAL,
-		      "dlmopen(LM_ID_NEWLM) failure is ENOSYS/EINVAL");
+	/* A new namespace is not supported: it must fail rather than load
+	 * the object into the base namespace. */
+	{
+		const char *dir = getenv("G2M_LIBDIR");
+		char fresh[PATH_MAX];
+		const char *lib = 0;
+
+		if (dir && *dir) {
+			snprintf(fresh, sizeof fresh, "%s/libsigsegv.so.2",
+				 dir);
+			if (access(fresh, R_OK) == 0) lib = fresh;
+		}
+		if (lib) {
+			h = dlopen(lib, RTLD_NOLOAD | RTLD_LAZY);
+			check(h == 0, "dlmopen fixture starts unloaded");
+			if (h) dlclose(h);
+			else dlerror();
+
+			errno = 0;
+			h = dlmopen(LM_ID_NEWLM, lib, RTLD_LAZY);
+			check(h == 0, "dlmopen(LM_ID_NEWLM) fails");
+			if (h) dlclose(h);
+			else check(errno == ENOSYS,
+				   "dlmopen(LM_ID_NEWLM) sets ENOSYS");
+
+			h = dlopen(lib, RTLD_NOLOAD | RTLD_LAZY);
+			check(h == 0,
+			      "dlmopen(LM_ID_NEWLM) did not load into base");
+			if (h) dlclose(h);
+			else dlerror();
+		} else {
+			puts("NOTE: no unloaded fixture library for dlmopen");
+		}
 	}
+
+	errno = 0;
+	h = dlmopen(12345, "libm.so.6", RTLD_LAZY);
+	check(h == 0, "dlmopen(invalid namespace) fails");
+	if (h) dlclose(h);
+	else check(errno == EINVAL,
+		   "dlmopen(invalid namespace) sets EINVAL");
 
 	memset(&r, 0, sizeof r);
 	check(_dl_find_object((void *)main, &r) == 0, "_dl_find_object(main)");
@@ -149,6 +266,56 @@ int main(void)
 		     "(no loader versioning)");
 	else
 		check(dlerror() != 0, "dlvsym(unknown version) has an error");
+
+	/* Distinct objects get distinct maps, including libc and the shim
+	 * itself; a dlopened DSO gets its own as well. */
+	{
+		struct link_map *libc_map, *shim_map, *dso_map;
+		void *libc_handle, *libc_sym, *shim_sym, *dso_sym;
+		void *dso_handle = 0;
+		const char *dir;
+		char dso_path[PATH_MAX];
+
+		/* dlsym(RTLD_DEFAULT, "malloc") can return this executable's
+		 * PLT slot, so go through a handle for musl's libc instead. */
+		libc_handle = dlopen("libc.so.6", RTLD_NOLOAD | RTLD_LAZY);
+		libc_sym = libc_handle ? dlsym(libc_handle, "malloc") : 0;
+		libc_map = libc_sym ? check_link_map("libc", libc_sym) : 0;
+		check(main_map && libc_map && main_map != libc_map,
+		      "main and libc have distinct link maps");
+		check(libc_map && libc_map->l_addr != 0,
+		      "shared object link map has a nonzero load bias");
+		if (libc_handle) dlclose(libc_handle);
+
+		shim_sym = dlsym(RTLD_DEFAULT, "canonicalize_file_name");
+		shim_map = shim_sym ? check_link_map("shim", shim_sym) : 0;
+		check(shim_map && shim_map != main_map
+		      && shim_map != libc_map,
+		      "shim has its own link map");
+
+		dir = getenv("G2M_LIBDIR");
+		if (dir && *dir) {
+			snprintf(dso_path, sizeof dso_path,
+				 "%s/libsigsegv.so.2", dir);
+			dso_handle = dlopen(dso_path, RTLD_LAZY);
+		}
+		if (dso_handle) {
+			int before;
+
+			dso_sym = dlsym(dso_handle, "sigsegv_install_handler");
+			before = object_count();
+			dso_map = dso_sym ? check_link_map("dlopened DSO",
+							  dso_sym) : 0;
+			check(object_count() == before,
+			      "dladdr1 does not load new objects");
+			check(dso_map && dso_map != main_map
+			      && dso_map != libc_map && dso_map != shim_map,
+			      "dlopened DSO has its own link map");
+			dlclose(dso_handle);
+		} else {
+			puts("NOTE: no companion DSO for dladdr1 check");
+		}
+	}
 
 	if (failures) {
 		printf("%d dl check(s) failed\n", failures);

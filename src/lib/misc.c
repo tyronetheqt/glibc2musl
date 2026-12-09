@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,12 @@ extern char **environ;
 #endif
 #ifndef RTLD_DL_LINKMAP
 #define RTLD_DL_LINKMAP 2
+#endif
+#ifndef LM_ID_BASE
+#define LM_ID_BASE 0
+#endif
+#ifndef LM_ID_NEWLM
+#define LM_ID_NEWLM -1
 #endif
 
 /* ---- process-wide globals glibc exports ------------------------------ */
@@ -169,53 +176,133 @@ G2M_EXPORT void *dlvsym(void *handle, const char *symbol, const char *version)
 
 G2M_EXPORT void *dlmopen(long nsid, const char *file, int mode)
 {
-	(void)nsid; /* no namespaces: single global namespace */
-	return dlopen(file, mode);
+	if (nsid == LM_ID_BASE)
+		return dlopen(file, mode);
+
+	/*
+	 * musl has a single global namespace.  Do not pretend that a
+	 * private namespace exists: loading the object into the base
+	 * namespace and returning its handle would not isolate it.
+	 * musl exposes no supported way to set its dlerror state, so the
+	 * rejection is reported through errno (the return value is NULL).
+	 */
+	errno = (nsid == LM_ID_NEWLM) ? ENOSYS : EINVAL;
+	return NULL;
 }
 
 /*
- * glibc's public x86-64 link_map view, as declared in <link.h>.  musl does
- * not expose its internal dso structures, so dladdr1(RTLD_DL_LINKMAP)
- * fills this snapshot instead.  The l_ld/l_next/l_prev fields are safe
- * values rather than pointers into loader-private memory.
+ * dladdr1(RTLD_DL_LINKMAP) support.
+ *
+ * The loader does not expose a link_map for an arbitrary loaded object.
+ * dlopen() is not an address query: even with RTLD_NOLOAD it can process
+ * dependencies, queue constructors for an existing but unconstructed DSO,
+ * redo lazy relocations and touch the filesystem.  Instead, keep an
+ * immutable snapshot of the public link_map prefix per object, keyed by
+ * the object's program headers.  musl never unmaps objects after
+ * dlclose(), so a published entry, its key and its copied name stay valid
+ * for the life of the process.  Entries are never freed or reused.
+ *
+ * dladdr() reports dli_fbase as the object's mapping start (p->map),
+ * which can differ from link_map.l_addr (the load bias), so objects are
+ * matched by address range and l_addr comes from dl_iterate_phdr's
+ * dlpi_addr.  l_next/l_prev stay NULL: these snapshots are not a
+ * traversal of musl's loader list.
  */
-struct g2m_link_map {
-	ElfW(Addr) l_addr;
-	char *l_name;
-	ElfW(Dyn) *l_ld;
-	struct g2m_link_map *l_next;
-	struct g2m_link_map *l_prev;
+struct g2m_object {
+	uintptr_t address;
+	uintptr_t base;
+	const ElfW(Phdr) *phdr;
+	const char *name;
+	ElfW(Dyn) *dynamic;
+	int found;
 };
-
-static struct g2m_link_map g2m_extra;
-static char g2m_extra_name[4096];
 
 static int g2m_find_object(struct dl_phdr_info *info, size_t size, void *data)
 {
-	uintptr_t addr = *(uintptr_t *)data;
+	struct g2m_object *o = data;
 	ElfW(Dyn) *dynamic = NULL;
-	int found = 0;
+	int in_object = 0;
 	(void)size;
 
 	for (int i = 0; i < info->dlpi_phnum; i++) {
 		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-		uintptr_t start = info->dlpi_addr + ph->p_vaddr;
-		if (ph->p_type == PT_DYNAMIC)
-			dynamic = (ElfW(Dyn) *)start;
-		if (ph->p_type == PT_LOAD && addr >= start
-		    && addr < start + ph->p_memsz)
-			found = 1;
-	}
-	if (!found) return 0;
+		uintptr_t start;
 
-	g2m_extra.l_addr = info->dlpi_addr;
-	snprintf(g2m_extra_name, sizeof g2m_extra_name, "%s",
-		 info->dlpi_name ? info->dlpi_name : "");
-	g2m_extra.l_name = g2m_extra_name;
-	g2m_extra.l_ld = dynamic;
-	g2m_extra.l_next = NULL;
-	g2m_extra.l_prev = NULL;
+		if (ph->p_type == PT_DYNAMIC)
+			dynamic = (ElfW(Dyn) *)(info->dlpi_addr + ph->p_vaddr);
+		if (ph->p_type != PT_LOAD) continue;
+		start = info->dlpi_addr + ph->p_vaddr;
+		if (o->address >= start && o->address < start + ph->p_memsz)
+			in_object = 1;
+	}
+	if (!in_object) return 0;
+
+	o->base = info->dlpi_addr;
+	o->phdr = info->dlpi_phdr;
+	o->name = info->dlpi_name ? info->dlpi_name : "";
+	o->dynamic = dynamic;
+	o->found = 1;
 	return 1;
+}
+
+struct g2m_map_entry {
+	struct link_map map;
+	struct g2m_map_entry *next;
+	const ElfW(Phdr) *key;
+	char name[];
+};
+
+/*
+ * Published entries are immutable and live for the process lifetime
+ * (musl never unmaps objects), so the head only ever grows into a longer
+ * list.  That makes compare-exchange publication safe: there is no ABA,
+ * no reclamation and no lock to inherit across fork.
+ */
+static _Atomic(struct g2m_map_entry *) g2m_map_entries;
+
+static struct g2m_map_entry *g2m_find_map(struct g2m_map_entry *head,
+					 const ElfW(Phdr) *key)
+{
+	for (; head; head = head->next)
+		if (head->key == key) return head;
+	return NULL;
+}
+
+static struct link_map *g2m_snapshot_link_map(const struct g2m_object *o)
+{
+	struct g2m_map_entry *head, *e, *found;
+	size_t len;
+
+	head = atomic_load_explicit(&g2m_map_entries, memory_order_acquire);
+	found = g2m_find_map(head, o->phdr);
+	if (found) return &found->map;
+
+	/* Build the candidate privately, outside any synchronization. */
+	len = strlen(o->name);
+	e = malloc(sizeof *e + len + 1);
+	if (!e) return NULL;
+	e->key = o->phdr;
+	e->map.l_addr = o->base;
+	e->map.l_name = e->name;
+	e->map.l_ld = o->dynamic;
+	e->map.l_next = NULL;
+	e->map.l_prev = NULL;
+	memcpy(e->name, o->name, len + 1);
+
+	for (;;) {
+		e->next = head;
+		if (atomic_compare_exchange_weak_explicit(
+			    &g2m_map_entries, &head, e,
+			    memory_order_acq_rel, memory_order_acquire))
+			return &e->map;
+		found = g2m_find_map(head, o->phdr);
+		if (found) {
+			/* Another thread published the same key; ours is
+			 * still private and was never visible. */
+			free(e);
+			return &found->map;
+		}
+	}
 }
 
 struct g2m_sym_ctx {
@@ -317,15 +404,12 @@ G2M_EXPORT int dladdr1(const void *addr, Dl_info *info, void **extra, int flags)
 
 	switch (flags) {
 	case RTLD_DL_LINKMAP: {
-		uintptr_t a = (uintptr_t)addr;
-		g2m_extra.l_addr = 0;
-		g2m_extra.l_name = g2m_extra_name;
-		g2m_extra.l_ld = NULL;
-		g2m_extra.l_next = NULL;
-		g2m_extra.l_prev = NULL;
-		g2m_extra_name[0] = 0;
-		dl_iterate_phdr(g2m_find_object, &a);
-		*extra = &g2m_extra;
+		struct g2m_object o;
+
+		memset(&o, 0, sizeof o);
+		o.address = (uintptr_t)addr;
+		dl_iterate_phdr(g2m_find_object, &o);
+		*extra = o.found ? g2m_snapshot_link_map(&o) : NULL;
 		break;
 	}
 	case RTLD_DL_SYMENT: {

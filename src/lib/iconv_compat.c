@@ -20,13 +20,14 @@
  *
  * Honest limits (see also the function comments):
  *
- *   - musl's iconv_t is opaque and has no name/flag accessors, so iconvctl()
- *     keeps its options in a small side table keyed by the descriptor.  The
- *     table entry cannot be reclaimed when iconv_close() is called (we do not
- *     interpose iconv_close), so a later descriptor reusing the same address
- *     would inherit stale options.  Descriptors are also only validated
- *     against the NULL/(iconv_t)-1 sentinels; an arbitrary dangling pointer
- *     cannot be checked without dereferencing it.
+ *   - musl's iconv_t is opaque and has no name/flag accessors, and this shim
+ *     does not interpose iconv_open/iconv/iconv_close or read musl's private
+ *     descriptor layout.  None of the GNU libiconv iconvctl() controls can
+ *     therefore be implemented: recognized requests report ENOTSUP without
+ *     touching their argument, and no per-descriptor state is kept.  Only
+ *     the NULL/(iconv_t)-1 sentinels can be detected as invalid descriptors;
+ *     an arbitrary dangling pointer cannot be checked without dereferencing
+ *     it.
  *   - glibc gconv modules are loadable ELF objects that expect glibc's
  *     internal ABI; they cannot run in a musl process.  __gconv_open()
  *     therefore reports __GCONV_NOCONV instead of pretending to succeed.
@@ -40,10 +41,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <iconv.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -160,156 +159,57 @@ _Static_assert(offsetof(struct g2m_gconv_spec, ignore) == 17,
 /* iconvctl                                                            */
 /* ------------------------------------------------------------------ */
 
-/* Request numbers from GNU libiconv's <iconv.h>.  glibc's header does not
- * declare them (glibc never implemented iconvctl), so guard each one in
- * case a future header does. */
-#ifndef ICONV_TRIVIALP
-#define ICONV_TRIVIALP 0
-#endif
-#ifndef ICONV_GET_TRANSLITERATE
-#define ICONV_GET_TRANSLITERATE 1
-#endif
-#ifndef ICONV_SET_TRANSLITERATE
-#define ICONV_SET_TRANSLITERATE 2
-#endif
-#ifndef ICONV_GET_DISCARD_ILSEQ
-#define ICONV_GET_DISCARD_ILSEQ 3
-#endif
-#ifndef ICONV_SET_DISCARD_ILSEQ
-#define ICONV_SET_DISCARD_ILSEQ 4
-#endif
-#ifndef ICONV_GET_ILSEQ_INVALID
-#define ICONV_GET_ILSEQ_INVALID 5
-#endif
-#ifndef ICONV_SET_ILSEQ_INVALID
-#define ICONV_SET_ILSEQ_INVALID 6
-#endif
+/* GNU libiconv's <iconv.h> numbers iconvctl() requests contiguously.  In
+ * libiconv 1.19 they run from 0 through 14:
+ *
+ *   0 ICONV_TRIVIALP                   int *
+ *   1 ICONV_GET_TRANSLITERATE          int *
+ *   2 ICONV_SET_TRANSLITERATE          const int *
+ *   3 ICONV_GET_DISCARD_ILSEQ          int *
+ *   4 ICONV_SET_DISCARD_ILSEQ          const int *
+ *   5 ICONV_SET_HOOKS                  const struct iconv_hooks *
+ *   6 ICONV_SET_FALLBACKS              const struct iconv_fallbacks *
+ *   7 ICONV_GET_FROM_SURFACE           unsigned int *
+ *   8 ICONV_SET_FROM_SURFACE           const unsigned int *
+ *   9 ICONV_GET_TO_SURFACE             unsigned int *
+ *  10 ICONV_SET_TO_SURFACE             const unsigned int *
+ *  11 ICONV_GET_DISCARD_INVALID        int *
+ *  12 ICONV_SET_DISCARD_INVALID        const int *
+ *  13 ICONV_GET_DISCARD_NON_IDENTICAL  int *
+ *  14 ICONV_SET_DISCARD_NON_IDENTICAL  const int *
+ *
+ * The argument types do not matter here: musl's descriptor is opaque, so
+ * every control is unsupported and ARGUMENT is never read or written.
+ */
+#define G2M_ICONV_LAST_REQUEST 14
 
 /*
- * Side table for the per-descriptor iconvctl options.  musl's iconv_t is an
- * opaque pointer into a descriptor that we do not own and cannot extend, and
- * iconv_open/iconv_close are not interposed, so the options are kept here.
- * SET requests allocate an entry on first use; GET requests return the
- * documented default (0) when no entry exists.  Entries are never freed
- * because we never see iconv_close(); see the file comment.
+ * GNU libiconv implements iconvctl() by reading and writing fields of its
+ * own conversion descriptor.  musl's iconv_t is opaque, and this shim
+ * neither interposes the iconv functions nor depends on musl's private
+ * descriptor layout, so there is no state we can honestly query or change.
+ * Recognize the documented range and report ENOTSUP, without reading or
+ * writing ARGUMENT.  Unknown requests are EINVAL, as in GNU libiconv.
+ *
+ * Only the conventional invalid descriptor values can be detected; an
+ * arbitrary dangling pointer would have to be dereferenced to validate it.
  */
-#define G2M_ICONV_SLOTS 64
-
-struct g2m_iconv_options {
-	iconv_t cd;
-	int transliterate;
-	int discard_ilseq;
-	int ilseq_invalid;
-};
-
-static struct g2m_iconv_options g2m_iconv_options[G2M_ICONV_SLOTS];
-static pthread_mutex_t g2m_iconv_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static struct g2m_iconv_options *g2m_iconv_find(iconv_t cd)
-{
-	size_t i;
-
-	for (i = 0; i < G2M_ICONV_SLOTS; i++)
-		if (g2m_iconv_options[i].cd == cd)
-			return &g2m_iconv_options[i];
-	return NULL;
-}
-
-static struct g2m_iconv_options *g2m_iconv_alloc(iconv_t cd)
-{
-	struct g2m_iconv_options *opts = g2m_iconv_find(cd);
-	size_t i;
-
-	if (opts)
-		return opts;
-	for (i = 0; i < G2M_ICONV_SLOTS; i++) {
-		if (g2m_iconv_options[i].cd == NULL) {
-			g2m_iconv_options[i].cd = cd;
-			g2m_iconv_options[i].transliterate = 0;
-			g2m_iconv_options[i].discard_ilseq = 0;
-			g2m_iconv_options[i].ilseq_invalid = 0;
-			return &g2m_iconv_options[i];
-		}
-	}
-	return NULL;
-}
-
-static int g2m_iconv_usable(iconv_t cd)
-{
-	/* The only descriptors we can reject without dereferencing an
-	 * unknown pointer are the conventional invalid values. */
-	return cd != NULL && cd != (iconv_t)-1;
-}
-
 G2M_EXPORT int iconvctl(iconv_t cd, int request, void *argument)
 {
-	struct g2m_iconv_options *opts;
-	int *arg = argument;
-	int ret = 0;
+	(void)argument;
 
-	if (!g2m_iconv_usable(cd)) {
+	if (cd == NULL || cd == (iconv_t)-1) {
 		errno = EBADF;
 		return -1;
 	}
 
-	/* ICONV_TRIVIALP has no descriptor state to consult: musl does not
-	 * expose the source/target names of an open descriptor, so we cannot
-	 * tell whether the conversion is a no-op.  Report "not trivial"
-	 * rather than guessing. */
-	if (request == ICONV_TRIVIALP) {
-		if (!arg) {
-			errno = EINVAL;
-			return -1;
-		}
-		*arg = 0;
-		return 0;
-	}
-
-	if (request != ICONV_GET_TRANSLITERATE &&
-	    request != ICONV_SET_TRANSLITERATE &&
-	    request != ICONV_GET_DISCARD_ILSEQ &&
-	    request != ICONV_SET_DISCARD_ILSEQ &&
-	    request != ICONV_GET_ILSEQ_INVALID &&
-	    request != ICONV_SET_ILSEQ_INVALID) {
-		errno = EINVAL;
-		return -1;
-	}
-	if (!arg) {
+	if (request < 0 || request > G2M_ICONV_LAST_REQUEST) {
 		errno = EINVAL;
 		return -1;
 	}
 
-	pthread_mutex_lock(&g2m_iconv_lock);
-	switch (request) {
-	case ICONV_SET_TRANSLITERATE:
-	case ICONV_SET_DISCARD_ILSEQ:
-	case ICONV_SET_ILSEQ_INVALID:
-		opts = g2m_iconv_alloc(cd);
-		if (!opts) {
-			ret = -1;
-			errno = ENOMEM;
-			break;
-		}
-		if (request == ICONV_SET_TRANSLITERATE)
-			opts->transliterate = !!*arg;
-		else if (request == ICONV_SET_DISCARD_ILSEQ)
-			opts->discard_ilseq = !!*arg;
-		else
-			opts->ilseq_invalid = !!*arg;
-		break;
-	default:
-		opts = g2m_iconv_find(cd);
-		if (request == ICONV_GET_TRANSLITERATE)
-			*arg = opts ? opts->transliterate : 0;
-		else if (request == ICONV_GET_DISCARD_ILSEQ)
-			*arg = opts ? opts->discard_ilseq : 0;
-		else
-			*arg = opts ? opts->ilseq_invalid : 0;
-		break;
-	}
-	pthread_mutex_unlock(&g2m_iconv_lock);
-
-	return ret;
+	errno = ENOTSUP;
+	return -1;
 }
 
 /* ------------------------------------------------------------------ */

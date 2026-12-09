@@ -238,7 +238,7 @@ install: all
 		install -m0755 '$(BUILD)/lib/'"$$s" "$(DESTDIR)$(LIBDIR)/"; \
 	done
 	install -m0755 -t "$(DESTDIR)$(PREFIX)/bin" \
-		scripts/glibc2musl-run scripts/glibc2musl-setup
+		scripts/glibc2musl-run scripts/glibc2musl-setup scripts/glibc2musl-check
 	install -m0644 -t "$(DESTDIR)$(PREFIX)/share/man/man1" \
 		docs/glibc2musl-run.1 docs/glibc2musl-setup.1
 	install -m0644 -t "$(DESTDIR)$(DOCDIR)" \

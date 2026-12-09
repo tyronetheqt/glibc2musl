@@ -70,13 +70,14 @@ and devices. It does not sandbox the app.
 ## Status / Known limitations
 
 - **Symbol versions and loading:** `dlvsym` ignores the requested version;
-  `dlmopen` ignores the namespace and calls `dlopen`. The shim does not add
-  glibc's IFUNC handling, loader internals or TLS layout. A library using
+  `dlmopen` supports only `LM_ID_BASE`, and requests for a new namespace are
+  rejected. The shim does not add glibc's IFUNC handling, loader internals
+  or TLS layout. A library using
   initial-exec TLS can fail if it is loaded late. A glibc-only library or
   plugin can still fail to load or crash even if its imports resolve.
 - **Objects:** the `_IO_*` wrappers take musl `FILE *` objects. Glibc's
   `_IO_2_1_*` stream objects and libio vtables aren't implemented.
-  `_IO_file_init` is a no-op; `__fseterr` doesn't set the error flag.
+  `_IO_file_init` is a no-op.
   Some pthread objects have bridges, but glibc process-shared mutexes and
   sharing one lock between the two ABIs aren't supported.
 - **NSS and locales:** some `files` and `dns` NSS entry points exist.

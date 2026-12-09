@@ -47,14 +47,11 @@ extern int __gconv_transliterate(struct __gconv_step *,
 				 const unsigned char *,
 				 unsigned char **, size_t *);
 
-/* Request numbers from GNU libiconv's <iconv.h>. */
-#define ICONV_TRIVIALP 0
-#define ICONV_GET_TRANSLITERATE 1
-#define ICONV_SET_TRANSLITERATE 2
-#define ICONV_GET_DISCARD_ILSEQ 3
-#define ICONV_SET_DISCARD_ILSEQ 4
-#define ICONV_GET_ILSEQ_INVALID 5
-#define ICONV_SET_ILSEQ_INVALID 6
+/* GNU libiconv 1.19 <iconv.h>: iconvctl() requests are contiguous from
+ * ICONV_TRIVIALP (0) to ICONV_SET_DISCARD_NON_IDENTICAL (14).  Requests 5
+ * and 6 take struct pointers, 7-10 unsigned int pointers, and the rest int
+ * pointers. */
+#define ICONV_LAST_REQUEST 14
 
 typedef int (*iconvctl_fn)(iconv_t, int, void *);
 
@@ -73,6 +70,26 @@ static iconvctl_fn get_iconvctl(void)
 	return (iconvctl_fn)dlsym(RTLD_DEFAULT, "iconvctl");
 }
 
+/* Pass an aligned raw canary large enough for any libiconv argument: if the
+ * shim wrote to a control's argument (including the struct pointers used by
+ * requests 5 and 6), the bytes would change. */
+static void check_ctl_error(iconvctl_fn ctl, iconv_t cd, int request,
+			    int expected_errno)
+{
+	union {
+		max_align_t align;
+		unsigned char bytes[64];
+	} arg;
+	unsigned char expected[sizeof(arg)];
+
+	memset(&arg, 0x5a, sizeof(arg));
+	memset(expected, 0x5a, sizeof(expected));
+	errno = 0;
+	CHECK(ctl(cd, request, &arg) == -1);
+	CHECK(errno == expected_errno);
+	CHECK(memcmp(&arg, expected, sizeof(arg)) == 0);
+}
+
 static void check_iconv_and_ctl(void)
 {
 	iconv_t cd = iconv_open("UTF-8", "ISO-8859-1");
@@ -84,13 +101,13 @@ static void check_iconv_and_ctl(void)
 	size_t outleft = sizeof(out);
 	size_t r;
 	iconvctl_fn ctl;
-	int one = 1;
-	int got = -1;
+	int request;
 
 	CHECK(cd != (iconv_t)-1);
 	if (cd == (iconv_t)-1)
 		return;
 
+	/* The shim must not get in the way of a real musl conversion. */
 	r = iconv(cd, &inp, &inleft, &outp, &outleft);
 	CHECK(r != (size_t)-1);
 	CHECK(inleft == 0);
@@ -99,48 +116,71 @@ static void check_iconv_and_ctl(void)
 
 	ctl = get_iconvctl();
 	CHECK(ctl != NULL);
-	if (ctl) {
-		/* Round-trip each settable option. */
-		CHECK(ctl(cd, ICONV_SET_DISCARD_ILSEQ, &one) == 0);
-		CHECK(ctl(cd, ICONV_GET_DISCARD_ILSEQ, &got) == 0);
-		CHECK(got == 1);
-
-		got = -1;
-		CHECK(ctl(cd, ICONV_SET_TRANSLITERATE, &one) == 0);
-		CHECK(ctl(cd, ICONV_GET_TRANSLITERATE, &got) == 0);
-		CHECK(got == 1);
-
-		got = -1;
-		CHECK(ctl(cd, ICONV_SET_ILSEQ_INVALID, &one) == 0);
-		CHECK(ctl(cd, ICONV_GET_ILSEQ_INVALID, &got) == 0);
-		CHECK(got == 1);
-
-		/* A fresh descriptor has the documented defaults. */
-		{
-			iconv_t cd2 = iconv_open("UTF-8", "UTF-8");
-			CHECK(cd2 != (iconv_t)-1);
-			if (cd2 != (iconv_t)-1) {
-				got = -1;
-				CHECK(ctl(cd2, ICONV_GET_DISCARD_ILSEQ,
-					  &got) == 0);
-				CHECK(got == 0);
-				got = -1;
-				CHECK(ctl(cd2, ICONV_TRIVIALP, &got) == 0);
-				CHECK(got == 0); /* best effort: unknown */
-				iconv_close(cd2);
-			}
-		}
-
-		errno = 0;
-		CHECK(ctl(cd, 9999, &got) == -1);
-		CHECK(errno == EINVAL);
-
-		errno = 0;
-		CHECK(ctl((iconv_t)-1, ICONV_SET_DISCARD_ILSEQ, &one) == -1);
-		CHECK(errno == EBADF);
+	if (!ctl) {
+		iconv_close(cd);
+		return;
 	}
 
+	/*
+	 * musl's descriptor is opaque to the shim, so every documented
+	 * control is recognized but unsupported.  None may report success or
+	 * touch its argument.
+	 */
+	for (request = 0; request <= ICONV_LAST_REQUEST; request++)
+		check_ctl_error(ctl, cd, request, ENOTSUP);
+
+	/* Even a NULL argument is rejected without being dereferenced. */
+	for (request = 0; request <= ICONV_LAST_REQUEST; request++) {
+		errno = 0;
+		CHECK(ctl(cd, request, NULL) == -1);
+		CHECK(errno == ENOTSUP);
+	}
+
+	/* Values outside the documented range are unknown requests. */
+	check_ctl_error(ctl, cd, -1, EINVAL);
+	check_ctl_error(ctl, cd, ICONV_LAST_REQUEST + 1, EINVAL);
+	check_ctl_error(ctl, cd, 9999, EINVAL);
+
+	/* Only the detectable invalid descriptors are EBADF. */
+	check_ctl_error(ctl, (iconv_t)-1, 4, EBADF); /* SET_DISCARD_ILSEQ */
+	check_ctl_error(ctl, NULL, 0, EBADF); /* TRIVIALP */
+
 	iconv_close(cd);
+
+	/*
+	 * An attempted SET must not leave state behind: invalid input still
+	 * fails, and a reopened descriptor still reports the control as
+	 * unsupported instead of returning a remembered value.
+	 */
+	{
+		iconv_t cd2 = iconv_open("UTF-8", "UTF-8");
+		char bad[] = "\xff"; /* never valid UTF-8 */
+		char small[8];
+		char *badp = bad;
+		char *smallp = small;
+		size_t badleft = sizeof(bad) - 1;
+		size_t smallleft = sizeof(small);
+
+		CHECK(cd2 != (iconv_t)-1);
+		if (cd2 == (iconv_t)-1)
+			return;
+		/* ICONV_SET_DISCARD_ILSEQ */
+		check_ctl_error(ctl, cd2, 4, ENOTSUP);
+		errno = 0;
+		r = iconv(cd2, &badp, &badleft, &smallp, &smallleft);
+		CHECK(r == (size_t)-1);
+		CHECK(errno == EILSEQ);
+		CHECK(badleft == sizeof(bad) - 1);
+		iconv_close(cd2);
+
+		cd2 = iconv_open("UTF-8", "UTF-8");
+		CHECK(cd2 != (iconv_t)-1);
+		if (cd2 != (iconv_t)-1) {
+			/* ICONV_GET_DISCARD_ILSEQ */
+			check_ctl_error(ctl, cd2, 3, ENOTSUP);
+			iconv_close(cd2);
+		}
+	}
 }
 
 static void check_gconv_spec(void)

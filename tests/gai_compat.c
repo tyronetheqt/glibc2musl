@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,10 +94,13 @@ static void init_lookup(struct gaicb *cb, struct addrinfo *hints,
  * executable's definition interposes on it.  The wrapper normally passes
  * straight through, but a test can park the worker inside the lookup to
  * observe a request that is unambiguously running.
+ *
+ * The gates are atomic: resolver workers and the test thread share them.
  */
-static volatile int hold_lookup;
-static volatile int hold_entered;
-static volatile int hold_release;
+static int hold_lookup;
+static int hold_entered;
+static int hold_release;
+static pthread_t hold_test_thread;
 
 int getaddrinfo(const char *node, const char *service,
 		const struct addrinfo *hints, struct addrinfo **res)
@@ -106,9 +110,14 @@ int getaddrinfo(const char *node, const char *service,
 
 	if (!real)
 		real = (__typeof__(real))dlsym(RTLD_NEXT, "getaddrinfo");
-	if (hold_lookup) {
-		hold_entered = 1;
-		while (!hold_release)
+	/*
+	 * Never hold the submitting thread: with no worker available,
+	 * getaddrinfo_a() drains the queue synchronously on that thread.
+	 */
+	if (__atomic_load_n(&hold_lookup, __ATOMIC_ACQUIRE) &&
+	    !pthread_equal(pthread_self(), hold_test_thread)) {
+		__atomic_store_n(&hold_entered, 1, __ATOMIC_RELEASE);
+		while (!__atomic_load_n(&hold_release, __ATOMIC_ACQUIRE))
 			sleep_ms(1);
 	}
 	if (!real) {
@@ -383,36 +392,53 @@ static void test_cancel(void)
 	struct gaicb cbs[N];
 	struct addrinfo hints[N];
 	struct gaicb *reqs[N];
-	int canceled = 0;
+	long long deadline;
+	int rc;
 
-	for (int attempt = 0; attempt < 3 && !canceled; attempt++) {
-		for (int i = 0; i < N; i++) {
-			init_lookup(&cbs[i], &hints[i], "localhost", "80",
-				    AF_INET, SOCK_STREAM, 0);
-			reqs[i] = &cbs[i];
-		}
-		CHECK_INT("cancel burst submit",
-			  getaddrinfo_a(GAI_NOWAIT, reqs, N, NULL), 0);
-		/* The tail is still queued while the workers run the head. */
-		int rc = gai_cancel(&cbs[N - 1]);
-
-		if (rc == EAI_CANCELED) {
-			canceled = 1;
-			CHECK_INT("gai_error after cancel",
-				  gai_error(&cbs[N - 1]), EAI_CANCELED);
-			CHECK_INT("cancel twice",
-				  gai_cancel(&cbs[N - 1]), EAI_ALLDONE);
-		} else {
-			/* Only possible if the pool drained the burst first. */
-			CHECK(rc == EAI_NOTCANCELED || rc == EAI_ALLDONE);
-		}
-		for (int i = 0; i < N; i++) {
-			CHECK(wait_error(&cbs[i], 10000) != EAI_INPROGRESS);
-			if (cbs[i].ar_result)
-				freeaddrinfo(cbs[i].ar_result);
-		}
+	for (int i = 0; i < N; i++) {
+		init_lookup(&cbs[i], &hints[i], "localhost", "80",
+			    AF_INET, SOCK_STREAM, 0);
+		reqs[i] = &cbs[i];
 	}
-	CHECK(canceled);
+
+	/*
+	 * Park every pool worker inside getaddrinfo().  N is larger than
+	 * the fixed worker pool, so the tail cannot be popped while the
+	 * head is held: canceling it exercises the queued case.
+	 */
+	__atomic_store_n(&hold_entered, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&hold_release, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&hold_lookup, 1, __ATOMIC_RELEASE);
+
+	rc = getaddrinfo_a(GAI_NOWAIT, reqs, N, NULL);
+	CHECK_INT("cancel burst submit", rc, 0);
+	if (rc == 0) {
+		deadline = now_ms() + 10000;
+		while (!__atomic_load_n(&hold_entered, __ATOMIC_ACQUIRE) &&
+		       now_ms() < deadline)
+			sleep_ms(1);
+		CHECK(__atomic_load_n(&hold_entered, __ATOMIC_ACQUIRE));
+
+		CHECK_INT("cancel queued",
+			  gai_cancel(&cbs[N - 1]), EAI_CANCELED);
+		CHECK_INT("gai_error after cancel",
+			  gai_error(&cbs[N - 1]), EAI_CANCELED);
+		CHECK_INT("cancel twice",
+			  gai_cancel(&cbs[N - 1]), EAI_ALLDONE);
+		/* FIFO: the head is one of the requests a worker runs. */
+		CHECK_INT("cancel running head",
+			  gai_cancel(&cbs[0]), EAI_NOTCANCELED);
+	}
+
+	/* Always release before waiting, including submission failure. */
+	__atomic_store_n(&hold_release, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&hold_lookup, 0, __ATOMIC_RELEASE);
+
+	for (int i = 0; i < N; i++) {
+		CHECK(wait_error(&cbs[i], 10000) != EAI_INPROGRESS);
+		if (cbs[i].ar_result)
+			freeaddrinfo(cbs[i].ar_result);
+	}
 }
 
 /*
@@ -427,21 +453,22 @@ static void test_cancel_running(void)
 	long long deadline;
 
 	init_lookup(&cb, &hints, "localhost", "80", AF_INET, SOCK_STREAM, 0);
-	hold_entered = 0;
-	hold_release = 0;
-	hold_lookup = 1;
+	__atomic_store_n(&hold_entered, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&hold_release, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&hold_lookup, 1, __ATOMIC_RELEASE);
 	CHECK_INT("running submit",
 		  getaddrinfo_a(GAI_NOWAIT, list, 1, NULL), 0);
 
 	deadline = now_ms() + 10000;
-	while (!hold_entered && now_ms() < deadline)
+	while (!__atomic_load_n(&hold_entered, __ATOMIC_ACQUIRE) &&
+	       now_ms() < deadline)
 		sleep_ms(1);
-	CHECK(hold_entered);
+	CHECK(__atomic_load_n(&hold_entered, __ATOMIC_ACQUIRE));
 
 	CHECK_INT("cancel running", gai_cancel(&cb), EAI_NOTCANCELED);
 
-	hold_release = 1;
-	hold_lookup = 0;
+	__atomic_store_n(&hold_release, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&hold_lookup, 0, __ATOMIC_RELEASE);
 	CHECK_INT("running completes", wait_error(&cb, 10000), 0);
 	if (cb.ar_result)
 		freeaddrinfo(cb.ar_result);
@@ -583,6 +610,7 @@ static void run(const char *name, void (*fn)(void))
 
 int main(void)
 {
+	hold_test_thread = pthread_self();
 	setvbuf(stdout, NULL, _IONBF, 0);
 	run("reference-values", test_reference_values);
 	run("bad-mode", test_bad_mode);

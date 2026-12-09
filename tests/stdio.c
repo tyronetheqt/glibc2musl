@@ -7,10 +7,13 @@
  * paths, and the stdio_ext helpers (__fsetlocking, __freadahead,
  * __freadptr, __freadptrinc, __fseterr).
  *
- * scripts/build-glibc-test.sh links against glibc's libc.so.6, which does
- * not export the stdio_ext helpers or the shim's own _IO_stdin_used copy.
- * Those are reached through dlsym(RTLD_DEFAULT): the loader stub preloads
- * the shim, so the shim's definitions win at runtime.
+ * scripts/build-glibc-test.sh links against glibc's libc.so.6.
+ * __fsetlocking is exported by glibc and is called directly.  The four
+ * helpers __freadahead, __freadptr, __freadptrinc and __fseterr are not
+ * exported by glibc, so they are reached through dlsym(RTLD_DEFAULT):
+ * during shim runs the program executes on musl, which provides them.
+ * The dlsym lookup of _IO_stdin_used is for the shim's exported copy; the
+ * executable's own reference is satisfied by glibc's crt1.o copy.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -20,6 +23,7 @@
 #include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* glibc's public headers no longer declare all of these. */
 extern int _IO_stdin_used;
@@ -176,15 +180,28 @@ static void test_read_slow_paths(void)
 static void test_overflow(void)
 {
 	FILE *fp = open_tmp();
+	char buf[4];
+	int fd;
 
 	if (!fp)
 		return;
+	fd = fileno(fp);
+	CHECK(fd >= 0);
 	CHECK(__overflow(fp, 'X') == 'X');
 	CHECK(__overflow(fp, 'Y') == 'Y');
+	/* EOF asks the stream to flush; it is not written as a byte.  Read
+	 * the file directly so a later fflush/rewind cannot hide an extra
+	 * byte in the buffer. */
+	CHECK(__overflow(fp, EOF) == 0);
+	CHECK(pread(fd, buf, sizeof buf, 0) == 2);
+	CHECK(memcmp(buf, "XY", 2) == 0);
+
+	/* A literal 0xff and the public putc(EOF) still write a byte. */
+	CHECK(__overflow(fp, 0xff) == 0xff);
+	CHECK(putc(EOF, fp) == 0xff);
 	CHECK(fflush(fp) == 0);
-	rewind(fp);
-	CHECK(getc(fp) == 'X');
-	CHECK(getc(fp) == 'Y');
+	CHECK(pread(fd, buf, sizeof buf, 0) == 4);
+	CHECK(memcmp(buf, "XY\xff\xff", 4) == 0);
 	fclose(fp);
 }
 
@@ -195,8 +212,9 @@ static void test_fsetlocking(void)
 
 	if (!fp)
 		return;
-	/* glibc returns the previous locking mode.  The shim's stub does not
-	 * track modes, so only the range and stream usability are asserted. */
+	/* glibc returns the previous locking mode.  musl's implementation
+	 * always returns 0 and does not track modes, so only the range and
+	 * stream usability are asserted. */
 	r = __fsetlocking(fp, FSETLOCKING_QUERY);
 	CHECK(r >= FSETLOCKING_QUERY && r <= FSETLOCKING_BYCALLER);
 	r = __fsetlocking(fp, FSETLOCKING_BYCALLER);
@@ -231,6 +249,10 @@ static void test_stdio_ext(void)
 	freadptr = (const char *(*)(FILE *, size_t *))resolve("__freadptr");
 	freadptrinc = (void (*)(FILE *, size_t))resolve("__freadptrinc");
 	fseterr = (void (*)(FILE *))resolve("__fseterr");
+	CHECK(freadahead != NULL);
+	CHECK(freadptr != NULL);
+	CHECK(freadptrinc != NULL);
+	CHECK(fseterr != NULL);
 	if (!freadahead || !freadptr || !freadptrinc || !fseterr) {
 		fclose(fp);
 		return;
@@ -238,22 +260,42 @@ static void test_stdio_ext(void)
 
 	CHECK(getc(fp) == 'a');
 	ahead = freadahead(fp);
-	ptr = freadptr(fp, &size);
-	/* Invariant from glibc's implementation: the pointer covers exactly
-	 * the readahead bytes, and a NULL pointer means zero bytes. */
-	CHECK(ptr ? size == ahead : size == 0);
-	if (ptr)
-		CHECK(size <= 5);
-	/* A zero increment is a no-op in glibc too. */
-	freadptrinc(fp, 0);
-	CHECK(getc(fp) == 'b');
+	/* Reading one byte must have left the rest of the input buffered. */
+	CHECK(ahead > 0);
+	CHECK(ahead <= 5);
 
-	/* __fseterr may set the error flag (glibc) or be a safe no-op
-	 * (shim); either way the stream data must be unaffected. */
+	ptr = freadptr(fp, &size);
+	CHECK(ptr != NULL);
+	if (ptr != NULL) {
+		/* The pointer covers exactly the unread buffered bytes. */
+		CHECK(size == ahead);
+		CHECK(size >= 2);
+		CHECK(size <= 5);
+		if (size == ahead && size >= 2 && size <= 5) {
+			CHECK(memcmp(ptr, "bcdef", size) == 0);
+
+			/* Skip buffered data without reading it; subsequent
+			 * reads must continue from the new position. */
+			freadptrinc(fp, 2);
+			CHECK(freadahead(fp) == ahead - 2);
+			CHECK(getc(fp) == 'd');
+		}
+	}
+
+	/* __fseterr sets the error indicator; clearerr resets it and the
+	 * stream data is unaffected. */
 	fseterr(fp);
+	CHECK(ferror(fp) != 0);
 	clearerr(fp);
 	CHECK(ferror(fp) == 0);
-	CHECK(getc(fp) == 'c');
+	CHECK(getc(fp) == 'e');
+	CHECK(getc(fp) == 'f');
+	CHECK(getc(fp) == EOF);
+
+	/* No data is buffered at end of input.  On a NULL result musl's
+	 * __freadptr does not promise to update sizep. */
+	CHECK(freadahead(fp) == 0);
+	CHECK(freadptr(fp, &size) == NULL);
 	fclose(fp);
 }
 

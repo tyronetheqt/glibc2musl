@@ -67,20 +67,29 @@ environment even for scripts.
 - The [locale bridge](../src/lib/locale_compat.c) fills selected
   glibc-shaped ctype pointers. [Numeric conversions](../src/lib/locale_ext.c)
   such as `strtol_l` ignore their locale argument.
-  [iconvctl](../src/lib/iconv_compat.c) records flags in a side table;
-  musl's `iconv` doesn't use those flags. The `__gconv_*` database getters
+  [iconvctl](../src/lib/iconv_compat.c) reports `ENOTSUP` for every GNU
+  libiconv control (transliteration, discard, surfaces, hooks, fallbacks)
+  because musl's opaque descriptor exposes no state to query or change;
+  unknown requests report `EINVAL`. The `__gconv_*` database getters
   return `NULL`; loading glibc gconv modules isn't supported.
 - [NSS internals](../src/lib/nss_internal.c) parse part of
   `/etc/nsswitch.conf` for shim-owned `files` and `dns` backends. They
   don't make musl use glibc's pluggable NSS or nscd.
   [Resolver wrappers](../src/lib/resolv.c) such as `res_nquery` and
-  `res_nsend` use musl without the caller's `res_state`.
-- [Loader wrappers](../src/lib/misc.c) ignore both the version in `dlvsym`
-  and the namespace ID in `dlmopen`. [dlinfo](../src/lib/dl.c) reports
-  only the base namespace; its search-info result has one origin entry,
-  and its TLS queries fail for objects with TLS. Musl handles `dlopen`
-  and symbol relocation without enforcing the caller's `GLIBC_*`
-  versions. Glibc's private loader and thread state are absent.
+  `res_nsend` use musl without the caller's `res_state`, while packet
+  construction (`res_nmkquery`) honors its flags and ID; `res_ninit`
+  provides defaults but no nameservers.
+- [Loader wrappers](../src/lib/misc.c) ignore the version in `dlvsym`.
+  `dlmopen` supports only `LM_ID_BASE` (plain `dlopen`) and rejects
+  `LM_ID_NEWLM` with `ENOSYS` and other namespace IDs with `EINVAL` in
+  `errno`; musl has no supported way to set `dlerror`, and no namespace
+  isolation is provided. [dlinfo](../src/lib/dl.c) reports only the base
+  namespace; its search-info result has one origin entry, and its TLS
+  queries fail for objects with TLS. `dladdr1(RTLD_DL_LINKMAP)` returns an
+  immutable per-object snapshot of the public `link_map` prefix, keyed by
+  program headers; `l_next`/`l_prev` are not a loader traversal. Musl
+  handles `dlopen` and symbol relocation without enforcing the caller's
+  `GLIBC_*` versions. Glibc's private loader and thread state are absent.
 - [Allocator wrappers](../src/lib/malloc.c) return zeroed `mallinfo` data.
   `mtrace` does nothing and `mcheck` fails with `ENOSYS`. The exported
   legacy hook variables aren't called by musl's allocator.

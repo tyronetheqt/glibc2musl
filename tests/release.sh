@@ -189,13 +189,15 @@ fi
 
 # The README's quick-start forms must be accepted by the actual CLI.
 "$launcher" --setup --help >/dev/null 2>&1 ||
-	fail 'README form "--setup" is rejected'
+	fail 'forwarded "--setup" form is rejected'
 "$launcher" --setup --desktop --help >/dev/null 2>&1 ||
-	fail 'README form "--setup --desktop" is rejected'
-grep -q -- '--setup --desktop' "$tree/README.md" ||
-	fail 'README no longer documents "--setup --desktop"'
-grep -q -- '--runtime' "$tree/README.md" ||
-	fail 'README no longer documents "--runtime"'
+	fail 'forwarded "--setup --desktop" form is rejected'
+grep -q -- 'glibc2musl-setup --runtime' "$tree/README.md" ||
+	fail 'README no longer documents "glibc2musl-setup --runtime"'
+grep -q -- 'glibc2musl-run --runtime' "$tree/README.md" ||
+	fail 'README no longer documents "glibc2musl-run --runtime"'
+grep -q -- '--desktop' "$tree/README.md" ||
+	fail 'README no longer describes "--desktop"'
 if [ "$failures" -eq "$cli_failures" ]; then
 	pass 'launcher CLI and README quick-start claims agree'
 fi
@@ -211,6 +213,7 @@ if (cd "$tree" && "$MAKE" install DESTDIR="$stage" PREFIX=/usr) \
 	for f in \
 		"$stage/usr/bin/glibc2musl-run" \
 		"$stage/usr/bin/glibc2musl-setup" \
+		"$stage/usr/bin/glibc2musl-check" \
 		"$stage/usr/lib/glibc2musl/ld-linux-x86-64.so.2" \
 		"$stage/usr/lib/glibc2musl/libglibc2musl.so.1" \
 		"$stage/usr/lib/glibc2musl/libresolv.so.2" \
@@ -222,6 +225,7 @@ if (cd "$tree" && "$MAKE" install DESTDIR="$stage" PREFIX=/usr) \
 	for f in \
 		"$stage/usr/bin/glibc2musl-run" \
 		"$stage/usr/bin/glibc2musl-setup" \
+		"$stage/usr/bin/glibc2musl-check" \
 		"$stage/usr/lib/glibc2musl/ld-linux-x86-64.so.2" \
 		"$stage/usr/lib/glibc2musl/libglibc2musl.so.1"; do
 		[ -x "$f" ] || { fail "staged file is not executable: $f"; installed_ok=false; }

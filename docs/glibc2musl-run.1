@@ -68,8 +68,9 @@ add application library paths after the shim directory and before
 .BR LD_LIBRARY_PATH .
 Repeat the option or use a colon-separated list. It overrides
 .BR G2M_APP_LIBS .
-The plain AppImage fallback without Bubblewrap does not apply these
-extra paths to the launch.
+The same order is used by the no-Bubblewrap fallback for a recognized
+ELF
+.BR AppRun .
 .TP
 .BI \-\-bind " SRC[:DEST]"
 Read-only bind mount. Repeat for more mounts. The destination must be
@@ -80,9 +81,9 @@ AppImage it requires the Bubblewrap path for the payload.
 With
 .BR \-\-shim ,
 run the dependency checker before launching. The checker must be next to
-the launcher; the checkout has it, but
+the launcher; the checkout has it and
 .B make install
-doesn't install it. A FAIL result stops the launch. A RISK result prints
+installs it. A FAIL result stops the launch. A RISK result prints
 a warning. An OK report does not imply compatibility.
 .TP
 .B \-\-check\-strict
@@ -148,8 +149,9 @@ In shim mode, a recognized glibc ELF
 (or a script with a recognized glibc
 .BR AppRun.wrapped )
 uses the native interpreter path if Bubblewrap is available. Without it,
-a recognized ELF entry point uses the stub and scripts run through their
-own interpreter. Child execs can hit the system interpreter. With
+a recognized ELF entry point uses the stub with the same shim-first
+library path, and scripts run through their own interpreter. Child execs
+can hit the system interpreter. With
 .BR \-\-check ,
 the launcher checks the extracted entry point if it can read its ELF
 headers; otherwise it only checks the outer runtime.

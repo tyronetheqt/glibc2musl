@@ -3,8 +3,9 @@
  *
  * musl already implements the classic resolver (res_query, res_search,
  * res_send, res_init, ...).  glibc additionally exports reentrant and
- * underscore-prefixed entry points; implement those on top of musl's
- * global resolver, ignoring the caller's (glibc-layout) state object.
+ * underscore-prefixed entry points.  Packet construction (res_nmkquery)
+ * honors the caller's (glibc-layout) resolver state; the I/O entry
+ * points delegate to musl's global resolver and ignore it.
  */
 #include "g2m.h"
 
@@ -23,6 +24,19 @@
 #include <time.h>
 #include <unistd.h>
 
+/* glibc extension: request the AD bit in queries and keep it in
+   responses.  musl's <resolv.h> does not define it.  */
+#ifndef RES_TRUSTAD
+#define RES_TRUSTAD 0x04000000
+#endif
+
+/* Defined below, with the other DNS name helpers.  */
+static int g2m_ns_name_compress(const char *src, unsigned char *dst,
+			       size_t dstsiz,
+			       const unsigned char **dnptrs,
+			       const unsigned char **lastdnptr);
+G2M_EXPORT unsigned int res_randomid(void);
+
 G2M_EXPORT int __res_init(void)
 {
 	return res_init();
@@ -30,8 +44,22 @@ G2M_EXPORT int __res_init(void)
 
 G2M_EXPORT int res_ninit(res_state state)
 {
-	if (state) memset(state, 0, sizeof(*state));
-	return res_init();
+	int ret = res_init();
+
+	if (state) {
+		memset(state, 0, sizeof(*state));
+		/* Defaults glibc installs before applying the system
+		   configuration.  No name servers or search list are
+		   copied into the caller's state: the shim does not
+		   pretend to have loaded the system DNS state, and
+		   resolver I/O continues to use musl's global state.  */
+		state->retrans = RES_TIMEOUT;
+		state->retry = RES_DFLRETRY;
+		state->options = RES_RECURSE | RES_DEFNAMES | RES_DNSRCH;
+		state->id = (unsigned short)res_randomid();
+		state->ndots = 1;
+	}
+	return ret;
 }
 
 G2M_EXPORT int res_nquery(res_state state, const char *name, int class, int type,
@@ -66,8 +94,86 @@ G2M_EXPORT int res_nmkquery(res_state state, int op, const char *dname, int clas
 			    int type, const unsigned char *data, int datalen,
 			    const unsigned char *newrr, unsigned char *buf, int buflen)
 {
-	(void)state;
-	return res_mkquery(op, dname, class, type, data, datalen, newrr, buf, buflen);
+	const unsigned char *dnptrs[20], **dpp, **lastdnptr;
+	unsigned char *cp, *end;
+	char completion[NS_MAXDNAME];
+	unsigned short id, flags, arcount = 0;
+	int room, n, rd, ad;
+
+	(void)datalen;
+	(void)newrr;
+
+	if (state == NULL || dname == NULL || buf == NULL)
+		return -1;
+	if (class < 0 || class > 65535 || type < 0 || type > 65535)
+		return -1;
+	if (op != QUERY && op != NS_NOTIFY_OP)
+		return -1;
+
+	/* Reserve the header, the question's fixed fields and, for a
+	   NOTIFY with a completion name, the additional record's fixed
+	   fields.  The name encoder checks the space left for names.  */
+	if (buflen < HFIXEDSZ + QFIXEDSZ)
+		return -1;
+	room = buflen - HFIXEDSZ - QFIXEDSZ;
+	if (op == NS_NOTIFY_OP && data != NULL) {
+		const unsigned char *nul = memchr(data, '\0', sizeof completion);
+
+		if (nul == NULL)
+			return -1;
+		memcpy(completion, data, (size_t)(nul - data) + 1);
+		room -= RRFIXEDSZ;
+	}
+	if (room < 0)
+		return -1;
+
+	rd = (state->options & RES_RECURSE) != 0;
+	ad = (state->options & RES_TRUSTAD) != 0;
+
+	cp = buf + HFIXEDSZ;
+	dpp = dnptrs;
+	*dpp++ = buf;
+	*dpp++ = NULL;
+	lastdnptr = dnptrs + sizeof dnptrs / sizeof dnptrs[0];
+
+	n = g2m_ns_name_compress(dname, cp, (size_t)room, dnptrs, lastdnptr);
+	if (n < 0)
+		return -1;
+	cp += n;
+	room -= n;
+	NS_PUT16(type, cp);
+	NS_PUT16(class, cp);
+
+	if (op == NS_NOTIFY_OP && data != NULL) {
+		n = g2m_ns_name_compress(completion, cp, (size_t)room,
+					dnptrs, lastdnptr);
+		if (n < 0)
+			return -1;
+		cp += n;
+		NS_PUT16(T_NULL, cp);
+		NS_PUT16(class, cp);
+		NS_PUT32(0, cp);
+		NS_PUT16(0, cp);
+		arcount = 1;
+	}
+	end = cp;
+
+	/* Serialize the header as wire bytes: BUF has no alignment or
+	   struct-layout requirement.  */
+	id = (unsigned short)res_randomid();
+	flags = (unsigned short)((op << 11) | (rd << 8) | (ad << 5));
+	cp = buf;
+	NS_PUT16(id, cp);
+	NS_PUT16(flags, cp);
+	NS_PUT16(1, cp);	/* qdcount */
+	NS_PUT16(0, cp);	/* ancount */
+	NS_PUT16(0, cp);	/* nscount */
+	NS_PUT16(arcount, cp);
+
+	/* As glibc does, remember the ID of the generated packet in the
+	   caller's state.  */
+	memcpy(&state->id, buf, 2);
+	return (int)(end - buf);
 }
 
 G2M_EXPORT void res_nclose(res_state state)

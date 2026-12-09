@@ -110,6 +110,7 @@ make_image() {
 }
 
 cat >"$work/apprun-glibc.c" <<'EOF'
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -122,11 +123,22 @@ static const char *env(const char *name)
 int main(int argc, char **argv)
 {
 	int i;
+	const char *probe = getenv("G2M_APPLIB_PROBE");
 	printf("glibc-argc=%d", argc);
 	for (i = 0; i < argc; i++)
 		printf(" argv[%d]=<%s>", i, argv[i]);
 	printf("\nAPPIMAGE=<%s> APPDIR=<%s> ARGV0=<%s> OWD=<%s>\n",
 		env("APPIMAGE"), env("APPDIR"), env("ARGV0"), env("OWD"));
+	if (probe && *probe) {
+		void *handle = dlopen(probe, RTLD_NOW);
+		if (!handle) {
+			printf("dlopen failed: %s\n", dlerror());
+		} else {
+			int (*value)(void) = (int (*)(void))dlsym(handle, "g2m_probe_value");
+			printf("dlopen ok: %d\n", value ? value() : -1);
+			dlclose(handle);
+		}
+	}
 	return 0;
 }
 EOF
@@ -230,5 +242,63 @@ if "$classic_ok"; then
 		fail "explicit extraction modified an existing squashfs-root"
 	pass "explicit extraction refuses an existing squashfs-root"
 fi
+
+# The no-Bubblewrap fallback for a recognized glibc ELF AppRun must keep
+# the shim first, then --lib-path/G2M_APP_LIBS, then LD_LIBRARY_PATH.
+applib_image=$work/images/glibc-classic.AppImage
+if "$static_ok"; then
+	applib_image=$work/images/glibc-static.AppImage
+fi
+mkdir -p "$work/applib" "$work/inherited"
+cat >"$work/applib.c" <<'EOF'
+int g2m_probe_value(void) { return G2M_PROBE_VALUE; }
+EOF
+$cc -O2 -fPIC -shared -DG2M_PROBE_VALUE=42 \
+	-Wl,-soname,libg2m-applib-probe.so.1 \
+	-o "$work/applib/libg2m-applib-probe.so.1" "$work/applib.c" ||
+	fail "cannot build the app library probe"
+$cc -O2 -fPIC -shared -DG2M_PROBE_VALUE=7 \
+	-Wl,-soname,libg2m-applib-probe.so.1 \
+	-o "$work/inherited/libg2m-applib-probe.so.1" "$work/applib.c" ||
+	fail "cannot build the inherited library probe"
+
+# A PATH without bwrap selects the loader fallback even when bwrap exists.
+no_bwrap_bin=$work/no-bwrap-bin
+mkdir -p "$no_bwrap_bin"
+for t_tool in cat dd dirname grep head mktemp od realpath rm tr uname wc; do
+	t_path=$(command -v "$t_tool" 2>/dev/null) || continue
+	ln -s "$t_path" "$no_bwrap_bin/$t_tool"
+done
+if command -v unsquashfs >/dev/null 2>&1; then
+	ln -s "$(command -v unsquashfs)" "$no_bwrap_bin/unsquashfs"
+fi
+
+run_applib_probe() { # EXPECTED LIBPATH APP_LIBS LD_PATH
+	t_expected=$1
+	t_libpath=$2
+	t_applibs=$3
+	t_ldpath=$4
+	t_log=$work/applib.log
+	set -- --shim
+	[ -z "$t_libpath" ] || set -- "$@" --lib-path "$t_libpath"
+	if ! PATH="$no_bwrap_bin" TMPDIR="$work/tmp" G2M_LIBDIR="$build/lib" \
+		G2M_APP_LIBS="$t_applibs" LD_LIBRARY_PATH="$t_ldpath" \
+		G2M_APPLIB_PROBE=libg2m-applib-probe.so.1 \
+		"$launcher" "$@" "$applib_image" >"$t_log" 2>&1; then
+		cat "$t_log" >&2
+		fail "no-bwrap shim AppRun failed: expected $t_expected"
+	fi
+	grep -Fq "$t_expected" "$t_log" ||
+		fail "no-bwrap shim AppRun: expected '$t_expected', got: $(cat "$t_log")"
+	[ -z "$(ls -A "$work/tmp")" ] ||
+		fail "temporary directory not cleaned after no-bwrap run"
+}
+
+run_applib_probe 'dlopen ok: 42' "$work/applib" '' ''
+run_applib_probe 'dlopen ok: 42' '' "$work/applib" ''
+run_applib_probe 'dlopen ok: 42' "$work/applib" '' "$work/inherited"
+run_applib_probe 'dlopen ok: 7' '' '' "$work/inherited"
+run_applib_probe 'dlopen failed' '' '' ''
+pass "no-bwrap AppRun keeps --lib-path, G2M_APP_LIBS and LD_LIBRARY_PATH"
 
 echo "shim AppImage tests passed"

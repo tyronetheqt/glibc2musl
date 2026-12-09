@@ -14,7 +14,6 @@
  *     getdirentries       getdents64(2), with glibc's *basep update.
  *     tgkill              syscall(SYS_tgkill).
  *     pidfd_getpid        "Pid:" field of /proc/self/fdinfo/<fd>.
- *     pidfd_spawn[p]      posix_spawn[p] + pidfd_open(child).
  *     sysv_signal         sigaction with SA_RESETHAND|SA_NODEFER.
  *     sgetsgent[_r]       local gshadow line parser (struct sgrp).
  *     des_setparity       odd parity for an 8-byte DES key.
@@ -387,57 +386,6 @@ G2M_EXPORT pid_t pidfd_getpid(int fd)
 		return -1;
 	}
 	return (pid_t)pid;
-}
-
-static int g2m_pidfd_open(pid_t pid)
-{
-#ifdef SYS_pidfd_open
-	return (int)syscall(SYS_pidfd_open, (long)pid, 0L);
-#else
-	(void)pid;
-	errno = ENOSYS;
-	return -1;
-#endif
-}
-
-static int g2m_pidfd_spawn(int *pidfd, const char *path,
-			  const posix_spawn_file_actions_t *file_actions,
-			  const posix_spawnattr_t *attrp, char *const argv[],
-			  char *const envp[], int use_path)
-{
-	pid_t pid;
-	int status;
-	int fd;
-
-	status = use_path
-		? posix_spawnp(&pid, path, file_actions, attrp, argv, envp)
-		: posix_spawn(&pid, path, file_actions, attrp, argv, envp);
-	if (status != 0)
-		return status;
-	if (pidfd == NULL)
-		return 0;
-
-	fd = g2m_pidfd_open(pid);
-	if (fd < 0)
-		return errno;	/* child is already running; report why */
-	*pidfd = fd;
-	return 0;
-}
-
-G2M_EXPORT int pidfd_spawn(int *pidfd, const char *path,
-			  const posix_spawn_file_actions_t *file_actions,
-			  const posix_spawnattr_t *attrp, char *const argv[],
-			  char *const envp[])
-{
-	return g2m_pidfd_spawn(pidfd, path, file_actions, attrp, argv, envp, 0);
-}
-
-G2M_EXPORT int pidfd_spawnp(int *pidfd, const char *file,
-			   const posix_spawn_file_actions_t *file_actions,
-			   const posix_spawnattr_t *attrp, char *const argv[],
-			   char *const envp[])
-{
-	return g2m_pidfd_spawn(pidfd, file, file_actions, attrp, argv, envp, 1);
 }
 
 G2M_EXPORT int posix_spawnattr_getcgroup_np(const posix_spawnattr_t *attr,

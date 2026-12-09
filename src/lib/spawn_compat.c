@@ -22,6 +22,11 @@
  * to a fork-based executor: the child applies every action in insertion
  * order with raw syscalls, preserving the exec-error pipe, and the
  * parent reports the exec errno instead of a false success.
+ *
+ * pidfd_spawn/pidfd_spawnp reuse that executor, but create the child with
+ * CLONE_PIDFD so the returned descriptor names it atomically; the child
+ * uses raw execve there because a non-CLONE_VM clone does not inherit
+ * fork()'s full loader-lock state.
  */
 #include "g2m.h"
 
@@ -29,6 +34,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
@@ -37,6 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -46,6 +53,12 @@
 
 #ifndef O_LARGEFILE
 #define O_LARGEFILE 0
+#endif
+#ifndef CLONE_PIDFD
+#define CLONE_PIDFD 0x00001000
+#endif
+#ifndef P_PIDFD
+#define P_PIDFD 3
 #endif
 
 /* glibc's POSIX_SPAWN_SETCGROUP (__USE_GNU); musl has no equivalent. */
@@ -170,6 +183,39 @@ static int g2m_fa_check(const g2m_fa *fa)
 		return EINVAL;
 	if (fa->used > 0 && !fa->actions)
 		return EINVAL;
+	return 0;
+}
+
+/*
+ * Scan the action log.  Unknown tags are rejected for every spawn entry
+ * point; SLOW, when non-NULL, reports actions the musl fast path cannot
+ * replay (closefrom/tcsetpgrp).
+ */
+static int g2m_fa_check_actions(const g2m_fa *fa, int *slow)
+{
+	int i;
+
+	if (slow)
+		*slow = 0;
+	if (!fa)
+		return 0;
+	for (i = 0; i < fa->used; i++) {
+		switch (fa->actions[i].tag) {
+		case G2M_SPAWN_CLOSE:
+		case G2M_SPAWN_DUP2:
+		case G2M_SPAWN_OPEN:
+		case G2M_SPAWN_CHDIR:
+		case G2M_SPAWN_FCHDIR:
+			break;
+		case G2M_SPAWN_CLOSEFROM:
+		case G2M_SPAWN_TCSETPGRP:
+			if (slow)
+				*slow = 1;
+			break;
+		default:
+			return ENOTSUP;
+		}
+	}
 	return 0;
 }
 
@@ -415,9 +461,27 @@ posix_spawn_file_actions_addtcsetpgrp_np(posix_spawn_file_actions_t *fa,
  * execve with PATH search, usable in the forked child.  It mirrors
  * musl's __execvpe: only EACCES/ENOENT/ENOTDIR continue the search and
  * an empty component means the current directory.
+ *
+ * RAW selects the kernel entry point directly.  The CLONE_PIDFD child
+ * has a private address space but not fork()'s full atfork lock state,
+ * so it must not enter the shim's execve interposer, which lazily calls
+ * dlsym and can deadlock on a loader lock inherited from another thread.
  */
-static int g2m_execvpe(const char *file, char *const argv[],
+static int g2m_do_exec(int raw, const char *path, char *const argv[],
 		       char *const envp[])
+{
+	if (!raw)
+		return execve(path, argv, envp);
+#ifdef SYS_execve
+	return (int)syscall(SYS_execve, path, argv, envp);
+#else
+	errno = ENOSYS;
+	return -1;
+#endif
+}
+
+static int g2m_execvpe_mode(const char *file, char *const argv[],
+			    char *const envp[], int raw)
 {
 	const char *path, *p;
 	size_t flen;
@@ -429,7 +493,7 @@ static int g2m_execvpe(const char *file, char *const argv[],
 		return -1;
 	}
 	if (strchr(file, '/'))
-		return execve(file, argv, envp);
+		return g2m_do_exec(raw, file, argv, envp);
 	path = getenv("PATH");
 	if (!path)
 		path = "/usr/local/bin:/bin:/usr/bin";
@@ -451,7 +515,7 @@ static int g2m_execvpe(const char *file, char *const argv[],
 				buf[dlen] = '/';
 				memcpy(buf + dlen + 1, file, flen + 1);
 			}
-			execve(buf, argv, envp);
+			g2m_do_exec(raw, buf, argv, envp);
 			if (errno == EACCES)
 				seen_eacces = 1;
 			else if (errno != ENOENT && errno != ENOTDIR)
@@ -464,6 +528,13 @@ static int g2m_execvpe(const char *file, char *const argv[],
 	if (seen_eacces)
 		errno = EACCES;
 	return -1;
+}
+
+/* musl calls attr->__fn with exactly these three arguments. */
+static int g2m_execvpe(const char *file, char *const argv[],
+		       char *const envp[])
+{
+	return g2m_execvpe_mode(file, argv, envp, 0);
 }
 
 /* ---- fork-based execution for closefrom/tcsetpgrp -------------------- */
@@ -479,6 +550,7 @@ struct g2m_fork_args {
 	int errfd;
 	int readfd;
 	int use_path;
+	int raw_exec;
 };
 
 /*
@@ -800,9 +872,9 @@ static void g2m_fork_child(struct g2m_fork_args *a)
 	syscall(SYS_fcntl, p, F_SETFD, FD_CLOEXEC);
 
 	if (a->use_path)
-		g2m_execvpe(a->path, a->argv, a->envp);
+		g2m_execvpe_mode(a->path, a->argv, a->envp, a->raw_exec);
 	else
-		execve(a->path, a->argv, a->envp);
+		g2m_do_exec(a->raw_exec, a->path, a->argv, a->envp);
 	err = errno;
 
 fail:
@@ -887,6 +959,225 @@ static int g2m_validate_attr(const posix_spawnattr_t *attr)
 		return ENOTSUP;
 	return 0;
 }
+
+/* ---- pidfd execution ------------------------------------------------- */
+
+/*
+ * pidfd_spawn[p] must obtain the pidfd from the child's creation, not by
+ * opening the child's pid afterwards: by then the child may have exited
+ * and the pid may already belong to an unrelated process.  CLONE_PIDFD is
+ * therefore handed to the real musl clone(2) wrapper, which - unlike the
+ * raw syscall - performs musl's post-fork bookkeeping when CLONE_VM is
+ * absent.  The child runs the same g2m_fork_child executor on a private,
+ * separately mapped stack and reports exec failures through the same pipe
+ * as the fork-based posix_spawn path.
+ */
+
+typedef int (*g2m_clone_fn)(int (*)(void *), void *, int, void *, ...);
+
+#define G2M_PIDFD_STACK (256 * 1024)
+
+/*
+ * waitid(P_PIDFD) appeared in Linux 5.4, after CLONE_PIDFD (5.2), and is
+ * what makes a returned pidfd usable.  INT_MAX is a valid shape of
+ * descriptor number that the kernel never allocates, so EBADF means the
+ * id type is understood.  This runs before any child is created; there is
+ * no fallback to opening a pidfd after a plain spawn.
+ */
+static int g2m_pidfd_waitable(void)
+{
+	siginfo_t si;
+	int r;
+
+	do {
+		r = waitid(P_PIDFD, (id_t)INT_MAX, &si, WEXITED | WNOHANG);
+	} while (r < 0 && errno == EINTR);
+	return r < 0 && errno == EBADF;
+}
+
+static int g2m_pidfd_child(void *arg)
+{
+	g2m_fork_child(arg);
+	return 127;
+}
+
+/* Reap a failed child by its pidfd.  ECHILD means a SIGCHLD handler or
+ * SA_NOCLDWAIT already collected it; never fall back to a numeric pid. */
+static void g2m_reap_pidfd(int pidfd)
+{
+	siginfo_t si;
+	int r;
+
+	if (pidfd < 0)
+		return;
+	do {
+		r = waitid(P_PIDFD, (id_t)pidfd, &si, WEXITED);
+	} while (r < 0 && errno == EINTR);
+}
+
+/* Common implementation of pidfd_spawn[p]. */
+static int g2m_spawn_pidfd(int *pidfd_out, const char *path,
+			   const posix_spawn_file_actions_t *fa,
+			   const posix_spawnattr_t *attr, char *const argv[],
+			   char *const envp[], int use_path)
+{
+	const g2m_fa *f = fa ? g2m_fa_cof(fa) : NULL;
+	struct g2m_fork_args args;
+	sigset_t all, oldmask;
+	g2m_clone_fn clone_fn;
+	void *stack = MAP_FAILED;
+	size_t total = 0;
+	long page;
+	int p[2] = { -1, -1 };
+	int pidfd = -1;
+	int r, err = 0;
+	int oldstate;
+	ssize_t n;
+
+	if (!path || !argv)
+		return EINVAL;
+	r = g2m_validate_attr(attr);
+	if (r)
+		return r;
+	if (f) {
+		r = g2m_fa_check(f);
+		if (r)
+			return r;
+		r = g2m_fa_check_actions(f, NULL);
+		if (r)
+			return r;
+	}
+
+	if (!g2m_pidfd_waitable())
+		return ENOSYS;
+
+	/*
+	 * Own every resource acquired below until it is handed off or
+	 * cleaned up.  Cancellation is disabled first: an asynchronous
+	 * cancellation after this point could otherwise leak the stack,
+	 * the pipe or the pidfd.
+	 */
+	r = pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldstate);
+	if (r)
+		return r;
+
+	clone_fn = (g2m_clone_fn)dlsym(RTLD_NEXT, "clone");
+	if (!clone_fn) {
+		r = ENOSYS;
+		goto out;
+	}
+
+	page = sysconf(_SC_PAGESIZE);
+	if (page <= 0)
+		page = 4096;
+	total = G2M_PIDFD_STACK + (size_t)page;
+	stack = mmap(NULL, total, PROT_READ | PROT_WRITE,
+		     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (stack == MAP_FAILED) {
+		r = errno;
+		goto out;
+	}
+	/* One guard page below the stack, like a thread stack. */
+	if (mprotect(stack, (size_t)page, PROT_NONE) != 0) {
+		r = errno;
+		goto out;
+	}
+	if (pipe2(p, O_CLOEXEC) != 0) {
+		r = errno;
+		goto out;
+	}
+
+	memset(&args, 0, sizeof args);
+	args.path = path;
+	args.argv = argv;
+	args.envp = envp;
+	args.actions = f ? f->actions : NULL;
+	args.nactions = f ? f->used : 0;
+	if (attr)
+		args.attr = *attr;
+	args.errfd = p[1];
+	args.readfd = p[0];
+	args.use_path = use_path;
+	args.raw_exec = 1;
+
+	sigfillset(&all);
+	r = pthread_sigmask(SIG_BLOCK, &all, &oldmask);
+	if (r)
+		goto out;
+	args.oldmask = oldmask;
+	r = clone_fn(g2m_pidfd_child, (char *)stack + total,
+		     SIGCHLD | CLONE_PIDFD, &args, &pidfd);
+	err = errno;
+	pthread_sigmask(SIG_SETMASK, &oldmask, 0);
+
+	/*
+	 * Without CLONE_VM the child has its own address space, so the
+	 * parent's stack mapping and pipe ends are independent of it.
+	 */
+	munmap(stack, total);
+	stack = MAP_FAILED;
+	if (r < 0) {
+		r = err;
+		goto out;
+	}
+	close(p[1]);
+	p[1] = -1;
+	do {
+		n = read(p[0], &err, sizeof err);
+	} while (n < 0 && errno == EINTR);
+	close(p[0]);
+	p[0] = -1;
+
+	if (n == (ssize_t)sizeof err) {
+		g2m_reap_pidfd(pidfd);
+		r = err;
+		goto out;
+	}
+	if (pidfd < 0) {
+		/*
+		 * clone() did not forward CLONE_PIDFD.  musl 1.2.5 and
+		 * 1.2.6 both do; this guards against a libc that strips
+		 * it.  The child has already exec'd, so there is nothing
+		 * safe to collect: report the missing facility rather
+		 * than invent a descriptor or touch a numeric pid.
+		 */
+		r = ENOSYS;
+		goto out;
+	}
+	if (pidfd_out) {
+		*pidfd_out = pidfd;
+		pidfd = -1;	/* ownership handed to the caller */
+	}
+	r = 0;
+out:
+	if (p[0] >= 0)
+		close(p[0]);
+	if (p[1] >= 0)
+		close(p[1]);
+	if (pidfd >= 0)
+		close(pidfd);
+	if (stack != MAP_FAILED)
+		munmap(stack, total);
+	pthread_setcancelstate(oldstate, NULL);
+	return r;
+}
+
+G2M_EXPORT int pidfd_spawn(int *pidfd, const char *path,
+			   const posix_spawn_file_actions_t *file_actions,
+			   const posix_spawnattr_t *attrp, char *const argv[],
+			   char *const envp[])
+{
+	return g2m_spawn_pidfd(pidfd, path, file_actions, attrp, argv, envp, 0);
+}
+
+G2M_EXPORT int pidfd_spawnp(int *pidfd, const char *file,
+			    const posix_spawn_file_actions_t *file_actions,
+			    const posix_spawnattr_t *attrp,
+			    char *const argv[], char *const envp[])
+{
+	return g2m_spawn_pidfd(pidfd, file, file_actions, attrp, argv, envp, 1);
+}
+
 
 static int g2m_replay(const g2m_fa *fa, posix_spawn_file_actions_t *out)
 {
@@ -976,7 +1267,7 @@ static int g2m_spawn(pid_t *pid, const char *path,
 	const posix_spawnattr_t *ap = attr;
 	g2m_spawn_fn spawn;
 	int slow = 0;
-	int i, r;
+	int r;
 
 	if (!path || !argv)
 		return EINVAL;
@@ -987,22 +1278,9 @@ static int g2m_spawn(pid_t *pid, const char *path,
 		r = g2m_fa_check(f);
 		if (r)
 			return r;
-		for (i = 0; i < f->used; i++) {
-			switch (f->actions[i].tag) {
-			case G2M_SPAWN_CLOSE:
-			case G2M_SPAWN_DUP2:
-			case G2M_SPAWN_OPEN:
-			case G2M_SPAWN_CHDIR:
-			case G2M_SPAWN_FCHDIR:
-				break;
-			case G2M_SPAWN_CLOSEFROM:
-			case G2M_SPAWN_TCSETPGRP:
-				slow = 1;
-				break;
-			default:
-				return ENOTSUP;
-			}
-		}
+		r = g2m_fa_check_actions(f, &slow);
+		if (r)
+			return r;
 	}
 	if (slow)
 		return g2m_fork_spawn(pid, path, f, attr, argv, envp,

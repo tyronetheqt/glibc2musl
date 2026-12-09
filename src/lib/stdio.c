@@ -1,9 +1,13 @@
 /*
- * glibc stdio internals / stdio_ext compatibility.
+ * glibc stdio internals compatibility.
  *
  * musl's FILE is opaque and lives in libc, so these wrappers always treat
  * the FILE * as musl's object.  Programs that poke at glibc's _IO_FILE
  * fields directly cannot be supported without replacing stdio wholesale.
+ *
+ * The stdio_ext helpers (__fsetlocking, __freadahead, __freadptr,
+ * __freadptrinc, __fseterr) are not interposed: musl implements them, and
+ * shadowing them with stubs would break programs that rely on them.
  */
 #include "g2m.h"
 
@@ -22,8 +26,12 @@ G2M_EXPORT int _IO_ferror(FILE *fp) { return ferror(fp); }
 
 G2M_EXPORT int _IO_peekc_locked(FILE *fp)
 {
-	int c = getc(fp);
+	int c;
+
+	flockfile(fp);
+	c = getc(fp);
 	if (c != EOF) ungetc(c, fp);
+	funlockfile(fp);
 	return c;
 }
 
@@ -34,6 +42,8 @@ G2M_EXPORT int __uflow(FILE *fp)
 
 G2M_EXPORT int __overflow(FILE *fp, int c)
 {
+	if (c == EOF)
+		return fflush(fp);
 	return putc(c, fp);
 }
 
@@ -42,37 +52,4 @@ G2M_EXPORT int __underflow(FILE *fp)
 	int c = getc(fp);
 	if (c != EOF) ungetc(c, fp);
 	return c;
-}
-
-/* stdio_ext.h */
-
-G2M_EXPORT int __fsetlocking(FILE *fp, int type)
-{
-	(void)fp;
-	(void)type;
-	return 0;
-}
-
-G2M_EXPORT size_t __freadahead(FILE *fp)
-{
-	(void)fp;
-	return 0;
-}
-
-G2M_EXPORT const char *__freadptr(FILE *fp, size_t *sizep)
-{
-	(void)fp;
-	if (sizep) *sizep = 0;
-	return NULL;
-}
-
-G2M_EXPORT void __freadptrinc(FILE *fp, size_t increment)
-{
-	(void)fp;
-	(void)increment;
-}
-
-G2M_EXPORT void __fseterr(FILE *fp)
-{
-	(void)fp;
 }

@@ -4,7 +4,9 @@
  * The legacy interfaces are exercised through their real glibc ABI:
  * STREAMS functions must fail with ENOSYS, llseek must behave like lseek,
  * getdirentries must decode a directory, tgkill must accept signal 0,
- * pidfd helpers round-trip in a child, System V signal handlers must be
+ * pidfd helpers round-trip in a child, pidfd_spawn[p] returns a CLOEXEC
+ * pidfd that waitid(P_PIDFD) can collect and cleans up failed children,
+ * System V signal handlers must be
  * reset after delivery, DES key helpers must produce odd parity, the NTP
  * wrappers must fill sane structures, chflags must report a documented
  * errno, and the string parsers must decode their line formats.
@@ -19,6 +21,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gshadow.h>
+#include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -225,7 +229,7 @@ static int wait_child(const char *what, pid_t pid)
 	}
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
 		printf("SKIP %s (not supported by this kernel)\n", what);
-		return 0;
+		return 1;
 	}
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
 		printf("FAIL %s: child status 0x%x\n", what, status);
@@ -233,6 +237,250 @@ static int wait_child(const char *what, pid_t pid)
 		return -1;
 	}
 	return 0;
+}
+
+/*
+ * Run FN in a forked child so PATH and SIGCHLD changes stay local to one
+ * case.  Returns 1 when FN skipped (exit 77), 0 on success, -1 on failure.
+ * The alarm bounds a wedged executor.
+ */
+static int run_pidfd_case(const char *what, void (*fn)(void))
+{
+	pid_t pid = fork();
+
+	if (pid < 0) {
+		printf("FAIL %s: fork: %s\n", what, strerror(errno));
+		failures++;
+		return -1;
+	}
+	if (pid == 0) {
+		setvbuf(stdout, NULL, _IONBF, 0);
+		alarm(15);
+		failures = 0;
+		fn();
+		_exit(failures != 0);
+	}
+	return wait_child(what, pid);
+}
+
+/* CLOEXEC, a resolvable pid, and a waitid(P_PIDFD) status of WANT. */
+static void check_pidfd(const char *what, int fd, int want)
+{
+	siginfo_t si;
+	pid_t child = fd < 0 ? -1 : pidfd_getpid(fd);
+	int flags = fd < 0 ? -1 : fcntl(fd, F_GETFD);
+	int r;
+
+	check_true("pidfd is close-on-exec", flags >= 0 && (flags & FD_CLOEXEC));
+	check_true("pidfd_getpid from pidfd_spawn", child > 0);
+	if (child <= 0)
+		return;
+	memset(&si, 0, sizeof si);
+	r = waitid(P_PIDFD, (id_t)fd, &si, WEXITED);
+	if (r < 0) {
+		printf("FAIL %s: waitid(P_PIDFD): %s\n", what,
+		       strerror(errno));
+		failures++;
+	} else if (si.si_pid != child || si.si_code != CLD_EXITED ||
+		   si.si_status != want) {
+		printf("FAIL %s: waitid(P_PIDFD) pid=%d code=%d status=%d\n",
+		       what, si.si_pid, si.si_code, si.si_status);
+		failures++;
+	}
+}
+
+/*
+ * Spawn PATH (through PATH when USE_PATH).  A successful spawn must yield a
+ * pidfd with status WANT_STATUS; an expected failure must return WANT_RC,
+ * leave *pidfd untouched, and collect its child.
+ */
+static int spawn_case(const char *what, const char *path, int use_path,
+		      posix_spawn_file_actions_t *fa, char *const argv[],
+		      int want_rc, int want_status)
+{
+	int fd = -1;
+	int rc = use_path
+		? pidfd_spawnp(&fd, path, fa, NULL, argv, environ)
+		: pidfd_spawn(&fd, path, fa, NULL, argv, environ);
+
+	check_int(what, rc, want_rc);
+	if (rc == 0) {
+		check_pidfd(what, fd, want_status);
+		close(fd);
+	} else if (rc == want_rc) {
+		int status;
+		pid_t r;
+
+		check_int("failed spawn leaves pidfd untouched", fd, -1);
+		errno = 0;
+		r = waitpid(-1, &status, WNOHANG);
+		if (r != -1 || errno != ECHILD) {
+			printf("FAIL %s: leftover child (waitpid %d, errno %d)\n",
+			       what, (int)r, errno);
+			failures++;
+		}
+	}
+	return rc;
+}
+
+/* CLOEXEC pidfd, waitid(P_PIDFD), PATH search, file actions, failures. */
+static void pidfd_normal_cases(void)
+{
+	char dir[] = "/tmp/g2m-pidfd-path.XXXXXX";
+	char prog[PATH_MAX];
+	char buf[32];
+	char *true_argv[] = { (char *)"/bin/true", NULL };
+	char *probe_argv[] = { (char *)"g2m-pidfd-probe", (char *)"-c",
+			       (char *)"printf g2m-pidfd-dup2; exit 42", NULL };
+	char *bad_argv[] = { (char *)"/nonexistent/g2m-pidfd-noexec", NULL };
+	posix_spawn_file_actions_t fa;
+	int op[2] = { -1, -1 };
+	int have_dir = 0;
+	int fd = -1;
+	int n, rc;
+
+	/*
+	 * Only this probe may skip: it establishes that the kernel supports
+	 * pidfd spawn at all.  Everything below must then work.
+	 */
+	rc = pidfd_spawn(&fd, "/bin/true", NULL, NULL, true_argv, environ);
+	if (rc == ENOSYS)
+		_exit(77);
+	check_int("pidfd_spawn /bin/true", rc, 0);
+	if (rc == 0) {
+		check_pidfd("pidfd_spawn /bin/true", fd, 0);
+		close(fd);
+	}
+
+	/* NULL output: still spawns, closes its pidfd, leaves the child. */
+	{
+		pid_t r;
+		int status;
+		int before = open("/dev/null", O_RDONLY);
+		int after;
+
+		check_true("pidfd_spawn NULL output fixture", before >= 0);
+		if (before >= 0) {
+			close(before);
+			rc = pidfd_spawn(NULL, "/bin/true", NULL, NULL,
+					 true_argv, environ);
+			check_int("pidfd_spawn NULL output", rc, 0);
+			after = open("/dev/null", O_RDONLY);
+			check_int("pidfd_spawn NULL output fd leak", after,
+				  before);
+			if (after >= 0)
+				close(after);
+			r = waitpid(-1, &status, 0);
+			check_true("pidfd_spawn NULL output child reaped",
+				   r > 0 && WIFEXITED(status) &&
+				   WEXITSTATUS(status) == 0);
+		}
+	}
+
+	/*
+	 * PATH search plus a reused action: the symlink to /bin/sh is
+	 * resolved through PATH (and works on a noexec mount), and dup2
+	 * redirects the shell's stdout into a pipe.
+	 */
+	if (mkdtemp(dir) == NULL) {
+		printf("FAIL pidfd_spawnp fixture: mkdtemp: %s\n",
+		       strerror(errno));
+		failures++;
+		goto out;
+	}
+	have_dir = 1;
+	snprintf(prog, sizeof prog, "%s/g2m-pidfd-probe", dir);
+	if (symlink("/bin/sh", prog) != 0 || setenv("PATH", dir, 1) != 0 ||
+	    pipe(op) != 0) {
+		printf("FAIL pidfd_spawnp fixture: %s\n", strerror(errno));
+		failures++;
+		goto out;
+	}
+	rc = posix_spawn_file_actions_init(&fa);
+	check_int("pidfd_spawnp actions init", rc, 0);
+	if (rc != 0)
+		goto out;
+	check_int("pidfd_spawnp actions adddup2",
+		  posix_spawn_file_actions_adddup2(&fa, op[1],
+						  STDOUT_FILENO), 0);
+	rc = spawn_case("pidfd_spawnp PATH+actions", "g2m-pidfd-probe", 1,
+			&fa, probe_argv, 0, 42);
+	posix_spawn_file_actions_destroy(&fa);
+	close(op[1]);
+	op[1] = -1;
+	if (rc == 0) {
+		n = (int)read(op[0], buf, sizeof buf - 1);
+		if (n < 0) {
+			printf("FAIL pidfd_spawnp output: read: %s\n",
+			       strerror(errno));
+			failures++;
+		} else {
+			buf[n] = 0;
+			check_str("pidfd_spawnp output", buf,
+				  "g2m-pidfd-dup2");
+		}
+	}
+
+	/* Failed exec and failed action share the same error contract. */
+	rc = spawn_case("pidfd_spawn exec failure", bad_argv[0], 0, NULL,
+			bad_argv, ENOENT, 0);
+	rc = posix_spawn_file_actions_init(&fa);
+	check_int("pidfd_spawn action failure init", rc, 0);
+	if (rc != 0)
+		goto out;
+	check_int("pidfd_spawn action failure addopen",
+		  posix_spawn_file_actions_addopen(&fa, 9,
+						  "/nonexistent-g2m-dir/x",
+						  O_WRONLY | O_CREAT, 0600), 0);
+	rc = spawn_case("pidfd_spawn action failure", "/bin/true", 0, &fa,
+			true_argv, ENOENT, 0);
+	posix_spawn_file_actions_destroy(&fa);
+out:
+	if (op[0] >= 0)
+		close(op[0]);
+	if (op[1] >= 0)
+		close(op[1]);
+	if (have_dir) {
+		unlink(prog);
+		rmdir(dir);
+	}
+}
+
+/*
+ * SIGCHLD ignored auto-reaps the child, so opening the pid afterwards can
+ * lose it; the atomic CLONE_PIDFD descriptor must still appear and poll.
+ */
+static void pidfd_sigchld_cases(void)
+{
+	char *argv[] = { (char *)"/bin/true", NULL };
+	int i;
+
+	signal(SIGCHLD, SIG_IGN);
+	for (i = 0; i < 16; i++) {
+		struct pollfd pfd;
+		int fd = -1;
+		int flags;
+		int rc = pidfd_spawn(&fd, "/bin/true", NULL, NULL, argv,
+				     environ);
+
+		check_int("pidfd_spawn SIGCHLD ignored", rc, 0);
+		if (rc != 0)
+			return;
+		flags = fd < 0 ? -1 : fcntl(fd, F_GETFD);
+		check_true("pidfd_spawn SIGCHLD ignored CLOEXEC",
+			   flags >= 0 && (flags & FD_CLOEXEC));
+		if (fd < 0)
+			return;
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		rc = poll(&pfd, 1, 5000);
+		check_true("pidfd_spawn SIGCHLD ignored child exits",
+			   rc > 0 && (pfd.revents & (POLLIN | POLLHUP)));
+		close(fd);
+		if (rc <= 0)
+			return;
+	}
 }
 
 static void test_pidfd_getpid(void)
@@ -259,33 +507,9 @@ static void test_pidfd_getpid(void)
 
 static void test_pidfd_spawn(void)
 {
-	pid_t pid = fork();
-
-	if (pid < 0) {
-		printf("FAIL pidfd_spawn fork: %s\n", strerror(errno));
-		failures++;
-		return;
-	}
-	if (pid == 0) {
-		char *argv[] = { (char *)"/bin/true", NULL };
-		int fd = -1;
-		int rc = pidfd_spawn(&fd, "/bin/true", NULL, NULL, argv, environ);
-		pid_t child;
-		int status = 0;
-
-		if (rc == ENOSYS)
-			_exit(77);
-		if (rc != 0)
-			_exit(1);
-		child = pidfd_getpid(fd);
-		if (child <= 0)
-			_exit(1);
-		if (waitpid(child, &status, 0) != child)
-			_exit(1);
-		close(fd);
-		_exit(WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1);
-	}
-	wait_child("pidfd_spawn /bin/true", pid);
+	if (run_pidfd_case("pidfd_spawn", pidfd_normal_cases) == 0)
+		run_pidfd_case("pidfd_spawn SIGCHLD ignored",
+			       pidfd_sigchld_cases);
 }
 
 /* ------------------------------------------------------------------ */

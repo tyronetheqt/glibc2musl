@@ -22,7 +22,7 @@ directory. Options go before PROGRAM.
   --native             with --shim, mount musl at the GNU interpreter path
   --lib-path DIR       add application library paths in shim mode
   --bind SRC[:DEST]    add a read-only mount with Bubblewrap
-  --check              run the shim dependency preflight from a checkout
+  --check              run the shim dependency preflight
   --check-strict       stop on RISK; requires --check
   --appimage           require a Type 2 AppImage
   -h, --help           show this help
@@ -42,8 +42,8 @@ program when musl serves as its interpreter. For an AppImage, it opts
 into the preload environment even if AppRun is a script.
 
 --lib-path accepts repeated options or a colon-separated list and
-overrides G2M_APP_LIBS. The extra paths are not passed to the AppImage
-payload by the fallback path without Bubblewrap.
+overrides G2M_APP_LIBS. The extra paths are used for the shim launch,
+including the no-Bubblewrap fallback for a recognized ELF AppRun.
 
 --bind can be repeated. DEST defaults to SRC and must be absolute.
 For shim AppImages it requires a payload that runs through Bubblewrap.
@@ -311,6 +311,18 @@ set_shim_loader() {
 	export G2M_LIBDIR="$shim_dir"
 }
 
+# Set g2m_library_path to the shim directory, then extra application
+# library paths, then the caller's LD_LIBRARY_PATH.
+shim_library_path() {
+	g2m_library_path=$shim_dir
+	if [ -n "$app_libs" ]; then
+		g2m_library_path=$g2m_library_path:$app_libs
+	fi
+	if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+		g2m_library_path=$g2m_library_path:$LD_LIBRARY_PATH
+	fi
+}
+
 # Exec Bubblewrap with the shared root and /dev mounts, followed by every
 # --bind as a read-only mount in command-line order (later mounts win).
 # Bubblewrap creates a missing destination on the writable root bind, so
@@ -399,18 +411,12 @@ shim_bwrap() {
 	esac
 	g2m_preload=$shim_dir/libglibc2musl.so.1
 	[ -r "$g2m_preload" ] || die "cannot read $g2m_preload"
-	g2m_path=$shim_dir
-	if [ -n "$app_libs" ]; then
-		g2m_path=$g2m_path:$app_libs
-	fi
-	if [ -n "${LD_LIBRARY_PATH:-}" ]; then
-		g2m_path=$g2m_path:$LD_LIBRARY_PATH
-	fi
+	shim_library_path
 	if [ -n "${LD_PRELOAD:-}" ]; then
 		g2m_preload=$g2m_preload:$LD_PRELOAD
 	fi
 	set -- --setenv LD_PRELOAD "$g2m_preload" \
-		--setenv LD_LIBRARY_PATH "$g2m_path" -- "$@"
+		--setenv LD_LIBRARY_PATH "$g2m_library_path" -- "$@"
 	# Point every alias of the host's GNU interpreter at musl.  Resolving
 	# the symlink chain means /lib and /lib64 both reach the override.
 	if [ -e /lib64/ld-linux-x86-64.so.2 ]; then
@@ -583,7 +589,8 @@ shim_appimage() {
 		printf 'glibc2musl-run: warning: bubblewrap (bwrap) is not available; child execs may use the system interpreter\n' >&2
 	fi
 	if "$apprun_is_elf"; then
-		("$interp" -- "$apprun" "$@")
+		shim_library_path
+		("$interp" --library-path "$g2m_library_path" -- "$apprun" "$@")
 	else
 		("$apprun" "$@")
 	fi
@@ -648,13 +655,7 @@ if "$shim"; then
 	# (libresolv.so.2, libmvec.so.1) resolve for the program and for
 	# libraries it loads.  Extra application libraries follow it, then the
 	# caller's path keeps its order.
-	shim_path=$shim_dir
-	if [ -n "$app_libs" ]; then
-		shim_path=$shim_path:$app_libs
-	fi
-	if [ -n "${LD_LIBRARY_PATH:-}" ]; then
-		shim_path=$shim_path:$LD_LIBRARY_PATH
-	fi
+	shim_library_path
 	if "$native"; then
 		command -v bwrap >/dev/null 2>&1 ||
 			die '--native requires bubblewrap (bwrap)'
@@ -663,9 +664,9 @@ if "$shim"; then
 	if [ -n "$bind_specs" ]; then
 		command -v bwrap >/dev/null 2>&1 ||
 			die '--bind requires bubblewrap (bwrap)'
-		exec_bwrap "$interp" --library-path "$shim_path" -- "$candidate" "$@"
+		exec_bwrap "$interp" --library-path "$g2m_library_path" -- "$candidate" "$@"
 	fi
-	exec "$interp" --library-path "$shim_path" -- "$candidate" "$@"
+	exec "$interp" --library-path "$g2m_library_path" -- "$candidate" "$@"
 fi
 
 runtime=${runtime:-${G2M_RUNTIME:-}}

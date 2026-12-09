@@ -6,6 +6,7 @@
 #include <resolv.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 
 /* Private glibc-compatibility entry points implemented by the shim.  */
@@ -28,11 +29,15 @@ typedef int (*dn_expand_fn)(const unsigned char *, const unsigned char *,
 			    const unsigned char *, char *, int);
 typedef int (*dn_skipname_fn)(const unsigned char *,
 			      const unsigned char *);
+typedef int (*nmkquery_fn)(struct __res_state *, int, const char *, int, int,
+			   const unsigned char *, int, const unsigned char *,
+			   unsigned char *, int);
 
 static name_check_fn p_res_hnok, p_res_dnok, p_res_mailok, p_res_ownok;
 static dn_comp_fn p_dn_comp;
 static dn_expand_fn p_dn_expand;
 static dn_skipname_fn p_dn_skipname;
+static nmkquery_fn p_res_nmkquery;
 
 extern int __libc_res_nameinquery(const char *, int, int,
 				  const unsigned char *,
@@ -82,6 +87,8 @@ load_private(void)
 	p_dn_comp = (dn_comp_fn)dlsym(RTLD_DEFAULT, "__dn_comp");
 	p_dn_expand = (dn_expand_fn)dlsym(RTLD_DEFAULT, "__dn_expand");
 	p_dn_skipname = (dn_skipname_fn)dlsym(RTLD_DEFAULT, "__dn_skipname");
+	p_res_nmkquery =
+		(nmkquery_fn)dlsym(RTLD_DEFAULT, "__res_nmkquery");
 }
 
 static void
@@ -177,8 +184,8 @@ static void
 test_ns_name_compress(void)
 {
 	unsigned char msg[512];
-	unsigned char *dnptrs[10];
-	unsigned char **lastdnptr = dnptrs + 10;
+	const unsigned char *dnptrs[10];
+	const unsigned char **lastdnptr = dnptrs + 10;
 	char out[NS_MAXDNAME];
 	int n1, n2, n;
 
@@ -186,13 +193,11 @@ test_ns_name_compress(void)
 	dnptrs[0] = msg;
 	dnptrs[1] = NULL;
 	n1 = ns_name_compress("www.example.com", msg, sizeof msg,
-			      (const unsigned char **)dnptrs,
-			      (const unsigned char **)lastdnptr);
+			      dnptrs, lastdnptr);
 	CHECK(n1 > 0);
 
 	n2 = ns_name_compress("mail.example.com", msg + n1, sizeof msg - n1,
-			      (const unsigned char **)dnptrs,
-			      (const unsigned char **)lastdnptr);
+			      dnptrs, lastdnptr);
 	CHECK(n2 > 0);
 	/* "mail" label plus a compression pointer, not 18 bytes.  */
 	CHECK(n2 < 18);
@@ -350,16 +355,19 @@ static int
 make_query(unsigned char *buf, int buflen, const char *name, int type,
 	   int class)
 {
-	HEADER *h = (HEADER *)buf;
+	unsigned char *hp = buf;
 	unsigned char *p = buf + HFIXEDSZ;
 	int n;
 
 	if (buflen < HFIXEDSZ + QFIXEDSZ)
 		return -1;
 	memset(buf, 0, (size_t)buflen);
-	h->id = htons(0x1234);
-	h->rd = 1;
-	h->qdcount = htons(1);
+	NS_PUT16(0x1234, hp);	/* id */
+	NS_PUT16(0x0100, hp);	/* RD */
+	NS_PUT16(1, hp);	/* qdcount */
+	NS_PUT16(0, hp);	/* ancount */
+	NS_PUT16(0, hp);	/* nscount */
+	NS_PUT16(0, hp);	/* arcount */
 
 	n = dn_comp(name, p, buflen - HFIXEDSZ, NULL, NULL);
 	if (n < 0)
@@ -406,6 +414,345 @@ test_query_helpers(void)
 	}
 }
 
+/* Length of the wire-format name at P (bounded by EOM), or -1.  */
+static int
+wire_name_len(const unsigned char *p, const unsigned char *eom)
+{
+	const unsigned char *start = p;
+
+	while (p < eom) {
+		unsigned int n = *p++;
+
+		if (n == 0)
+			return (int)(p - start);
+		if ((n & NS_CMPRSFLGS) == NS_CMPRSFLGS)
+			return p < eom ? (int)(p + 1 - start) : -1;
+		if (n > 63 || (size_t)(eom - p) < n)
+			return -1;
+		p += n;
+	}
+	return -1;
+}
+
+/* Header fields, read as wire bytes so no struct cast or alignment
+   assumption is involved.  */
+struct dns_header {
+	unsigned short id, flags, qd, an, ns, ar;
+};
+
+static int
+parse_header(const unsigned char *buf, int len, struct dns_header *h)
+{
+	const unsigned char *p = buf;
+
+	if (len < HFIXEDSZ)
+		return -1;
+	NS_GET16(h->id, p);
+	NS_GET16(h->flags, p);
+	NS_GET16(h->qd, p);
+	NS_GET16(h->an, p);
+	NS_GET16(h->ns, p);
+	NS_GET16(h->ar, p);
+	return HFIXEDSZ;
+}
+
+struct question {
+	const unsigned char *tail;	/* first byte after TYPE/CLASS */
+	unsigned short type, class;
+};
+
+/* Parse the packet's single question.  Returns the offset just past it,
+   or -1 if it is malformed or truncated.  */
+static int
+parse_question(const unsigned char *buf, int len, struct question *q)
+{
+	const unsigned char *p;
+	int n;
+
+	q->tail = buf;
+	q->type = q->class = 0;
+	if (len < HFIXEDSZ)
+		return -1;
+	p = buf + HFIXEDSZ;
+	n = wire_name_len(p, buf + len);
+	if (n < 0 || (size_t)(buf + len - (p + n)) < 2 * NS_INT16SZ)
+		return -1;
+	p += n;
+	NS_GET16(q->type, p);
+	NS_GET16(q->class, p);
+	q->tail = p;
+	return (int)(p - buf);
+}
+
+/* Build a QUERY with OPTIONS and check its header and question.  The
+   name is only decoded and compared when the packet length is sound.  */
+static void
+check_query(struct __res_state *st, const char *name, int class, int type,
+	    unsigned long options, int rd, int ad)
+{
+	unsigned char buf[512];
+	struct dns_header h;
+	struct question q;
+	char out[NS_MAXDNAME];
+	int n;
+
+	st->options = options;
+	n = res_nmkquery(st, QUERY, name, class, type, NULL, 0, NULL,
+			 buf, sizeof buf);
+	CHECK(n > HFIXEDSZ + QFIXEDSZ);
+	if (n <= HFIXEDSZ + QFIXEDSZ)
+		return;
+	CHECK(parse_header(buf, n, &h) == HFIXEDSZ);
+	CHECK((h.flags >> 11 & 0xf) == QUERY);
+	CHECK((h.flags >> 8 & 1) == rd);
+	CHECK((h.flags >> 5 & 1) == ad);
+	CHECK((h.flags & 0x8000) == 0);	/* no QR */
+	CHECK(h.qd == 1 && h.an == 0 && h.ns == 0 && h.ar == 0);
+	CHECK(memcmp(&st->id, buf, 2) == 0);
+	CHECK(parse_question(buf, n, &q) == n);
+	CHECK(q.type == type);
+	CHECK(q.class == class);
+	CHECK(dn_expand(buf, buf + n, buf + HFIXEDSZ, out, sizeof out) > 0);
+	if (strcmp(name, ".") == 0)
+		CHECK(out[0] == '\0');
+	else
+		CHECK(strcasecmp(out, name) == 0);
+}
+
+static void
+test_mkquery_defaults(void)
+{
+	struct __res_state st;
+
+	memset(&st, 0, sizeof st);
+	CHECK(res_ninit(&st) == 0);
+	/* res_ninit provides glibc's pre-configuration defaults without
+	   claiming that the system DNS state was loaded.  */
+	CHECK((st.options & RES_RECURSE) != 0);
+	CHECK(st.retrans == RES_TIMEOUT);
+	CHECK(st.retry == RES_DFLRETRY);
+	CHECK(st.nscount == 0);
+	check_query(&st, "www.example.com", ns_c_in, ns_t_a, st.options, 1, 0);
+}
+
+static void
+test_mkquery_flags(void)
+{
+	static const struct {
+		unsigned long options;
+		int rd, ad;
+	} cases[] = {
+		{ 0, 0, 0 },
+		{ RES_TRUSTAD, 0, 1 },
+		{ RES_RECURSE, 1, 0 },
+		{ RES_RECURSE | RES_TRUSTAD, 1, 1 },
+	};
+	struct __res_state st;
+	size_t i;
+
+	memset(&st, 0, sizeof st);
+	for (i = 0; i < sizeof cases / sizeof cases[0]; i++)
+		check_query(&st, "example.com", ns_c_in, ns_t_a,
+			    cases[i].options, cases[i].rd, cases[i].ad);
+}
+
+static void
+test_mkquery_fields(void)
+{
+	struct __res_state st;
+
+	memset(&st, 0, sizeof st);
+	/* Class and type are full 16-bit values, unlike musl's 8-bit
+	   truncation.  */
+	check_query(&st, "example.com", 0x1234, 0xabcd, RES_RECURSE, 1, 0);
+	/* Root name and zero class/type are valid.  */
+	check_query(&st, ".", 0, 0, RES_RECURSE, 1, 0);
+}
+
+static void
+test_mkquery_notify(void)
+{
+	struct __res_state st;
+	unsigned char buf[512];
+	struct dns_header h;
+	struct question q;
+	char out[NS_MAXDNAME];
+	unsigned short u16;
+	unsigned int u32;
+	int n, nl;
+
+	memset(&st, 0, sizeof st);
+	st.options = RES_RECURSE;
+
+	/* A completion domain name appends a T_NULL additional record,
+	   compressed against the question name.  */
+	n = res_nmkquery(&st, NS_NOTIFY_OP, "example.com", ns_c_in, ns_t_soa,
+			 (const unsigned char *)"master.example.com", 0, NULL,
+			 buf, sizeof buf);
+	CHECK(n > HFIXEDSZ + QFIXEDSZ + RRFIXEDSZ);
+	if (n <= HFIXEDSZ + QFIXEDSZ + RRFIXEDSZ)
+		return;
+	CHECK(parse_header(buf, n, &h) == HFIXEDSZ);
+	CHECK((h.flags >> 11 & 0xf) == NS_NOTIFY_OP);
+	CHECK((h.flags >> 8 & 1) == 1);
+	CHECK(h.qd == 1 && h.ar == 1);
+	CHECK(parse_question(buf, n, &q) > 0);
+	CHECK(q.type == ns_t_soa && q.class == ns_c_in);
+	if (q.tail == buf)
+		return;
+
+	nl = wire_name_len(q.tail, buf + n);
+	CHECK(nl == 9);	/* "master" plus a compression pointer */
+	if (nl != 9 || (size_t)(buf + n - (q.tail + nl)) != RRFIXEDSZ)
+		return;
+	CHECK((q.tail[nl - 2] & NS_CMPRSFLGS) == NS_CMPRSFLGS);
+	CHECK(dn_expand(buf, buf + n, q.tail, out, sizeof out) > 0);
+	CHECK(strcmp(out, "master.example.com") == 0);
+	{
+		const unsigned char *p = q.tail + nl;
+
+		NS_GET16(u16, p);
+		CHECK(u16 == T_NULL);
+		NS_GET16(u16, p);
+		CHECK(u16 == ns_c_in);
+		NS_GET32(u32, p);
+		CHECK(u32 == 0);
+		NS_GET16(u16, p);
+		CHECK(u16 == 0);
+	}
+
+	/* Without a completion name there is no additional record.  */
+	n = res_nmkquery(&st, NS_NOTIFY_OP, "example.com", ns_c_in, ns_t_soa,
+			 NULL, 0, NULL, buf, sizeof buf);
+	CHECK(n == HFIXEDSZ + 13 + QFIXEDSZ);
+	if (n != HFIXEDSZ + 13 + QFIXEDSZ)
+		return;
+	CHECK(parse_header(buf, n, &h) == HFIXEDSZ);
+	CHECK((h.flags >> 11 & 0xf) == NS_NOTIFY_OP);
+	CHECK(h.ar == 0);
+}
+
+static void
+test_mkquery_alignment(void)
+{
+	struct __res_state st;
+	unsigned char storage[256];
+	unsigned char *buf = storage + 1;	/* deliberately odd */
+	struct dns_header h;
+	struct question q;
+	int n, i;
+
+	memset(storage, 0xa5, sizeof storage);
+	memset(&st, 0, sizeof st);
+	st.options = RES_RECURSE;
+	n = res_nmkquery(&st, NS_NOTIFY_OP, "example.com", ns_c_in, ns_t_soa,
+			 (const unsigned char *)"master.example.com", 0, NULL,
+			 buf, 128);
+	CHECK(n > 0 && n < 128);
+	if (n <= 0 || n >= 128)
+		return;
+	/* Canaries around the buffer handed to the shim must survive.  */
+	CHECK(storage[0] == 0xa5);
+	for (i = 1 + 128; i < (int)sizeof storage; i++)
+		CHECK(storage[i] == 0xa5);
+	CHECK(parse_header(buf, n, &h) == HFIXEDSZ);
+	CHECK(h.qd == 1 && h.ar == 1);
+	CHECK(parse_question(buf, n, &q) > 0);
+	if (q.tail == buf)
+		return;
+	CHECK(q.type == ns_t_soa && q.class == ns_c_in);
+}
+
+struct bad_query {
+	int op, class, type, buflen;	/* buflen < 0: full buffer */
+	const char *name;
+	const unsigned char *data;
+};
+
+static void
+test_mkquery_errors(void)
+{
+	static const struct bad_query bad[] = {
+		{ ns_o_iquery, ns_c_in, ns_t_a, -1, "example.com", NULL },
+		{ ns_o_status, ns_c_in, ns_t_a, -1, "example.com", NULL },
+		{ ns_o_update, ns_c_in, ns_t_a, -1, "example.com", NULL },
+		{ 15, ns_c_in, ns_t_a, -1, "example.com", NULL },
+		{ QUERY, -1, ns_t_a, -1, "example.com", NULL },
+		{ QUERY, 65536, ns_t_a, -1, "example.com", NULL },
+		{ QUERY, ns_c_in, -1, -1, "example.com", NULL },
+		{ QUERY, ns_c_in, 65536, -1, "example.com", NULL },
+		{ QUERY, ns_c_in, ns_t_a, -1, NULL, NULL },
+		{ QUERY, ns_c_in, ns_t_a, HFIXEDSZ - 1, "example.com", NULL },
+		{ QUERY, ns_c_in, ns_t_a, HFIXEDSZ + QFIXEDSZ,
+		  "example.com", NULL },
+		{ QUERY, ns_c_in, ns_t_a, HFIXEDSZ + 13 + QFIXEDSZ - 1,
+		  "example.com", NULL },
+		{ NS_NOTIFY_OP, ns_c_in, ns_t_soa,
+		  HFIXEDSZ + 13 + QFIXEDSZ + RRFIXEDSZ, "example.com",
+		  (const unsigned char *)"master.example.com" },
+		{ QUERY, ns_c_in, ns_t_a, -1, "bad..name", NULL },
+		{ QUERY, ns_c_in, ns_t_a, -1, "trailing\\", NULL },
+	};
+	struct __res_state st;
+	unsigned char buf[512];
+	size_t i;
+
+	memset(&st, 0, sizeof st);
+	st.options = RES_RECURSE;
+	for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+		int buflen = bad[i].buflen < 0 ? (int)sizeof buf : bad[i].buflen;
+
+		CHECK(res_nmkquery(&st, bad[i].op, bad[i].name, bad[i].class,
+				   bad[i].type, bad[i].data, 0, NULL, buf,
+				   buflen) == -1);
+	}
+	CHECK(res_nmkquery(&st, QUERY, "example.com", ns_c_in, ns_t_a,
+			   NULL, 0, NULL, NULL, sizeof buf) == -1);
+	/* An exactly fitting buffer still succeeds.  */
+	CHECK(res_nmkquery(&st, QUERY, "example.com", ns_c_in, ns_t_a,
+			   NULL, 0, NULL, buf,
+			   HFIXEDSZ + 13 + QFIXEDSZ) ==
+	      HFIXEDSZ + 13 + QFIXEDSZ);
+}
+
+static void
+test_mkquery_alias(void)
+{
+	struct __res_state st;
+	unsigned char buf[512];
+	struct dns_header h;
+	struct question q;
+	int n;
+
+	if (p_res_nmkquery == NULL) {
+		CHECK(0);
+		return;
+	}
+	memset(&st, 0, sizeof st);
+	st.options = RES_RECURSE;
+	n = p_res_nmkquery(&st, QUERY, "example.com", ns_c_in, ns_t_a,
+			   NULL, 0, NULL, buf, sizeof buf);
+	CHECK(n == HFIXEDSZ + 13 + QFIXEDSZ);
+	if (n <= HFIXEDSZ)
+		return;
+	CHECK(parse_header(buf, n, &h) == HFIXEDSZ);
+	CHECK((h.flags >> 8 & 1) == 1);
+	CHECK(memcmp(&st.id, buf, 2) == 0);
+	CHECK(parse_question(buf, n, &q) == n);
+}
+
+static void
+test_mkquery(void)
+{
+	test_mkquery_defaults();
+	test_mkquery_flags();
+	test_mkquery_fields();
+	test_mkquery_notify();
+	test_mkquery_alignment();
+	test_mkquery_errors();
+	test_mkquery_alias();
+}
+
 int main(void)
 {
 	struct __res_state st;
@@ -426,6 +773,7 @@ int main(void)
 	test_nsaddr();
 	test_context();
 	test_query_helpers();
+	test_mkquery();
 
 	if (failures) {
 		printf("resolv: %d failure(s)\n", failures);

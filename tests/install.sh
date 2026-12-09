@@ -43,6 +43,7 @@ run_make install DESTDIR="$stage" PREFIX=/usr
 for f in \
 	"$stage/usr/bin/glibc2musl-run" \
 	"$stage/usr/bin/glibc2musl-setup" \
+	"$stage/usr/bin/glibc2musl-check" \
 	"$stage/usr/lib/glibc2musl/ld-linux-x86-64.so.2" \
 	"$stage/usr/lib/glibc2musl/libglibc2musl.so.1" \
 	"$stage/usr/lib/glibc2musl/libcrypt.so.1" \
@@ -57,6 +58,7 @@ done
 for f in \
 	"$stage/usr/bin/glibc2musl-run" \
 	"$stage/usr/bin/glibc2musl-setup" \
+	"$stage/usr/bin/glibc2musl-check" \
 	"$stage/usr/lib/glibc2musl/ld-linux-x86-64.so.2" \
 	"$stage/usr/lib/glibc2musl/libglibc2musl.so.1" \
 	"$stage/usr/lib/glibc2musl/libcrypt.so.1" \
@@ -111,6 +113,13 @@ if [ -f "$SYS/usr/lib/x86_64-linux-gnu/libc.so.6" ] &&
 	"$stage/usr/bin/glibc2musl-run" --shim "$probe" >"$tmp/argp.out"
 	grep -q 'argp OK' "$tmp/argp.out" ||
 		fail "staged --shim probe did not run: $(cat "$tmp/argp.out")"
+	# The installed launcher must find the installed checker and run the
+	# preflight against the staged payload.
+	"$stage/usr/bin/glibc2musl-run" --shim --check "$probe" \
+		>"$tmp/check.out" 2>"$tmp/check.err" ||
+		fail "staged --check preflight failed: $(cat "$tmp/check.err")"
+	grep -q 'argp OK' "$tmp/check.out" ||
+		fail "staged --check probe did not run: $(cat "$tmp/check.out")"
 else
 	echo "SKIP: staged --shim probe (glibc development sysroot not found)"
 fi

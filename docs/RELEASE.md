@@ -20,10 +20,10 @@ packaging.
 
 `make install DESTDIR=/path/to/stage` stages under `/usr` by default.
 `PREFIX` must be absolute. The install includes `glibc2musl-run`,
-`glibc2musl-setup`, the `glibc2musl` symlink, the stub and libraries under
-`lib/glibc2musl`, both man pages and selected docs. It doesn't install the
-dependency checker or the corpus scanner. The build doesn't replace the
-system ELF interpreter.
+`glibc2musl-setup`, `glibc2musl-check`, the `glibc2musl` symlink, the stub
+and libraries under `lib/glibc2musl`, both man pages and selected docs. It
+doesn't install the corpus scanner. The build doesn't replace the system
+ELF interpreter.
 
 ## Checks
 

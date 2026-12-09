@@ -238,9 +238,10 @@ g2m_nss_files_init_locks(void)
 }
 
 /*
- * Adapted from nss/nss_files_fopen.c.  musl has no __fsetlocking or
- * __fseeko64; seekability is still required because callers re-read the
- * same line after ERANGE, so it is checked explicitly.
+ * Adapted from nss/nss_files_fopen.c.  musl's __fsetlocking does not
+ * implement glibc's locking modes and it has no __fseeko64; seekability is
+ * still required because callers re-read the same line after ERANGE, so it
+ * is checked explicitly.
  */
 G2M_EXPORT FILE *
 __nss_files_fopen(const char *path)
