@@ -362,12 +362,12 @@ make_query(unsigned char *buf, int buflen, const char *name, int type,
 	if (buflen < HFIXEDSZ + QFIXEDSZ)
 		return -1;
 	memset(buf, 0, (size_t)buflen);
-	NS_PUT16(0x1234, hp);	/* id */
-	NS_PUT16(0x0100, hp);	/* RD */
-	NS_PUT16(1, hp);	/* qdcount */
-	NS_PUT16(0, hp);	/* ancount */
-	NS_PUT16(0, hp);	/* nscount */
-	NS_PUT16(0, hp);	/* arcount */
+	NS_PUT16(0x1234, hp);
+	NS_PUT16(0x0100, hp);
+	NS_PUT16(1, hp);
+	NS_PUT16(0, hp);
+	NS_PUT16(0, hp);
+	NS_PUT16(0, hp);
 
 	n = dn_comp(name, p, buflen - HFIXEDSZ, NULL, NULL);
 	if (n < 0)
@@ -407,9 +407,9 @@ test_query_helpers(void)
 		CHECK(ctx != NULL);
 		m = __res_nopt(ctx, n1, q1, sizeof q1, 512);
 		CHECK(m == n1 + 11);
-		CHECK(q1[10] == 0 && q1[11] == 1);	/* arcount == 1 */
-		CHECK(q1[n1] == 0);			/* root label */
-		CHECK(q1[n1 + 1] == 0 && q1[n1 + 2] == 41); /* T_OPT */
+		CHECK(q1[10] == 0 && q1[11] == 1);
+		CHECK(q1[n1] == 0);
+		CHECK(q1[n1 + 1] == 0 && q1[n1 + 2] == 41);
 		__resolv_context_put(ctx);
 	}
 }

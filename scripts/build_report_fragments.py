@@ -103,7 +103,6 @@ def main():
     for r in rows:
         by_cat[r["cat"]].append(r)
 
-    # ---- category summary -------------------------------------------------
     lines = ["| Category | Gap symbols | Referenced by corpus | Top referenced symbol |",
              "|---|---:|---:|---|"]
     for cat in CAT_ORDER:
@@ -116,7 +115,6 @@ def main():
                      f"`{top['name']}` ({top['n']}) |")
     (OUT / "category-summary.md").write_text("\n".join(lines) + "\n")
 
-    # ---- priority table ---------------------------------------------------
     ref = sorted((r for r in rows if r["n"]), key=lambda r: (-r["n"], r["name"]))
     lines = ["| # | Symbol | Category | Binaries | GLIBC version | Suggested implementation |",
              "|---:|---|---|---:|---|---|"]
@@ -126,7 +124,6 @@ def main():
                      f"{ver} | {hint(r)} |")
     (OUT / "priority.md").write_text("\n".join(lines) + "\n")
 
-    # ---- full gap lists ---------------------------------------------------
     out = []
     for cat in CAT_ORDER:
         rs = sorted(by_cat[cat], key=lambda r: (-r["n"], r["name"]))
@@ -138,7 +135,6 @@ def main():
         out.append("```\n" + wrap_names(items) + "\n```\n")
     (OUT / "gap-lists.md").write_text("\n".join(out) + "\n")
 
-    # ---- ld.so gap --------------------------------------------------------
     versions = {}
     for line in (SYM / "glibc-ld.versioned.txt").read_text().splitlines():
         name, _, ver = line.partition("@")
@@ -147,7 +143,6 @@ def main():
     items = [f"`{n}`@{versions.get(n, '?')}" for n in sorted(ld_gap)]
     (OUT / "ld-gap.md").write_text("```\n" + wrap_names(items) + "\n```\n")
 
-    # ---- corpus packages --------------------------------------------------
     per_pkg = defaultdict(lambda: {"files": set(), "syms": set()})
     for line in (SYM / "corpus-undefined.tsv").read_text().splitlines():
         name, bind, path = line.split("\t")
@@ -165,7 +160,6 @@ def main():
         lines.append(f"| {pkg} | {len(d['files'])} | {len(d['syms'])} |")
     (OUT / "corpus-packages.md").write_text("\n".join(lines) + "\n")
 
-    # ---- version histogram ------------------------------------------------
     refs = Counter()
     bins = defaultdict(set)
     for line in (SYM / "corpus-undefined.tsv").read_text().splitlines():

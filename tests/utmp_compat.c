@@ -119,7 +119,6 @@ int main(void)
 	/* utmpname switches the file our functions use. */
 	check(utmpname(utmp_path) == 0, "utmpname temp file");
 
-	/* Sequential reads. */
 	setutent();
 	for (i = 0; i < 3; i++) {
 		u = getutent();
@@ -133,7 +132,6 @@ int main(void)
 	}
 	check(getutent() == NULL, "getutent EOF");
 
-	/* getutid by type + id. */
 	setutent();
 	memset(&id, 0, sizeof id);
 	id.ut_type = USER_PROCESS;
@@ -148,7 +146,6 @@ int main(void)
 	id.ut_type = BOOT_TIME;
 	check(getutid(&id) == NULL, "getutid absent type");
 
-	/* getutline by line. */
 	setutent();
 	memset(&line, 0, sizeof line);
 	strcpy(line.ut_line, "tty1");
@@ -175,7 +172,6 @@ int main(void)
 	}
 	endutent();
 
-	/* utmp <-> utmpx conversion. */
 	memset(&x, 0, sizeof x);
 	x.ut_type = USER_PROCESS;
 	x.ut_pid = 777;
@@ -241,7 +237,6 @@ int main(void)
 		check(got[1].ut_type == DEAD_PROCESS, "logwtmp dead type");
 	}
 
-	/* Reentrant reads fill the caller's buffer. */
 	setutent();
 	memset(&rb, 0, sizeof rb);
 	res = NULL;
@@ -255,7 +250,6 @@ int main(void)
 	check(res == NULL, "getutent_r EOF result NULL");
 	check(errno == ENOENT, "getutent_r EOF errno ENOENT");
 
-	/* getutid_r / getutline_r find their records too. */
 	setutent();
 	memset(&id, 0, sizeof id);
 	id.ut_type = USER_PROCESS;

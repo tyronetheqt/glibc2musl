@@ -61,7 +61,6 @@ static void check_str(const char *what, const char *got, const char *want)
 	}
 }
 
-/* ---- signal / errno descriptions ------------------------------------ */
 
 static void test_signal_errno(void)
 {
@@ -75,7 +74,6 @@ static void test_signal_errno(void)
 	check_true("errdesc unknown", strerrordesc_np(9999) == NULL);
 }
 
-/* ---- wide string helpers ------------------------------------------- */
 
 static void test_wide(void)
 {
@@ -107,7 +105,6 @@ static void test_wide(void)
 		   dst[2] == L'\0');
 }
 
-/* ---- glob_pattern_p ------------------------------------------------ */
 
 static void test_glob(void)
 {
@@ -119,7 +116,6 @@ static void test_glob(void)
 	check_int("glob unquoted star", glob_pattern_p("\\*", 0), 1);
 }
 
-/* ---- getpt --------------------------------------------------------- */
 
 static void test_getpt(void)
 {
@@ -134,7 +130,6 @@ static void test_getpt(void)
 	close(fd);
 }
 
-/* ---- hostid / time ------------------------------------------------- */
 
 static void test_hostid_time(void)
 {
@@ -148,7 +143,6 @@ static void test_hostid_time(void)
 	check_int("timespec_getres bad base", timespec_getres(&ts, 99), 0);
 }
 
-/* ---- getcpu -------------------------------------------------------- */
 
 static void test_getcpu(void)
 {
@@ -159,7 +153,6 @@ static void test_getcpu(void)
 	check_true("getcpu node valid", node < 64);
 }
 
-/* ---- memory protection keys --------------------------------------- */
 
 static void test_pkey(void)
 {
@@ -178,7 +171,6 @@ static void test_pkey(void)
 	check_int("pkey_free", pkey_free(key), 0);
 }
 
-/* ---- mbrtoc8 / c8rtomb --------------------------------------------- */
 
 static void test_c8(void)
 {
@@ -213,7 +205,6 @@ static void test_c8(void)
 	check_true("c8 round trip", no == 2 && memcmp(out, src, 2) == 0);
 }
 
-/* ---- on_exit ------------------------------------------------------- */
 
 static void onexit_cb(int status, void *arg)
 {
@@ -252,7 +243,6 @@ static void test_on_exit(void)
 		   WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
-/* ---- getdate_r ----------------------------------------------------- */
 
 static void test_getdate(void)
 {
@@ -295,7 +285,6 @@ static void test_getdate(void)
 	unsetenv("DATEMSK");
 }
 
-/* ---- fcloseall ----------------------------------------------------- */
 
 static void test_fcloseall(void)
 {

@@ -62,7 +62,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* ---- real musl entry points ----------------------------------------- */
 
 static void *g2m_readlink_sym;
 static void *g2m_readlinkat_sym;
@@ -84,7 +83,6 @@ static void *g2m_next_sym(void *volatile *slot, const char *name)
 	return p;
 }
 
-/* ---- caller ABI identification -------------------------------------- */
 
 #define G2M_MAPS_LINE 512
 #define G2M_MAPS_PATH 192
@@ -337,7 +335,6 @@ static int g2m_caller_is_glibc_cached(uintptr_t address)
 	return glibc;
 }
 
-/* ---- path matching --------------------------------------------------- */
 
 /* True for exactly /proc/self/exe or /proc/<this pid>/exe. */
 static int g2m_is_own_exe_path(const char *path)
@@ -375,7 +372,6 @@ static int g2m_is_own_exe_path(const char *path)
 	return strlen(path) == plen && memcmp(path, own, plen) == 0;
 }
 
-/* ---- interposers ----------------------------------------------------- */
 
 /*
  * Return the recorded program path for a matching request from a glibc
@@ -438,7 +434,6 @@ G2M_EXPORT ssize_t readlinkat(int dirfd, const char *path, char *buf,
 	return real(dirfd, path, buf, bufsiz);
 }
 
-/* ---- exec family ----------------------------------------------------- */
 
 static void *g2m_execve_sym;
 static void *g2m_execv_sym;

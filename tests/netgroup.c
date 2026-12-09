@@ -71,7 +71,6 @@ static void check_flag(const char *what, int cond)
 	}
 }
 
-/* ------------------------------------------------------------------ */
 
 static int write_file(const char *path, const char *data)
 {

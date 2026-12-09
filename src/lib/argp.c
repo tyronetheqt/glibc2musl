@@ -1,12 +1,4 @@
-/*
- * argp -- glibc's hierarchical command line parser.
- *
- * A self-contained implementation of the argp API for musl systems,
- * written from scratch against the public glibc interface.  It provides
- * option parsing (long and short options, aliases, optional arguments),
- * sub-parsers, argument permutation, the ARGP_KEY_* callbacks and the
- * standard --help/--usage/--version handling.
- */
+/* argp -- glibc's hierarchical command line parser. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -34,8 +26,6 @@ extern char *program_invocation_short_name;
 #define OPT_USAGE	(-3)
 #define OPT_HANG	(-4)
 
-/* ------------------------------------------------------------------ */
-/* Public variables.                                                  */
 
 G2M_EXPORT G2M_WEAK const char *argp_program_version;
 G2M_EXPORT G2M_WEAK void (*argp_program_version_hook)(FILE *,
@@ -43,8 +33,6 @@ G2M_EXPORT G2M_WEAK void (*argp_program_version_hook)(FILE *,
 G2M_EXPORT G2M_WEAK const char *argp_program_bug_address;
 G2M_EXPORT G2M_WEAK error_t argp_err_exit_status = ARGP_EX_USAGE;
 
-/* ------------------------------------------------------------------ */
-/* Small helpers.                                                     */
 
 static const char *short_program_name(void)
 {
@@ -75,8 +63,6 @@ static int option_is_end(const struct argp_option *opt)
 	return !opt->key && !opt->name && !opt->doc && !opt->group;
 }
 
-/* ------------------------------------------------------------------ */
-/* The options and parsers argp supplies by default.                  */
 
 static const struct argp_option argp_default_options[] = {
 	{ "help", '?', NULL, 0, "Give this help list", -1 },
@@ -151,8 +137,6 @@ static const struct argp argp_version_argp = {
 	argp_version_options, version_parser, NULL, NULL, NULL, NULL, NULL
 };
 
-/* ------------------------------------------------------------------ */
-/* Parsing groups.                                                   */
 
 /* One group per argp structure in the tree that has options or a
    parser.  Groups hold the state that is swapped into struct
@@ -220,7 +204,6 @@ struct parser {
 	int initialized;
 };
 
-/* Count the groups and child-input slots in an argp tree. */
 static size_t count_tree(const struct argp *argp, size_t *nslots)
 {
 	size_t n = (argp->options || argp->parser) ? 1 : 0;
@@ -309,7 +292,6 @@ static struct long_opt *find_long_exact(struct parser *p, const char *name)
 	return NULL;
 }
 
-/* Build the merged option tables from the group list. */
 static void build_options(struct parser *p)
 {
 	struct group *g;
@@ -373,8 +355,6 @@ static error_t group_parse(struct group *group, struct argp_state *state,
 	return err;
 }
 
-/* ------------------------------------------------------------------ */
-/* A from-scratch GNU getopt_long work-alike.                          */
 
 /* Rotate argv[first..optind) so the non-options at [first,last) end
    up after the options at [last,optind).  */
@@ -386,19 +366,16 @@ static void exchange(struct parser *p, char **argv)
 	int lo, hi;
 	char *tmp;
 
-	/* reverse [first,last) */
 	for (lo = first, hi = last - 1; lo < hi; lo++, hi--) {
 		tmp = argv[lo];
 		argv[lo] = argv[hi];
 		argv[hi] = tmp;
 	}
-	/* reverse [last,end) */
 	for (lo = last, hi = end - 1; lo < hi; lo++, hi--) {
 		tmp = argv[lo];
 		argv[lo] = argv[hi];
 		argv[hi] = tmp;
 	}
-	/* reverse the whole */
 	for (lo = first, hi = end - 1; lo < hi; lo++, hi--) {
 		tmp = argv[lo];
 		argv[lo] = argv[hi];
@@ -597,7 +574,6 @@ static int scan_long(struct parser *p)
 	return found->key;
 }
 
-/* Parse the next short option in the current cluster.  */
 static int scan_short(struct parser *p)
 {
 	char **argv = p->state.argv;
@@ -650,8 +626,6 @@ static int scan_short(struct parser *p)
 	return c;
 }
 
-/* ------------------------------------------------------------------ */
-/* The parse loop.                                                    */
 
 static error_t parser_parse_arg(struct parser *p, char *val)
 {
@@ -840,7 +814,6 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 	p->opterr = !(flags & ARGP_NO_ERRS);
 	p->try_getopt = 1;
 
-	/* First call each parser with ARGP_KEY_INIT. */
 	if (p->ngroups)
 		p->groups[0].input = input;
 	for (g = p->groups; g < p->groups + p->ngroups &&
@@ -963,8 +936,6 @@ G2M_EXPORT error_t argp_parse(const struct argp *argp, int argc, char **argv,
 	return parser_finalize(&parser, err, arg_ebadkey, arg_index);
 }
 
-/* ------------------------------------------------------------------ */
-/* Help output.                                                       */
 
 struct hentry {
 	const struct argp_option *opt;
@@ -987,7 +958,6 @@ struct hlist {
 	size_t nlong, caplong;
 };
 
-/* Fetch INPUT for ARGP from the current parsing state, if any. */
 static void *argp_input(const struct argp *argp,
 		       const struct argp_state *state)
 {
@@ -1356,7 +1326,6 @@ static void sb_long_arg(struct strbuf *b, const struct argp_option *real)
 	}
 }
 
-/* Print the long help description of all options in H.  */
 static void print_help_options(FILE *stream, struct hlist *h,
 			       const struct argp_state *state)
 {
@@ -1378,7 +1347,6 @@ static void print_help_options(FILE *stream, struct hlist *h,
 		const char *doc;
 		int col;
 
-		/* Header for a child cluster.  */
 		if (e->has_cluster && e->header &&
 		    e->cluster_index != prev_cluster) {
 			const char *f = filter_doc(e->argp, state,
@@ -1424,7 +1392,6 @@ static void print_help_options(FILE *stream, struct hlist *h,
 			    !(e->opt[j].flags & OPTION_HIDDEN))
 				have_long_opt = 1;
 
-		/* Short options.  */
 		for (j = 0; j < e->num; j++) {
 			const struct argp_option *o = &e->opt[j];
 			if (!(o->flags & OPTION_ALIAS))
@@ -1441,7 +1408,6 @@ static void print_help_options(FILE *stream, struct hlist *h,
 				suppressed_dup_arg = 1;
 		}
 
-		/* Long options.  */
 		if (e->opt->flags & OPTION_DOC) {
 			for (j = 0; j < e->num; j++) {
 				const struct argp_option *o = &e->opt[j];
@@ -1513,7 +1479,6 @@ static void print_help_options(FILE *stream, struct hlist *h,
 			"\nMandatory or optional arguments to long options are also mandatory or optional for any corresponding short options.\n");
 }
 
-/* A small output helper for usage lines.  */
 struct lineout {
 	FILE *stream;
 	int col;

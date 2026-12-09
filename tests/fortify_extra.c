@@ -104,7 +104,6 @@ static FILE *wide_tmpfile(const wchar_t *text)
 	return f;
 }
 
-/* ---- __fgetws_chk / __fgetws_unlocked_chk ----------------------------- */
 
 static FILE *abort_ws_file;
 static wchar_t abort_ws_buf[8];
@@ -201,7 +200,6 @@ static void test_fgetws(void)
 	}
 }
 
-/* ---- __strlcat_chk --------------------------------------------------- */
 
 static char abort_str_dst[8];
 
@@ -232,7 +230,6 @@ static void test_strlcat(void)
 	CHECK(expect_abort(abort_strlcat));
 }
 
-/* ---- __wcslcpy_chk / __wcslcat_chk ------------------------------------ */
 
 static wchar_t abort_ws_dst[8];
 
@@ -288,7 +285,6 @@ static void test_wcsl(void)
 	CHECK(expect_abort(abort_wcslcat));
 }
 
-/* ---- __wcsrtombs_chk / __wcsnrtombs_chk ------------------------------- */
 
 static void abort_wcsrtombs(void)
 {
@@ -343,7 +339,6 @@ static void test_wcsrtombs(void)
 	CHECK(expect_abort(abort_wcsnrtombs));
 }
 
-/* ---- __wctomb_chk ---------------------------------------------------- */
 
 static void abort_wctomb(void)
 {
@@ -371,7 +366,6 @@ static void test_wctomb(void)
 	CHECK(expect_abort(abort_wctomb));
 }
 
-/* ---- __ptsname_r_chk ------------------------------------------------- */
 
 static int abort_pts_fd = -1;
 
@@ -406,7 +400,6 @@ static void test_ptsname(void)
 	abort_pts_fd = -1;
 }
 
-/* ---- __mq_open_2 ----------------------------------------------------- */
 
 static void abort_mq_open(void)
 {

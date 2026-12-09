@@ -102,7 +102,6 @@ static void test_unknown(void)
 	}
 }
 
-/* ---- concurrent cache consistency ------------------------------------ */
 
 #define WORKERS 8
 #define WORKER_ITERS 400

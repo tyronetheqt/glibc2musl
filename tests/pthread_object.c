@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -52,7 +53,6 @@ static void sleep_ms(long ms)
 	nanosleep(&ts, NULL);
 }
 
-/* ---- static initializers --------------------------------------------- */
 
 static pthread_mutex_t recursive_static = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static pthread_mutex_t errorcheck_static = PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP;
@@ -78,13 +78,11 @@ static void test_recursive_static(void)
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
 
-	/* Nested more than once, then fully released. */
 	for (i = 0; i < 8; i++)
 		CHECK(pthread_mutex_lock(&recursive_static) == 0);
 	for (i = 0; i < 8; i++)
 		CHECK(pthread_mutex_unlock(&recursive_static) == 0);
 
-	/* Still usable after all that. */
 	CHECK(pthread_mutex_lock(&recursive_static) == 0);
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
 }
@@ -136,7 +134,6 @@ static void test_glibc_tid_cache(void)
 	CHECK(cached == real);
 }
 
-/* ---- cross-thread behaviour ------------------------------------------ */
 
 struct block_ctx {
 	pthread_mutex_t *mutex;
@@ -171,7 +168,6 @@ static void test_normal_blocking(void)
 	CHECK(c.try_result == EBUSY); /* saw the main thread owning it */
 	CHECK(c.locked);
 
-	/* timedlock times out while held, then succeeds when free. */
 	CHECK(pthread_mutex_lock(&normal_static) == 0);
 	clock_gettime(CLOCK_REALTIME, &abstime);
 	abstime.tv_nsec += 20 * 1000000L;
@@ -225,7 +221,6 @@ static void test_recursive_exclusive(void)
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
 }
 
-/* ---- condition variables waiting on a shadowed mutex ---------------- */
 
 static pthread_cond_t shadow_cond = PTHREAD_COND_INITIALIZER;
 static volatile int cond_ready, cond_done;
@@ -387,7 +382,6 @@ static void test_cond_cancel(void)
 	CHECK(pthread_mutex_unlock(&recursive_static) == 0);
 }
 
-/* ---- foreign thread pointer (raw clone with CLONE_SETTLS) ----------- */
 
 /*
  * The zygote child can be a raw clone child whose thread pointer is a
@@ -469,7 +463,108 @@ static void test_foreign_tp(void)
 	munmap(stack, G2M_STACK_SIZE);
 }
 
-/* ---- runtime initialization ----------------------------------------- */
+
+/*
+ * musl's default stack is 128 KiB while glibc follows RLIMIT_STACK (8 MiB
+ * normally).  A glibc program that puts a ~1 MiB frame on a default thread
+ * overflows under musl; the shim gives glibc-classified callers a glibc-like
+ * default.  The frame is touched page by page and checked with a canary so
+ * corruption is reported through the join result, not only as a crash.
+ */
+#define BIG_FRAME (1024 * 1024)
+
+static void *big_frame_worker(void *arg)
+{
+	volatile unsigned char frame[BIG_FRAME];
+	unsigned char canary = (unsigned char)(long)arg;
+	size_t i;
+	int ok = 1;
+
+	for (i = 0; i < sizeof frame; i += 4096)
+		frame[i] = canary;
+	frame[sizeof frame - 1] = canary;
+	for (i = 0; i < sizeof frame; i += 4096)
+		if (frame[i] != canary)
+			ok = 0;
+	if (frame[sizeof frame - 1] != canary)
+		ok = 0;
+	return (void *)(long)(ok ? 0x5a : 1);
+}
+
+static void test_default_stack(void)
+{
+	struct rlimit rl;
+	pthread_attr_t attr;
+	pthread_t t;
+	void *ret;
+
+	note("test_default_stack");
+	/* A constrained limit would legitimately fail even for glibc; the
+	 * fixture runs with the normal limit. */
+	if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY
+	    && rl.rlim_cur < 2 * 1024 * 1024) {
+		note("test_default_stack: RLIMIT_STACK below 2 MiB, skipped");
+		return;
+	}
+
+	/* attr == NULL is the plain default. */
+	ret = (void *)1;
+	CHECK(pthread_create(&t, NULL, big_frame_worker, (void *)0x42) == 0);
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == (void *)0x5a);
+
+	/* An initialised attribute with no explicit stack size is the same
+	 * default and must be recognised as untouched. */
+	CHECK(pthread_attr_init(&attr) == 0);
+	ret = (void *)1;
+	CHECK(pthread_create(&t, &attr, big_frame_worker, (void *)0x24) == 0);
+	CHECK(pthread_attr_destroy(&attr) == 0);
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == (void *)0x5a);
+}
+
+static void *small_frame_worker(void *arg)
+{
+	volatile unsigned char frame[16 * 1024];
+	unsigned char canary = (unsigned char)(long)arg;
+	size_t i;
+
+	for (i = 0; i < sizeof frame; i += 4096)
+		frame[i] = canary;
+	return (void *)(long)(frame[sizeof frame - 4096] == canary
+			      ? 0x37 : 1);
+}
+
+static void test_explicit_stacksize(void)
+{
+	pthread_attr_t attr, got;
+	pthread_t t;
+	void *ret = (void *)1;
+	size_t size = 0;
+	int r;
+
+	note("test_explicit_stacksize");
+	CHECK(pthread_attr_init(&attr) == 0);
+	CHECK(pthread_attr_setstacksize(&attr, 64 * 1024) == 0);
+	CHECK(pthread_create(&t, &attr, small_frame_worker,
+			     (void *)0x37) == 0);
+	CHECK(pthread_attr_destroy(&attr) == 0);
+
+	/* The shim must leave an explicit size alone: musl reports the real
+	 * stack it allocated, which is the requested 64 KiB (plus rounding),
+	 * not the glibc-like default. */
+	r = pthread_getattr_np(t, &got);
+	CHECK(r == 0);
+	if (r == 0) {
+		CHECK(pthread_attr_getstacksize(&got, &size) == 0);
+		CHECK(size >= 32 * 1024);
+		CHECK(size <= 96 * 1024);
+		CHECK(pthread_attr_destroy(&got) == 0);
+	}
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == (void *)0x37);
+}
+
 
 static void test_init_attr(void)
 {
@@ -604,7 +699,6 @@ static void test_robust(void)
 	CHECK(pthread_mutex_destroy(&m) == 0);
 }
 
-/* ---- many objects, repeated reuse ----------------------------------- */
 
 static void test_many_objects(void)
 {
@@ -633,7 +727,6 @@ static void test_many_objects(void)
 	}
 }
 
-/* ---- glibc internal entry points ------------------------------------ */
 
 /*
  * These symbols are GLIBC_PRIVATE or carry only a non-default symbol
@@ -732,14 +825,12 @@ static void test_internal_rwlock(void)
 
 	CHECK(init(&rw, NULL) == 0);
 
-	/* Multiple readers, no writer. */
 	CHECK(rdlock(&rw) == 0);
 	CHECK(rdlock(&rw) == 0);
 	CHECK(trywrlock(&rw) == EBUSY);
 	CHECK(unlock(&rw) == 0);
 	CHECK(unlock(&rw) == 0);
 
-	/* One writer excludes readers and other writers. */
 	CHECK(wrlock(&rw) == 0);
 	CHECK(tryrdlock(&rw) == EBUSY);
 	CHECK(trywrlock(&rw) == EBUSY);
@@ -934,6 +1025,8 @@ int main(void)
 	test_cond_normal();
 	test_cond_cancel();
 	test_foreign_tp();
+	test_default_stack();
+	test_explicit_stacksize();
 	test_init_attr();
 	test_adaptive();
 	test_destroy();

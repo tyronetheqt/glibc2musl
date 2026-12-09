@@ -43,9 +43,6 @@ static void *sym(const char *name)
 	return p;
 }
 
-/* ------------------------------------------------------------------ */
-/* scratch buffers                                                    */
-/* ------------------------------------------------------------------ */
 
 struct scratch_buffer {
 	void *data;
@@ -135,9 +132,6 @@ static void test_scratch_buffer(void)
 	sb_free(&b);
 }
 
-/* ------------------------------------------------------------------ */
-/* allocation buffers                                                 */
-/* ------------------------------------------------------------------ */
 
 struct alloc_buffer {
 	uintptr_t __alloc_buffer_current;
@@ -234,9 +228,6 @@ static void test_alloc_buffer(void)
 	CHECK(ab_failed(&b));
 }
 
-/* ------------------------------------------------------------------ */
-/* dynamic arrays                                                     */
-/* ------------------------------------------------------------------ */
 
 struct dynarray_header {
 	size_t used;
@@ -368,9 +359,6 @@ static void test_dynarray(void)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* allocate once                                                      */
-/* ------------------------------------------------------------------ */
 
 struct once_state {
 	int init_calls;
@@ -511,9 +499,6 @@ static void test_allocate_once(void)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* netlink                                                            */
-/* ------------------------------------------------------------------ */
 
 struct ack_message {
 	struct nlmsghdr nlh;
@@ -587,9 +572,6 @@ static void test_netlink(void)
 	close(sv[1]);
 }
 
-/* ------------------------------------------------------------------ */
-/* stubs                                                              */
-/* ------------------------------------------------------------------ */
 
 static void test_stubs(void)
 {

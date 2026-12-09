@@ -43,6 +43,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -140,7 +141,6 @@ static void g2m_dbg_d(long v)
 	write(2, p, (size_t)(buf + sizeof buf - p));
 }
 
-/* Raw-syscall helpers, defined with the mirror below. */
 static long g2m_raw_openat(const char *path, int flags);
 static long g2m_raw_read(int fd, void *buf, size_t n);
 static long g2m_raw_close(int fd);
@@ -196,7 +196,6 @@ static int g2m_parse_maps_line(const char *line, uintptr_t *start,
 	p++;
 	if (!g2m_parse_hex(&p, end))
 		return 0;
-	/* perms */
 	while (*p == ' ')
 		p++;
 	for (fields = 0; fields < 4; fields++) {
@@ -204,12 +203,10 @@ static int g2m_parse_maps_line(const char *line, uintptr_t *start,
 			return 0;
 		p++;
 	}
-	/* offset */
 	while (*p == ' ')
 		p++;
 	if (!g2m_parse_hex(&p, offset))
 		return 0;
-	/* dev + inode: skip two more space-separated fields */
 	for (fields = 0; fields < 2; fields++) {
 		while (*p == ' ')
 			p++;
@@ -517,6 +514,13 @@ struct g2m_real_pthread {
 	int (*rwlock_tryrdlock)(pthread_rwlock_t *);
 	int (*rwlock_trywrlock)(pthread_rwlock_t *);
 	int (*rwlock_unlock)(pthread_rwlock_t *);
+	int (*create)(pthread_t *, const pthread_attr_t *,
+		      void *(*)(void *), void *);
+	int (*thread_attr_init)(pthread_attr_t *);
+	int (*thread_attr_destroy)(pthread_attr_t *);
+	int (*thread_attr_getstack)(const pthread_attr_t *, void **, size_t *);
+	int (*thread_attr_getstacksize)(const pthread_attr_t *, size_t *);
+	int (*thread_attr_setstacksize)(pthread_attr_t *, size_t);
 };
 
 static struct g2m_real_pthread g2m_real_fns;
@@ -569,6 +573,14 @@ static struct g2m_real_pthread *g2m_real(void)
 		G2M_RESOLVE(rwlock_tryrdlock, "pthread_rwlock_tryrdlock");
 		G2M_RESOLVE(rwlock_trywrlock, "pthread_rwlock_trywrlock");
 		G2M_RESOLVE(rwlock_unlock, "pthread_rwlock_unlock");
+		G2M_RESOLVE(create, "pthread_create");
+		G2M_RESOLVE(thread_attr_init, "pthread_attr_init");
+		G2M_RESOLVE(thread_attr_destroy, "pthread_attr_destroy");
+		G2M_RESOLVE(thread_attr_getstack, "pthread_attr_getstack");
+		G2M_RESOLVE(thread_attr_getstacksize,
+			    "pthread_attr_getstacksize");
+		G2M_RESOLVE(thread_attr_setstacksize,
+			    "pthread_attr_setstacksize");
 #undef G2M_RESOLVE
 		__atomic_store_n(&g2m_real_state, 2, __ATOMIC_RELEASE);
 		return &g2m_real_fns;
@@ -970,7 +982,6 @@ int g2m_musl_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
 	return g2m_real()->cond_timedwait(c, m, ts);
 }
 
-/* Remove a shadow if it exists and is not in use. */
 static int g2m_drop_shadow(pthread_mutex_t *m)
 {
 	struct g2m_mutex_slot *slot = g2m_slot_find((uintptr_t)m);
@@ -989,7 +1000,6 @@ static int g2m_drop_shadow(pthread_mutex_t *m)
 	return e;
 }
 
-/* Trace a glibc caller locking a statically initialized recursive mutex. */
 static void g2m_debug_recursive_lock(pthread_mutex_t *m,
 				    struct g2m_mutex_slot *slot, int rc)
 {
@@ -1733,7 +1743,6 @@ static struct g2m_rwlock_slot *g2m_rw_slot_insert(struct g2m_real_pthread *r,
 	return slot;
 }
 
-/* Create the shadow for a glibc-layout rwlock if needed. */
 static struct g2m_rwlock_slot *g2m_rw_slot_for(pthread_rwlock_t *rw, int *errp)
 {
 	uintptr_t address = (uintptr_t)rw;
@@ -1892,6 +1901,99 @@ G2M_EXPORT int __pthread_rwlock_trywrlock(pthread_rwlock_t *rw)
 G2M_EXPORT int __pthread_rwlock_unlock(pthread_rwlock_t *rw)
 {
 	return g2m_rwlock_op_impl(rw, G2M_CALLER_IS_GLIBC(), G2M_RW_UNLOCK);
+}
+
+/* ---- thread creation and stack defaults ----------------------------- */
+
+/*
+ * glibc sizes a default thread stack from RLIMIT_STACK (pthread_early_init:
+ * the soft limit, at least PTHREAD_STACK_MIN, page-aligned; the
+ * architecture default when unlimited).  musl always defaults to
+ * DEFAULT_STACK_SIZE (128 KiB) or whatever __default_stacksize grew to for
+ * static TLS, so a glibc program that relies on the normal 8 MiB limit
+ * overflows on its first deep thread.
+ *
+ * Only glibc-classified callers are changed; musl callers keep musl's
+ * default.  An explicit stack size is left alone, and so is an explicit
+ * stack address, which pthread_attr_setstack always pairs with a size.
+ * Sizes are applied to a copy of the attribute through musl's own
+ * pthread_attr_setstacksize, never by writing musl's attribute fields.
+ *
+ * Limitation: through the public attribute API, a caller that sets exactly
+ * musl's current default size is indistinguishable from one that never
+ * touched the attribute, and is therefore treated as the default.  Any
+ * other explicit size, in particular every smaller one, is honored.
+ */
+#define G2M_GLIBC_STACK_MIN (128 * 1024)
+#define G2M_GLIBC_STACK_MAX (32 * 1024 * 1024)
+#define G2M_GLIBC_STACK_UNLIMITED (8 * 1024 * 1024)
+
+static size_t g2m_glibc_stacksize(void)
+{
+	struct rlimit rl;
+	size_t size;
+
+	if (getrlimit(RLIMIT_STACK, &rl) != 0
+	    || rl.rlim_cur == RLIM_INFINITY)
+		size = G2M_GLIBC_STACK_UNLIMITED;
+	else
+		size = (size_t)rl.rlim_cur;
+	if (size < G2M_GLIBC_STACK_MIN)
+		size = G2M_GLIBC_STACK_MIN;
+	if (size > G2M_GLIBC_STACK_MAX)
+		size = G2M_GLIBC_STACK_MAX;
+	return size;
+}
+
+static size_t g2m_musl_default_stacksize(struct g2m_real_pthread *r)
+{
+	pthread_attr_t a;
+	size_t size = 0;
+
+	if (r->thread_attr_init(&a) != 0)
+		return 0;
+	r->thread_attr_getstacksize(&a, &size);
+	r->thread_attr_destroy(&a);
+	return size;
+}
+
+static int g2m_create_impl(pthread_t *t, const pthread_attr_t *attr,
+			   void *(*entry)(void *), void *arg,
+			   int caller_glibc)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	pthread_attr_t local;
+	size_t size = 0;
+	void *stackaddr = NULL;
+	int e;
+
+	if (!caller_glibc)
+		return r->create(t, attr, entry, arg);
+	if (attr) {
+		if (r->thread_attr_getstack(attr, &stackaddr, &size) == 0
+		    && stackaddr)
+			return r->create(t, attr, entry, arg);
+		if (r->thread_attr_getstacksize(attr, &size) != 0
+		    || size != g2m_musl_default_stacksize(r))
+			return r->create(t, attr, entry, arg);
+		local = *attr;
+	} else {
+		e = r->thread_attr_init(&local);
+		if (e)
+			return e;
+	}
+	e = r->thread_attr_setstacksize(&local, g2m_glibc_stacksize());
+	if (!e)
+		e = r->create(t, &local, entry, arg);
+	if (!attr)
+		r->thread_attr_destroy(&local);
+	return e;
+}
+
+G2M_EXPORT int pthread_create(pthread_t *t, const pthread_attr_t *attr,
+			      void *(*entry)(void *), void *arg)
+{
+	return g2m_create_impl(t, attr, entry, arg, G2M_CALLER_IS_GLIBC());
 }
 
 /* ---- once and thread-specific data ---------------------------------- */

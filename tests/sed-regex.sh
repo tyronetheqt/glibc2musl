@@ -47,7 +47,7 @@ missing=
 [ -n "$GLIBC_RUNTIME" ] || missing="$missing G2M_GLIBC_RUNTIME"
 if [ -n "$missing" ]; then
 	printf 'sed-regex: missing fixture:%s\n' "$missing" >&2
-	printf 'sed-regex: see docs/RELEASE.md\n' >&2
+	printf 'sed-regex: see CONTRIBUTING.md\n' >&2
 	exit 77
 fi
 [ -x "$SED" ] || {
@@ -155,7 +155,6 @@ run_case() {
 	esac
 }
 
-# ------------------------------------------------------- required cases ----
 case_bre_backrefs() {
 	run_case bre_backrefs required 'abab' 's/\(a\)\(b\)/\2\1/'
 }
@@ -195,7 +194,6 @@ case_ere_alternation() {
 	run_case ere_alternation required 'ab' -E 's/(a|ab)/X/g'
 }
 
-# ------------------------------------------- known ambiguous captures -----
 # Whole matches agree, but musl and glibc distribute captures differently.
 case_capture_alt_question() {
 	run_case capture_alt_question known 'ab' -E 's/(a|ab)(b?)/[\1][\2]/'
@@ -204,7 +202,6 @@ case_capture_repeat_alt() {
 	run_case capture_repeat_alt known 'aaa' -E 's/(a|aa)+/[\1]/'
 }
 
-# ------------------------------------------------------------------ main ----
 [ "$#" -gt 0 ] || set -- bre_backrefs bre_alternation ere_groups \
 	bracket_class anchors intervals longest_match empty_match \
 	negated_bracket pattern_backref icase ere_alternation \

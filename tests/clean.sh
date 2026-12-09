@@ -66,7 +66,6 @@ expect_kept "$build/user-bundle/keep"
 expect_kept "$build/extracted-appimage/keep"
 expect_kept "$build/old-tests/keep"
 
-# BUILD validation: normalize aliases, protect sources and runtimes.
 validator=$ROOT/scripts/validate-build-dir.sh
 
 staged=$tmp/source

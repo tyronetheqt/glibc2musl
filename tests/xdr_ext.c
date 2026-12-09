@@ -25,7 +25,6 @@ static int failures;
 	}								\
 } while (0)
 
-/* ------------------------------------------------------------------ */
 /* glibc-compatible XDR types (same layout as src/lib/xdr_ext.c).      */
 
 typedef int bool_t;
@@ -74,7 +73,6 @@ struct xdr_discrim {
 
 #define NULL_xdrproc_t ((xdrproc_t)0)
 
-/* ------------------------------------------------------------------ */
 /* Function declarations: types only, the actual binding is done by     */
 /* dlsym against the shim so no versioned libc symbol is referenced.     */
 
@@ -381,7 +379,6 @@ extern bool_t xdr_key_netstres(XDR *, struct key_netstres *);
 extern bool_t xdr_rmtcall_args(XDR *, struct rmtcallargs *);
 extern bool_t xdr_rmtcallres(XDR *, struct rmtcallres *);
 
-/* ------------------------------------------------------------------ */
 /* dlsym bindings.                                                     */
 
 static void *shim;
@@ -534,7 +531,6 @@ static void load_all(void)
 	LOAD(xdr_rmtcallres);
 }
 
-/* ------------------------------------------------------------------ */
 /* Helpers.                                                            */
 
 static void mem_create(XDR *x, void *buf, u_int len, enum xdr_op op)
@@ -603,7 +599,6 @@ static bool_t array_proc(XDR *x, void *obj, ...)
 	return p_xdr_array(x, &base, &n, 8, sizeof(int), (xdrproc_t)p_xdr_int);
 }
 
-/* ------------------------------------------------------------------ */
 /* Individual test groups.                                             */
 
 static void test_wire_bytes(void)
@@ -1056,11 +1051,11 @@ static void test_rpc_messages(void)
 	struct rpc_msg m, m2;
 	int result = 4242, out = 0;
 	static const unsigned char exp_hdr[] = {
-		0x00, 0x00, 0x00, 0x7b, /* xid 123 */
-		0x00, 0x00, 0x00, 0x00, /* CALL */
-		0x00, 0x00, 0x00, 0x02, /* RPC version 2 */
-		0x00, 0x00, 0x00, 0x09, /* program 9 */
-		0x00, 0x00, 0x00, 0x01  /* version 1 */
+		0x00, 0x00, 0x00, 0x7b,
+		0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x02,
+		0x00, 0x00, 0x00, 0x09,
+		0x00, 0x00, 0x00, 0x01
 	};
 
 	/* call header: static part only */
@@ -1174,7 +1169,6 @@ static void test_rpcsvc_xdr(void)
 	memset(&d, 0, sizeof d);
 	memcpy(d.c, "key12345", 8);
 
-	/* xdr_pmap */
 	{
 		struct pmap p = { 100000, 2, 17, 2049 }, q;
 
@@ -1220,7 +1214,6 @@ static void test_rpcsvc_xdr(void)
 		      c2.adc_nickname == 0xdeadbeefu);
 	}
 
-	/* xdr_authdes_verf */
 	{
 		struct authdes_verf v, v2;
 
@@ -1236,7 +1229,6 @@ static void test_rpcsvc_xdr(void)
 		CHECK(v2.adv_int_u == 77);
 	}
 
-	/* xdr_keystatus */
 	{
 		keystatus s = KEY_UNKNOWN, s2 = KEY_SUCCESS;
 
@@ -1262,7 +1254,6 @@ static void test_rpcsvc_xdr(void)
 		CHECK(memcmp(kb, kb2, HEXKEYBYTES) == 0);
 	}
 
-	/* xdr_netnamestr */
 	{
 		netnamestr nm = (char *)"user@domain", nm2 = NULL;
 
@@ -1274,7 +1265,6 @@ static void test_rpcsvc_xdr(void)
 		free(nm2);
 	}
 
-	/* xdr_cryptkeyarg */
 	{
 		struct cryptkeyarg a, a2;
 
@@ -1291,7 +1281,6 @@ static void test_rpcsvc_xdr(void)
 		free(a2.remotename);
 	}
 
-	/* xdr_cryptkeyarg2 */
 	{
 		struct cryptkeyarg2 a, a2;
 
@@ -1338,7 +1327,6 @@ static void test_rpcsvc_xdr(void)
 		CHECK(r2.status == KEY_NOSECRET);
 	}
 
-	/* xdr_unixcred: counted gid array */
 	{
 		u_int gids[3] = { 10, 20, 30 };
 		struct unixcred u, u2;
@@ -1363,7 +1351,6 @@ static void test_rpcsvc_xdr(void)
 		}
 	}
 
-	/* xdr_getcredres: success wraps a unixcred */
 	{
 		u_int gids[2] = { 5, 6 };
 		struct getcredres g, g2;
@@ -1471,7 +1458,6 @@ static void test_rpcsvc_xdr(void)
 		CHECK(out == arg);
 	}
 
-	/* xdr_rmtcallres */
 	{
 		struct rmtcallres r, r2;
 		u_long port = 4321, port2 = 0;

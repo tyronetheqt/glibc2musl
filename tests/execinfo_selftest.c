@@ -99,7 +99,6 @@ int main(void)
 	CHECK(contains(symbols, n, "main"));
 	CHECK(symbols[0] && strstr(symbols[0], "level3") != NULL);
 
-	/* Deeper stacks unwind too. */
 	dn = recurse(deep, 64, 12);
 	printf("backtrace from recursion depth 12: %d frame(s)\n", dn);
 	CHECK(dn >= 13);

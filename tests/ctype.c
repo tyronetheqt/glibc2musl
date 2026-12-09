@@ -46,7 +46,6 @@ int main(void)
 {
 	int c;
 
-	/* Existing checks, kept intact. */
 	check(__ctype_b && __ctype_b == *__ctype_b_loc(), "__ctype_b", 0);
 	check(__ctype_tolower && __ctype_tolower == *__ctype_tolower_loc(),
 	      "__ctype_tolower", 0);
@@ -85,7 +84,6 @@ int main(void)
 		}
 	}
 
-	/* Case-conversion helpers and tables. */
 	check(_tolower('A') == 'a', "_tolower('A')", 'A');
 	check(_toupper('a') == 'A', "_toupper('a')", 'a');
 	check(_tolower(-1) == -1, "_tolower(EOF)", -1);

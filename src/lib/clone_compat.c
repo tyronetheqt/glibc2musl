@@ -42,7 +42,6 @@ extern long g2m_clone_raw(unsigned long flags, void *stack,
 			 int *parent_tid, int *child_tid, void *tls,
 			 int (*fn)(void *), void *arg);
 
-/* ---- caller ABI identification --------------------------------------- */
 
 /*
  * Find the file mapping containing ADDR and its ELF load base by reading

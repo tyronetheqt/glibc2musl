@@ -80,7 +80,6 @@ int main(void)
 		  (int)re_set_syntax(RE_SYNTAX_POSIX_EXTENDED),
 		  (int)RE_SYNTAX_EMACS);
 
-	/* Anchored matching and subexpressions.  */
 	memset(&buf, 0, sizeof buf);
 	memset(&regs, 0, sizeof regs);
 	buf.fastmap = fastmap;
@@ -114,7 +113,6 @@ int main(void)
 		regfree((regex_t *)&buf);
 	}
 
-	/* Forward searching, range limits and register allocation.  */
 	memset(&buf, 0, sizeof buf);
 	memset(&regs, 0, sizeof regs);
 	err = re_compile_pattern("(foo)(bar)?", strlen("(foo)(bar)?"), &buf);
@@ -143,7 +141,6 @@ int main(void)
 		free(regs.start);
 		free(regs.end);
 
-		/* Caller-provided fixed register arrays.  */
 		{
 			int starts[4] = { 0 }, ends[4] = { 0 };
 
@@ -159,7 +156,6 @@ int main(void)
 		regfree((regex_t *)&buf);
 	}
 
-	/* Word-boundary context at a non-zero match position.  */
 	memset(&buf, 0, sizeof buf);
 	err = re_compile_pattern("\\bfoo", strlen("\\bfoo"), &buf);
 	check_true("compile word boundary", err == NULL);
@@ -190,7 +186,6 @@ int main(void)
 		regfree((regex_t *)&buf);
 	}
 
-	/* BRE syntax.  */
 	memset(&buf, 0, sizeof buf);
 	re_set_syntax(RE_SYNTAX_POSIX_BASIC);
 	err = re_compile_pattern("a\\(b\\)c", strlen("a\\(b\\)c"), &buf);
@@ -294,7 +289,6 @@ int main(void)
 			  (int)RE_SYNTAX_POSIX_EXTENDED);
 	}
 
-	/* 4.2 BSD re_comp/re_exec compatibility entry points.  */
 	check_true("re_comp simple", re_comp("a+b") == NULL);
 	check_int("re_exec match", re_exec("xxaaab"), 1);
 	check_int("re_exec no match", re_exec("xxaac"), 0);
@@ -341,7 +335,6 @@ int main(void)
 				   *p_locs == subject);
 		}
 
-		/* Ancient step/advance entry points over a compiled buffer.  */
 		if (p_loc1 && p_loc2 && step_u.fn && advance_u.fn &&
 		    tr_break_u.fn) {
 			union {
@@ -380,7 +373,6 @@ int main(void)
 	check_true("re_comp invalid", re_comp("(") != NULL);
 	check_int("re_exec after invalid compile", re_exec("("), -1);
 
-	/* Two-string matching across a split subject.  */
 	re_set_syntax(RE_SYNTAX_POSIX_EXTENDED);
 	memset(&buf, 0, sizeof buf);
 	err = re_compile_pattern("cd", strlen("cd"), &buf);
@@ -398,7 +390,6 @@ int main(void)
 		regfree((regex_t *)&buf);
 	}
 
-	/* Two-string searching, range/stop limits and registers.  */
 	memset(&buf, 0, sizeof buf);
 	memset(&regs, 0, sizeof regs);
 	err = re_compile_pattern("(bc)(de)", strlen("(bc)(de)"), &buf);

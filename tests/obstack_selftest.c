@@ -82,7 +82,6 @@ test_strings (void)
 		CHECK (memcmp (d, "xyz", 3) == 0);
 	}
 
-	/* Free everything. */
 	obstack_free (&o, NULL);
 	CHECK (_obstack_memory_used (&o) == 0);
 }

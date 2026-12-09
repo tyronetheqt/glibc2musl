@@ -49,9 +49,6 @@ if [ "$host_arch" = x86_64 ] && [ "$host_musl" = yes ] && [ "$host_lp64" = yes ]
 	host_ok=yes
 fi
 
-# ---------------------------------------------------------------------------
-# 1. The documented support boundary
-# ---------------------------------------------------------------------------
 if grep -Eq 'x86-64 Linux with musl' "$ROOT/README.md"; then
 	ok 'README declares x86-64 Linux with musl as the platform'
 else
@@ -64,17 +61,22 @@ if printf '%s\n' "$readme_flat" |
 else
 	no 'README does not mark other architectures as unverified/untested'
 fi
-if grep -q 'x86-64 is the only architecture' "$ROOT/docs/RELEASE.md"; then
-	ok 'docs/RELEASE.md says x86-64 is the only architecture'
-else
-	no 'docs/RELEASE.md does not state that x86-64 is the only architecture'
-fi
-if grep -Eiq 'aarch64|arm64|riscv|powerpc|ppc64|s390x?|i[3-6]86' \
-	"$ROOT/README.md" "$ROOT/docs/RELEASE.md"; then
-	no 'README/RELEASE mention an architecture other than x86-64'
-else
-	ok 'README/RELEASE claim no architecture other than x86-64'
-fi
+# Scan only documents that exist: a missing file must not make this pass.
+arch_name_guard() {
+	set -- "$ROOT/README.md"
+	for doc in "$ROOT"/docs/*.md; do
+		[ -f "$doc" ] || continue
+		set -- "$@" "$doc"
+	done
+	grep -Eiq 'aarch64|arm64|riscv|powerpc|ppc64|s390x?|i[3-6]86' "$@"
+}
+arch_status=0
+arch_name_guard || arch_status=$?
+case $arch_status in
+	0) no 'README/docs mention an architecture other than x86-64' ;;
+	1) ok 'README/docs claim no architecture other than x86-64' ;;
+	*) no 'could not scan README/docs for architecture names' ;;
+esac
 
 # The gate must test every property the tree relies on.
 guard=$(sed -n '/#if !defined(__linux__)/p' "$ROOT/Makefile")
@@ -99,9 +101,6 @@ else
 	no 'loader.c no longer defaults to /lib/ld-musl-x86_64.so.1'
 fi
 
-# ---------------------------------------------------------------------------
-# 2. Makefile validate-toolchain rejects unsupported toolchains
-# ---------------------------------------------------------------------------
 if have make; then
 	if [ "$host_ok" = yes ]; then
 		if "$MAKE" -s -C "$ROOT" validate-toolchain >/dev/null 2>&1; then
@@ -127,9 +126,6 @@ else
 	sk 'make not found'
 fi
 
-# ---------------------------------------------------------------------------
-# 3. 32-bit (non-LP64) compile probes
-# ---------------------------------------------------------------------------
 m32=no
 if have "$cc_cmd" &&
 	printf '#include <features.h>\n#include <stdio.h>\n#include <signal.h>\n' |
@@ -227,9 +223,6 @@ loader_reject -U__LP64__ 'the LP64 data model'
 loader_reject -U__x86_64__ 'x86-64 targets'
 loader_reject -U__linux__ 'Linux targets'
 
-# ---------------------------------------------------------------------------
-# 4. Cross-architecture compile probes
-# ---------------------------------------------------------------------------
 cross=
 for candidate in aarch64-linux-musl-gcc aarch64-linux-gnu-gcc; do
 	if have "$candidate"; then
@@ -274,9 +267,6 @@ else
 	sk 'no usable aarch64 cross compiler (aarch64-linux-musl-gcc/aarch64-linux-gnu-gcc)'
 fi
 
-# ---------------------------------------------------------------------------
-# 5. The launcher's x86-64 ELF parsing
-# ---------------------------------------------------------------------------
 helpers=$tmp/image-helpers.sh
 sed -n '/^# --- shim AppImage helpers/,/^case \$1 in/p' \
 	"$ROOT/scripts/glibc2musl-run" | sed '$d' >"$helpers"
@@ -366,9 +356,6 @@ else
 	sk 'could not extract the ELF helpers from scripts/glibc2musl-run'
 fi
 
-# ---------------------------------------------------------------------------
-# 6. Installed entry points on a non-x86-64 host (fake uname)
-# ---------------------------------------------------------------------------
 mkdir -p "$tmp/fakebin"
 cat >"$tmp/fakebin/uname" <<'EOF'
 #!/bin/sh

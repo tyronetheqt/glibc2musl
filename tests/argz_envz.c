@@ -141,7 +141,6 @@ static void test_argz(void)
 		  argz_replace(&argz, &len, "zzz", "!", &replaced), 0);
 	check_int("argz_replace count unchanged", (int)replaced, 1);
 
-	/* Empty vector handling. */
 	check_int("argz_create_sep empty",
 		  argz_create_sep("", ':', &empty, &empty_len), 0);
 	check_ptr("empty argz", empty, NULL);

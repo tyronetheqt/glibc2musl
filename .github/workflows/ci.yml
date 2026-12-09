@@ -70,6 +70,7 @@ jobs:
           status=0
           docs="README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md THIRD_PARTY_NOTICES.md"
           for f in docs/*.md src/loader/irelative/README.md; do
+            [ -e "$f" ] || continue
             docs="$docs $f"
           done
 
@@ -106,7 +107,7 @@ jobs:
           rm -f "$broken"
 
           # Check public-facing docs for local checkout and scratch paths.
-          path_docs="README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md THIRD_PARTY_NOTICES.md docs/DESIGN.md docs/RELEASE.md docs/RESEARCH-SYMBOLS.md"
+          path_docs="README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md THIRD_PARTY_NOTICES.md"
           if grep -nE '/home/[A-Za-z0-9._-]+|/Users/|/run/host|/tmp/opencode' $path_docs; then
             echo "machine-specific path in documentation"
             status=1

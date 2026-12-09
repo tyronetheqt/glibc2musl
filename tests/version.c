@@ -1,12 +1,4 @@
-/*
- * glibc-linked checks for src/lib/version.c.
- *
- * The documented contract (README.md, docs/DESIGN.md, docs/RELEASE.md,
- * include/g2m.h) is: gnu_get_libc_version() reports glibc 2.36 by default,
- * G2M_GLIBC_VERSION in the environment overrides it at runtime (an empty
- * value falls back to the default), and gnu_get_libc_release() reports
- * "stable".  The private __gnu_get_libc_version alias must agree.
- */
+/* glibc-linked checks for src/lib/version.c. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>

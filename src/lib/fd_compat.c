@@ -39,7 +39,6 @@
 /* glibc's off64_t; on x86-64 it is layout-identical to off_t. */
 typedef long long g2m_off64_t;
 
-/* ---- preadv2/pwritev2 with a 64-bit offset --------------------------- */
 
 G2M_EXPORT ssize_t preadv64v2(int fd, const struct iovec *iov, int count,
 			     g2m_off64_t offset, int flags)
@@ -61,7 +60,6 @@ G2M_EXPORT ssize_t pwritev64v2(int fd, const struct iovec *iov, int count,
 	return r;
 }
 
-/* ---- close_range / closefrom ---------------------------------------- */
 
 static int g2m_close_range_raw(unsigned int first, unsigned int last,
 			       unsigned int flags)
@@ -214,7 +212,6 @@ G2M_EXPORT void closefrom(int lowfd)
 	abort();
 }
 
-/* ---- CPU_ALLOC/CPU_FREE backing -------------------------------------- */
 
 G2M_EXPORT cpu_set_t *__sched_cpualloc(size_t count)
 {

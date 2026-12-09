@@ -104,9 +104,6 @@ static int popcount8(unsigned char v)
 	return n;
 }
 
-/* ------------------------------------------------------------------ */
-/* STREAMS                                                            */
-/* ------------------------------------------------------------------ */
 
 static void test_streams(void)
 {
@@ -123,9 +120,6 @@ static void test_streams(void)
 	check_int("putmsg errno", errno, ENOSYS);
 }
 
-/* ------------------------------------------------------------------ */
-/* llseek                                                             */
-/* ------------------------------------------------------------------ */
 
 static void test_llseek(void)
 {
@@ -148,9 +142,6 @@ static void test_llseek(void)
 	unlink(path);
 }
 
-/* ------------------------------------------------------------------ */
-/* getdirentries                                                      */
-/* ------------------------------------------------------------------ */
 
 static void test_getdirentries(void)
 {
@@ -203,9 +194,6 @@ static void test_getdirentries(void)
 	rmdir(dir);
 }
 
-/* ------------------------------------------------------------------ */
-/* tgkill                                                             */
-/* ------------------------------------------------------------------ */
 
 static void test_tgkill(void)
 {
@@ -214,9 +202,6 @@ static void test_tgkill(void)
 	check_int("tgkill signal 0", tgkill(getpid(), tid, 0), 0);
 }
 
-/* ------------------------------------------------------------------ */
-/* pidfd helpers, in children                                         */
-/* ------------------------------------------------------------------ */
 
 static int wait_child(const char *what, pid_t pid)
 {
@@ -512,9 +497,6 @@ static void test_pidfd_spawn(void)
 			       pidfd_sigchld_cases);
 }
 
-/* ------------------------------------------------------------------ */
-/* System V signal semantics                                          */
-/* ------------------------------------------------------------------ */
 
 static void sysv_handler(int sig)
 {
@@ -558,9 +540,6 @@ static void test_sysv_signal(void)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* DES helpers                                                        */
-/* ------------------------------------------------------------------ */
 
 static void expected_passwd2des(const char *pw, char out[8])
 {
@@ -621,9 +600,6 @@ static void test_des(void)
 	check_true("passwd2des odd parity", ok);
 }
 
-/* ------------------------------------------------------------------ */
-/* NTP wrappers                                                       */
-/* ------------------------------------------------------------------ */
 
 static void test_ntp(void)
 {
@@ -655,9 +631,6 @@ static void test_ntp(void)
 	check_true("ntp_adjtime time set", tx.time.tv_sec > 0);
 }
 
-/* ------------------------------------------------------------------ */
-/* chflags                                                            */
-/* ------------------------------------------------------------------ */
 
 static void test_chflags(void)
 {
@@ -671,9 +644,6 @@ static void test_chflags(void)
 		   errno == ENOTSUP || errno == ENOSYS);
 }
 
-/* ------------------------------------------------------------------ */
-/* gshadow / shadow string parsers                                    */
-/* ------------------------------------------------------------------ */
 
 static void test_sgent(void)
 {

@@ -64,7 +64,6 @@ _Static_assert(NSS_STATUS_TRYAGAIN == -2 && NSS_STATUS_UNAVAIL == -1
 		       && NSS_STATUS_RETURN == 2,
 	       "glibc nss_status values");
 
-/* Translate a getaddrinfo() error into the NSS status contract. */
 static enum nss_status
 g2m_dns_gai_status(int rc, int *errnop, int *h_errnop)
 {

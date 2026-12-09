@@ -82,7 +82,6 @@ static double monotime(void)
 	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-/* ------------------------------------------------------------------ */
 
 static void test_rcmd_local(void)
 {

@@ -52,7 +52,6 @@ static long elapsed_ms(const struct timespec *start,
 		      + (end->tv_nsec - start->tv_nsec) / 1000000);
 }
 
-/* ---- child helpers --------------------------------------------------- */
 
 static void run_child(const char *name, void (*fn)(void))
 {
@@ -85,7 +84,6 @@ static void run_child(const char *name, void (*fn)(void))
 	}
 }
 
-/* ---- new mount API --------------------------------------------------- */
 
 static void test_mount_api(void)
 {
@@ -192,7 +190,6 @@ static void child_mount_syscalls_blocked(void)
 	      && errno == ENOSYS);
 }
 
-/* ---- epoll_pwait2 ---------------------------------------------------- */
 
 static void test_epoll_basic(void)
 {
@@ -480,7 +477,6 @@ static void child_epoll_fallback(void)
 	close(epfd);
 }
 
-/* ---- CPU-set attributes ---------------------------------------------- */
 
 static void *attr_thread(void *arg)
 {
@@ -512,7 +508,6 @@ static void test_attr_affinity(void)
 	CHECK(pthread_attr_destroy(&attr) == 0);
 }
 
-/* ---- glibc cancellation cleanup bridge ------------------------------- */
 
 struct cleanup_log {
 	int order[8];
@@ -753,7 +748,6 @@ static void test_epoll_cancel(void)
 	close(e.epfd);
 }
 
-/* ---- 16-byte atomics ------------------------------------------------- */
 
 typedef unsigned __int128 u128;
 typedef u128 (*atomic_load_fn)(const void *, int);

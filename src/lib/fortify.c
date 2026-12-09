@@ -45,7 +45,6 @@ static int g2m_overflows(size_t len, size_t os)
 	return os != (size_t)-1 && len > os;
 }
 
-/* ---- memory / string ------------------------------------------------ */
 
 #define CHK_MEM(dst, src, n, os, fn) \
 	do { if (g2m_overflows((n), (os))) __chk_fail(); return fn((dst), (src), (n)); } while (0)
@@ -76,7 +75,6 @@ G2M_EXPORT char *__strncat_chk(char *d, const char *s, size_t n, size_t os)
 	return strncat(d, s, n);
 }
 
-/* ---- wide memory / string ------------------------------------------- */
 
 G2M_EXPORT wchar_t *__wcscpy_chk(wchar_t *d, const wchar_t *s, size_t os)
 { if (g2m_overflows(wcslen(s) + 1, os)) __chk_fail(); return wcscpy(d, s); }
@@ -103,7 +101,6 @@ G2M_EXPORT wchar_t *__wmempcpy_chk(wchar_t *d, const wchar_t *s, size_t n, size_
 G2M_EXPORT wchar_t *__wmemset_chk(wchar_t *d, wchar_t c, size_t n, size_t os)
 { if (g2m_overflows(n, os)) __chk_fail(); return wmemset(d, c, n); }
 
-/* ---- formatted output ----------------------------------------------- */
 
 G2M_EXPORT int __printf_chk(int flag, const char *fmt, ...)
 {
@@ -232,7 +229,6 @@ G2M_EXPORT int __vfwprintf_chk(FILE *fp, int flag, const wchar_t *fmt, va_list a
 	(void)flag; return vfwprintf(fp, fmt, ap);
 }
 
-/* ---- input ---------------------------------------------------------- */
 
 /*
  * glibc's __fgets_chk reads at most the object size and only aborts when
@@ -450,7 +446,6 @@ G2M_EXPORT void __vsyslog_chk(int pri, int flag, const char *fmt, va_list ap)
 	(void)flag; vsyslog(pri, fmt, ap);
 }
 
-/* ---- multibyte conversion ------------------------------------------- */
 
 G2M_EXPORT size_t __mbsrtowcs_chk(wchar_t *dst, const char **src, size_t len,
 				 mbstate_t *ps, size_t dstlen)

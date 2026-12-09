@@ -1,8 +1,5 @@
 /*
- * Miscellaneous GNU C Library interfaces, third batch: signal and errno
- * descriptions, legacy stream/tty entry points, getdate_r, the Linux
- * syscall wrappers musl does not have, wide/UTF-8 string helpers and a few
- * odd corners (glob_pattern_p, getwd, on_exit, sethostid, timespec_getres).
+ * Miscellaneous GNU C Library interfaces, third batch.
  *
  * Fresh implementation written from the documented public interfaces, the
  * kernel UAPI and observable glibc behaviour; no GNU C Library source was
@@ -44,9 +41,6 @@
 #define PATH_MAX 4096
 #endif
 
-/* ------------------------------------------------------------------ */
-/* Signal and errno descriptions                                      */
-/* ------------------------------------------------------------------ */
 
 G2M_EXPORT const char *sigabbrev_np(int sig)
 {
@@ -280,9 +274,6 @@ G2M_EXPORT const char *strerrordesc_np(int err)
 	return NULL;
 }
 
-/* ------------------------------------------------------------------ */
-/* fcloseall                                                          */
-/* ------------------------------------------------------------------ */
 
 /*
  * musl keeps its list of open streams in a hidden libc variable, so a shim
@@ -441,9 +432,6 @@ G2M_EXPORT int fcloseall(void)
 	return ret;
 }
 
-/* ------------------------------------------------------------------ */
-/* Legacy stream/tty entry points                                     */
-/* ------------------------------------------------------------------ */
 
 G2M_EXPORT int getpt(void)
 {
@@ -513,9 +501,6 @@ G2M_EXPORT int setlogin(const char *name)
 	return -1;
 }
 
-/* ------------------------------------------------------------------ */
-/* getdate_r                                                          */
-/* ------------------------------------------------------------------ */
 
 /*
  * Parse STRING with the first matching line of $DATEMSK.  This uses musl's
@@ -615,9 +600,6 @@ G2M_EXPORT int getdate_r(const char *string, struct tm *resbufp)
 	return ret;
 }
 
-/* ------------------------------------------------------------------ */
-/* Linux syscall wrappers                                             */
-/* ------------------------------------------------------------------ */
 
 G2M_EXPORT int getcpu(unsigned int *cpu, unsigned int *node)
 {
@@ -908,9 +890,6 @@ G2M_EXPORT int fspick(int dfd, const char *path, unsigned int flags)
 #endif
 }
 
-/* ------------------------------------------------------------------ */
-/* Wide and UTF-8 string helpers                                      */
-/* ------------------------------------------------------------------ */
 
 G2M_EXPORT wchar_t *wcschrnul(const wchar_t *s, wchar_t wc)
 {
@@ -1148,9 +1127,6 @@ G2M_EXPORT size_t c8rtomb(char *s, unsigned char c8, mbstate_t *ps)
 	return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* Miscellaneous                                                      */
-/* ------------------------------------------------------------------ */
 
 G2M_EXPORT int glob_pattern_p(const char *pattern, int quote)
 {

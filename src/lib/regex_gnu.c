@@ -267,7 +267,7 @@ static size_t g2m_skip_bracket(const char *p, size_t len, size_t i,
 			       !(p[j] == kind && p[j + 1] == ']'))
 				j++;
 			if (j + 1 < len)
-				j++;	/* now at ']' */
+				j++;
 			first = 0;
 			continue;
 		}

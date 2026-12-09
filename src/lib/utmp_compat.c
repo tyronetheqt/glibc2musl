@@ -112,10 +112,6 @@ _Static_assert(offsetof(struct g2m_utmp, ut_addr_v6) == 348, "ut_addr_v6 offset"
 _Static_assert(offsetof(struct g2m_utmp, __glibc_reserved) == 364, "reserved offset");
 _Static_assert(offsetof(struct g2m_utmpx, ut_tv) == 340, "utmpx ut_tv offset");
 
-/* ------------------------------------------------------------------ */
-/* File-backed iteration                                              */
-/* ------------------------------------------------------------------ */
-
 static pthread_mutex_t g2m_utmp_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g2m_utmp_stream;
 static int g2m_utmp_writable;
@@ -201,10 +197,6 @@ static void g2m_copy_field(char *dst, const char *src, size_t size)
 	memcpy(dst, src, len);
 	memset(dst + len, 0, size - len);
 }
-
-/* ------------------------------------------------------------------ */
-/* Classic utmp API                                                   */
-/* ------------------------------------------------------------------ */
 
 G2M_EXPORT void setutent(void)
 {
@@ -370,10 +362,6 @@ G2M_EXPORT int utmpname(const char *file)
 	return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* Reentrant variants                                                 */
-/* ------------------------------------------------------------------ */
-
 G2M_EXPORT int getutent_r(struct g2m_utmp *buffer, struct g2m_utmp **result)
 {
 	struct g2m_utmp *entry;
@@ -431,10 +419,6 @@ G2M_EXPORT int getutline_r(const struct g2m_utmp *line,
 	return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* utmp/utmpx conversion                                              */
-/* ------------------------------------------------------------------ */
-
 G2M_EXPORT void getutmp(const struct g2m_utmpx *utmpx, struct g2m_utmp *utmp)
 {
 	if (utmpx == NULL || utmp == NULL)
@@ -472,10 +456,6 @@ G2M_EXPORT void getutmpx(const struct g2m_utmp *utmp, struct g2m_utmpx *utmpx)
 	utmpx->ut_tv.tv_usec = utmp->ut_tv.tv_usec;
 	memcpy(utmpx->ut_addr_v6, utmp->ut_addr_v6, sizeof utmpx->ut_addr_v6);
 }
-
-/* ------------------------------------------------------------------ */
-/* wtmp helpers                                                       */
-/* ------------------------------------------------------------------ */
 
 G2M_EXPORT void updwtmp(const char *file, const struct g2m_utmp *utmp)
 {

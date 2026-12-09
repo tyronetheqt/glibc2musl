@@ -147,7 +147,6 @@ G2M_EXPORT int _dl_find_object(void *address, void *result)
 	return ctx.found ? 0 : -1;
 }
 
-/* ---- dlinfo ---------------------------------------------------------- */
 
 struct g2m_object {
 	uintptr_t base;

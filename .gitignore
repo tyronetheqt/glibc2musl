@@ -10,3 +10,6 @@
 # Local helpers.
 /scripts/yapfast-desktop
 /scripts/mullvad-daemon-glibc.openrc
+
+# Archived originals.
+_archive/

@@ -105,7 +105,6 @@ int main(void)
 		CHECK(pthread_cond_destroy(&mc) == 0);
 	}
 
-	/* Invalid nanosecond field still fails. */
 	pthread_mutex_lock(&m);
 	deadline_in(&ts, CLOCK_MONOTONIC, 50);
 	ts.tv_nsec = 2000000000L;

@@ -48,9 +48,6 @@
 #include <strings.h>
 #include <wchar.h>
 
-/* ------------------------------------------------------------------ */
-/* gconv ABI (glibc 2.41 <gconv.h>)                                    */
-/* ------------------------------------------------------------------ */
 
 enum {
 	G2M_GCONV_OK = 0,
@@ -155,9 +152,6 @@ _Static_assert(offsetof(struct g2m_gconv_spec, translit) == 16,
 _Static_assert(offsetof(struct g2m_gconv_spec, ignore) == 17,
 	       "glibc gconv_spec.ignore offset changed");
 
-/* ------------------------------------------------------------------ */
-/* iconvctl                                                            */
-/* ------------------------------------------------------------------ */
 
 /* GNU libiconv's <iconv.h> numbers iconvctl() requests contiguously.  In
  * libiconv 1.19 they run from 0 through 14:
@@ -212,9 +206,6 @@ G2M_EXPORT int iconvctl(iconv_t cd, int request, void *argument)
 	return -1;
 }
 
-/* ------------------------------------------------------------------ */
-/* gconv charset specifications                                        */
-/* ------------------------------------------------------------------ */
 
 struct g2m_parsed_code {
 	char *code;
@@ -367,9 +358,6 @@ G2M_EXPORT void __gconv_destroy_spec(struct g2m_gconv_spec *spec)
 	spec->tocode = NULL;
 }
 
-/* ------------------------------------------------------------------ */
-/* gconv database getters                                              */
-/* ------------------------------------------------------------------ */
 
 /* musl has no gconv module cache, module database or alias database.  The
  * glibc getters return the internal pointers; NULL is the honest answer
@@ -389,9 +377,6 @@ G2M_EXPORT void *__gconv_get_alias_db(void)
 	return NULL;
 }
 
-/* ------------------------------------------------------------------ */
-/* gconv transliteration                                               */
-/* ------------------------------------------------------------------ */
 
 /*
  * glibc 2.41: int __gconv_transliterate (struct __gconv_step *step,
@@ -427,9 +412,6 @@ G2M_EXPORT int __gconv_transliterate(struct g2m_gconv_step *step,
 	return G2M_GCONV_ILLEGAL_INPUT;
 }
 
-/* ------------------------------------------------------------------ */
-/* gconv open                                                          */
-/* ------------------------------------------------------------------ */
 
 /*
  * glibc 2.41: int __gconv_open (struct gconv_spec *conv_spec,

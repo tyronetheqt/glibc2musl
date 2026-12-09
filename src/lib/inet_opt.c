@@ -41,9 +41,7 @@ extern int setsourcefilter(int s, uint32_t interface_addr,
 			   uint32_t fmode, uint32_t numsrc,
 			   const struct sockaddr_storage *slist);
 
-/* ---- RFC 3542: Hop-by-Hop and Destination Options -------------------- */
 
-/* Align an offset up to a multiple of align. */
 static int opt_align(int offset, int align)
 {
 	return ((offset + align - 1) / align) * align;
@@ -195,7 +193,6 @@ G2M_EXPORT int inet6_opt_set_val(void *databuf, int offset, void *val,
 	return offset + (int) vallen;
 }
 
-/* ---- RFC 2292: obsolete option API ---------------------------------- */
 
 /* cmsg_len is socklen_t in musl's struct cmsghdr but size_t in glibc's; both
  * occupy the same (pointer-sized) slot, so access the whole slot through
@@ -364,7 +361,6 @@ G2M_EXPORT int inet6_option_find(const struct cmsghdr *cmsg, uint8_t **tptrp,
 	return -1;
 }
 
-/* ---- RFC 3542: Routing header --------------------------------------- */
 
 G2M_EXPORT socklen_t inet6_rth_space(int type, int segments)
 {
@@ -454,7 +450,6 @@ G2M_EXPORT int inet6_rth_reverse(const void *in, void *out)
 	return 0;
 }
 
-/* ---- NSAP address conversion ---------------------------------------- */
 
 G2M_EXPORT unsigned int inet_nsap_addr(const char *cp, unsigned char *buf,
 				      int len)
@@ -517,7 +512,6 @@ G2M_EXPORT char *inet_nsap_ntoa(int len, const unsigned char *cp, char *buf)
 	return buf;
 }
 
-/* ---- Reserved privileged ports -------------------------------------- */
 
 #define G2M_RESVPORT_LOW  512
 #define G2M_RESVPORT_HIGH 1023
@@ -619,7 +613,6 @@ G2M_EXPORT int rresvport_af(int *alport, sa_family_t af)
 	return -1;
 }
 
-/* ---- Multicast source filters --------------------------------------- */
 
 G2M_EXPORT int getipv4sourcefilter(int s, struct in_addr interface_addr,
 				  struct in_addr group, uint32_t *fmode,

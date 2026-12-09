@@ -1,0 +1,877 @@
+/*
+ * fnmatch_compat.c -- glibc's FNM_EXTMATCH on top of musl's fnmatch().
+ *
+ * musl has no ksh-style extglob matching.  This interposes fnmatch():
+ * calls without FNM_EXTMATCH, and patterns without a complete extglob
+ * group, are forwarded to musl's fnmatch() unchanged.  Otherwise the
+ * pattern is parsed into a token tree (literal runs and groups) and
+ * matched with bounded backtracking; literal runs, including their
+ * wildcards, bracket expressions and escapes, are still matched by musl
+ * on the corresponding substring, so ordinary glob semantics come from
+ * musl and only the group structure is implemented here.
+ *
+ * FNM_EXTMATCH is stripped before a pattern is handed to musl (musl
+ * would ignore it).  FNM_CASEFOLD is forwarded: musl supports it
+ * (ASCII/C-locale folding, as glibc does in the C locale), including
+ * inside extglob alternatives.
+ *
+ * FNM_PERIOD: glibc only protects a leading '.' at the start of the whole
+ * match or, with FNM_PATHNAME, at the start of a path component.  When a
+ * literal run starts in the middle of a component, musl would treat the
+ * run's first character as a component start, so such a run is matched
+ * with a harmless non-'.' sentinel prepended to both pattern and string.
+ * Without FNM_PATHNAME, FNM_PERIOD is cleared for runs after the first
+ * character of the match, mirroring glibc's extmatch code.
+ *
+ * Parsing and matching are bounded so hostile patterns cannot exhaust
+ * the stack or run for unbounded time: G2M_FN_MAX_DEPTH nested groups,
+ * capped matching recursion, and a per-call step budget with memoisation
+ * of (token, string offset, limit) states.  Exceeding the budget reports
+ * FNM_NOMATCH.
+ *
+ * Known differences from glibc 2.41, all deliberate:
+ *   - glibc's extglob parser ignores backslashes while splitting a group
+ *     into alternatives, so "@(a\|b)" is two alternatives in glibc.
+ *     This implementation treats a backslash as quoting the next
+ *     character (unless FNM_NOESCAPE), the documented glob meaning.
+ *   - A trailing backslash in a literal run is musl's literal backslash;
+ *     glibc's matcher treats it as a failed match.  That difference
+ *     already exists for plain fnmatch without FNM_EXTMATCH.
+ *   - FNM_LEADING_DIR is honoured at the end of the whole pattern, not at
+ *     the end of an individual extglob alternative.
+ */
+#include "g2m.h"
+
+#include <dlfcn.h>
+#include <fnmatch.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* glibc's FNM_EXTMATCH; musl's <fnmatch.h> does not define it. */
+#define G2M_FNM_EXTMATCH	(1 << 5)
+
+/* Resource bounds; see the header comment. */
+#define G2M_FN_MAX_DEPTH	64
+#define G2M_FN_MAX_STEPS	(1u << 20)
+#define G2M_FN_MAX_CALL_DEPTH	4096
+#define G2M_FN_MEMO_INIT	1024
+#define G2M_FN_MEMO_MAX		(1u << 18)
+
+#define G2M_FN_NONE	((size_t)-1)
+
+typedef int (*g2m_fnmatch_fn)(const char *, const char *, int);
+
+static void *g2m_fnmatch_sym;
+
+static int g2m_musl_fnmatch(const char *pattern, const char *string, int flags)
+{
+	union {
+		void *obj;
+		g2m_fnmatch_fn fn;
+	} u;
+
+	u.obj = __atomic_load_n(&g2m_fnmatch_sym, __ATOMIC_ACQUIRE);
+	if (!u.obj) {
+		u.obj = dlsym(RTLD_NEXT, "fnmatch");
+		if (u.obj)
+			__atomic_store_n(&g2m_fnmatch_sym, u.obj,
+					 __ATOMIC_RELEASE);
+	}
+	if (!u.obj)
+		return FNM_NOMATCH;
+	return u.fn(pattern, string, flags);
+}
+
+enum g2m_fn_kind {
+	G2M_FN_LITERAL,
+	G2M_FN_GROUP
+};
+
+struct g2m_fn_node {
+	unsigned char kind;
+	unsigned char op;	/* group operator */
+	unsigned char leading;	/* sequence is the whole pattern */
+	size_t next;		/* next node in the sequence, or NONE */
+	char *lit;		/* literal run (NUL-terminated, owned) */
+	size_t alt_first;	/* group alternatives in comp->alts */
+	size_t alt_count;
+};
+
+struct g2m_fn_comp {
+	struct g2m_fn_node *nodes;
+	size_t nnodes, capnodes;
+	size_t *alts;		/* alternative sequence ids */
+	size_t nalts, capalts;
+	size_t *seqs;		/* sequence id -> first node id */
+	size_t nseqs, capseqs;
+	const char *pat;	/* pattern the pair table indexes into */
+	struct g2m_fn_pair *pairs; /* opener/closer offsets, by opener */
+	size_t npairs, cappairs;
+	int oom;
+};
+
+static int g2m_fn_grow(void **ptr, size_t *cap, size_t need, size_t size)
+{
+	size_t ncap = *cap ? *cap : 8;
+	void *np;
+
+	while (ncap < need) {
+		if (ncap > ((size_t)-1) / 2)
+			return -1;
+		ncap *= 2;
+	}
+	np = realloc(*ptr, ncap * size);
+	if (!np)
+		return -1;
+	*ptr = np;
+	*cap = ncap;
+	return 0;
+}
+
+static size_t g2m_fn_new_node(struct g2m_fn_comp *c)
+{
+	struct g2m_fn_node *n;
+
+	if (c->nnodes == c->capnodes &&
+	    g2m_fn_grow((void **)&c->nodes, &c->capnodes, c->nnodes + 1,
+			sizeof(*c->nodes)))
+		return G2M_FN_NONE;
+	n = &c->nodes[c->nnodes];
+	memset(n, 0, sizeof(*n));
+	n->next = G2M_FN_NONE;
+	return c->nnodes++;
+}
+
+static size_t g2m_fn_new_seq(struct g2m_fn_comp *c, size_t first)
+{
+	if (c->nseqs == c->capseqs &&
+	    g2m_fn_grow((void **)&c->seqs, &c->capseqs, c->nseqs + 1,
+			sizeof(*c->seqs)))
+		return G2M_FN_NONE;
+	c->seqs[c->nseqs] = first;
+	return c->nseqs++;
+}
+
+static int g2m_fn_add_alt(struct g2m_fn_comp *c, size_t seq)
+{
+	if (c->nalts == c->capalts &&
+	    g2m_fn_grow((void **)&c->alts, &c->capalts, c->nalts + 1,
+			sizeof(*c->alts)))
+		return -1;
+	c->alts[c->nalts++] = seq;
+	return 0;
+}
+
+static void g2m_fn_link(struct g2m_fn_comp *c, size_t *first, size_t *tail,
+			size_t nid)
+{
+	if (*tail == G2M_FN_NONE)
+		*first = nid;
+	else
+		c->nodes[*tail].next = nid;
+	*tail = nid;
+}
+
+/*
+ * End of the bracket expression at P (which points at '['), or NULL when
+ * it is unterminated and therefore literal.  This mirrors the bracket
+ * scanner in musl's fnmatch(), so the extglob parser and the delegated
+ * matcher agree about where a bracket ends.
+ */
+static const char *g2m_fn_bracket_end(const char *p, const char *end)
+{
+	const char *q = p + 1;
+
+	if (q < end && (*q == '^' || *q == '!'))
+		q++;
+	if (q < end && *q == ']')
+		q++;
+	while (q < end && *q != ']') {
+		if (q[0] == '[' && q + 1 < end
+		    && (q[1] == ':' || q[1] == '.' || q[1] == '=')) {
+			char kind = q[1];
+
+			q += 2;
+			if (q < end)
+				q++;
+			while (q < end && (q[-1] != kind || *q != ']'))
+				q++;
+			if (q == end)
+				return NULL;
+		}
+		q++;
+	}
+	if (q == end)
+		return NULL;
+	return q + 1;
+}
+
+/* An extglob opener: one of ?*+@! immediately followed by '('. */
+static int g2m_fn_is_opener(const char *p, const char *end)
+{
+	if (p + 1 >= end || p[1] != '(')
+		return 0;
+	switch (*p) {
+	case '?':
+	case '*':
+	case '+':
+	case '@':
+	case '!':
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * Matching ')' for every extglob opener, computed in one stack pass over
+ * the pattern.  Brackets and escapes are skipped exactly as the matcher
+ * does.  Recording all pairs up front keeps parsing linear even for
+ * hostile patterns full of unclosed "?(".
+ */
+struct g2m_fn_pair {
+	size_t open, close;
+};
+
+static int g2m_fn_pair_cmp(const void *a, const void *b)
+{
+	const struct g2m_fn_pair *pa = a;
+	const struct g2m_fn_pair *pb = b;
+
+	if (pa->open < pb->open)
+		return -1;
+	if (pa->open > pb->open)
+		return 1;
+	return 0;
+}
+
+static int g2m_fn_build_pairs(struct g2m_fn_comp *c, const char *pat,
+			      size_t len, int flags)
+{
+	size_t *stack = NULL;
+	size_t nstack = 0, capstack = 0;
+	size_t q = 0;
+	int rc = -1;
+
+	c->pat = pat;
+	while (q < len) {
+		if (!(flags & FNM_NOESCAPE) && pat[q] == '\\' && q + 1 < len) {
+			q += 2;
+			continue;
+		}
+		if (pat[q] == '[') {
+			const char *b = g2m_fn_bracket_end(pat + q, pat + len);
+
+			q = b ? (size_t)(b - pat) : q + 1;
+			continue;
+		}
+		if (g2m_fn_is_opener(pat + q, pat + len)) {
+			if (nstack == capstack
+			    && g2m_fn_grow((void **)&stack, &capstack,
+					   nstack + 1, sizeof(*stack)))
+				goto out;
+			stack[nstack++] = q;
+			q += 2;
+			continue;
+		}
+		if (pat[q] == ')' && nstack) {
+			struct g2m_fn_pair *pr;
+
+			if (c->npairs == c->cappairs
+			    && g2m_fn_grow((void **)&c->pairs, &c->cappairs,
+					   c->npairs + 1, sizeof(*c->pairs)))
+				goto out;
+			pr = &c->pairs[c->npairs++];
+			pr->open = stack[--nstack];
+			pr->close = q;
+		}
+		q++;
+	}
+	qsort(c->pairs, c->npairs, sizeof(*c->pairs), g2m_fn_pair_cmp);
+	rc = 0;
+out:
+	free(stack);
+	return rc;
+}
+
+static const char *g2m_fn_group_close(const struct g2m_fn_comp *c,
+				     const char *p)
+{
+	size_t key = (size_t)(p - c->pat);
+	size_t lo = 0, hi = c->npairs;
+
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+
+		if (c->pairs[mid].open < key)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo < c->npairs && c->pairs[lo].open == key)
+		return c->pat + c->pairs[lo].close;
+	return NULL;
+}
+
+static size_t g2m_fn_parse_seq(struct g2m_fn_comp *c, const char *p,
+			      const char *end, int flags, unsigned depth);
+
+static size_t g2m_fn_parse_group(struct g2m_fn_comp *c, char op,
+				const char *p, const char *close,
+				int flags, unsigned depth)
+{
+	size_t *mine = NULL;
+	size_t nmine = 0, capmine = 0;
+	size_t alt_first, alt_count;
+	size_t nid, i;
+	const char *seg = p;
+
+	for (;;) {
+		const char *q = seg;
+		const char *stop = close;
+		unsigned nest = 0;
+
+		/* Find the next '|' at this group's own level. */
+		while (q < close) {
+			if (!(flags & FNM_NOESCAPE) && *q == '\\'
+			    && q + 1 < close) {
+				q += 2;
+				continue;
+			}
+			if (*q == '[') {
+				const char *b = g2m_fn_bracket_end(q, close);
+
+				if (b) {
+					q = b;
+					continue;
+				}
+				q++;
+				continue;
+			}
+			if (g2m_fn_is_opener(q, close)) {
+				nest++;
+				q += 2;
+				continue;
+			}
+			if (*q == ')') {
+				if (nest)
+					nest--;
+				q++;
+				continue;
+			}
+			if (*q == '|' && nest == 0) {
+				stop = q;
+				break;
+			}
+			q++;
+		}
+
+		{
+			size_t seq = g2m_fn_parse_seq(c, seg, stop, flags,
+						     depth + 1);
+
+			if (seq == G2M_FN_NONE)
+				goto oom;
+			/* Alternatives of nested groups were appended in
+			 * between, so keep ours aside until all segments
+			 * have been parsed. */
+			if (nmine == capmine &&
+			    g2m_fn_grow((void **)&mine, &capmine, nmine + 1,
+					sizeof(*mine)))
+				goto oom;
+			mine[nmine++] = seq;
+		}
+		if (stop == close)
+			break;
+		seg = stop + 1;
+	}
+
+	alt_first = c->nalts;
+	alt_count = nmine;
+	for (i = 0; i < nmine; i++)
+		if (g2m_fn_add_alt(c, mine[i]))
+			goto oom;
+	free(mine);
+	mine = NULL;
+
+	nid = g2m_fn_new_node(c);
+	if (nid == G2M_FN_NONE)
+		goto oom;
+	c->nodes[nid].kind = G2M_FN_GROUP;
+	c->nodes[nid].op = (unsigned char)op;
+	c->nodes[nid].alt_first = alt_first;
+	c->nodes[nid].alt_count = alt_count;
+	c->nodes[nid].leading = depth == 0;
+	return nid;
+
+oom:
+	free(mine);
+	c->oom = 1;
+	return G2M_FN_NONE;
+}
+
+static size_t g2m_fn_parse_seq(struct g2m_fn_comp *c, const char *p,
+			      const char *end, int flags, unsigned depth)
+{
+	size_t first = G2M_FN_NONE, tail = G2M_FN_NONE;
+	const char *lit = p;
+
+	while (p < end) {
+		if (!(flags & FNM_NOESCAPE) && *p == '\\' && p + 1 < end) {
+			p += 2;
+			continue;
+		}
+		if (*p == '[') {
+			const char *b = g2m_fn_bracket_end(p, end);
+
+			p = b ? b : p + 1;
+			continue;
+		}
+		if (g2m_fn_is_opener(p, end)) {
+			const char *close = NULL;
+
+			if (depth < G2M_FN_MAX_DEPTH)
+				close = g2m_fn_group_close(c, p);
+			if (close) {
+				size_t nid;
+
+				if (p > lit) {
+					nid = g2m_fn_new_node(c);
+					if (nid == G2M_FN_NONE)
+						goto oom;
+					c->nodes[nid].kind = G2M_FN_LITERAL;
+					c->nodes[nid].lit = strndup(lit,
+						(size_t)(p - lit));
+					if (!c->nodes[nid].lit)
+						goto oom;
+					c->nodes[nid].leading = depth == 0;
+					g2m_fn_link(c, &first, &tail, nid);
+				}
+				nid = g2m_fn_parse_group(c, *p, p + 2, close,
+							flags, depth);
+				if (nid == G2M_FN_NONE)
+					goto oom;
+				g2m_fn_link(c, &first, &tail, nid);
+				p = close + 1;
+				lit = p;
+				continue;
+			}
+			/* Unclosed group: the operator is an ordinary char. */
+			p++;
+			continue;
+		}
+		p++;
+	}
+
+	if (p > lit) {
+		size_t nid = g2m_fn_new_node(c);
+
+		if (nid == G2M_FN_NONE)
+			goto oom;
+		c->nodes[nid].kind = G2M_FN_LITERAL;
+		c->nodes[nid].lit = strndup(lit, (size_t)(p - lit));
+		if (!c->nodes[nid].lit)
+			goto oom;
+		c->nodes[nid].leading = depth == 0;
+		g2m_fn_link(c, &first, &tail, nid);
+	}
+
+	return g2m_fn_new_seq(c, first);
+
+oom:
+	c->oom = 1;
+	return G2M_FN_NONE;
+}
+
+static void g2m_fn_free(struct g2m_fn_comp *c)
+{
+	size_t i;
+
+	for (i = 0; i < c->nnodes; i++)
+		free(c->nodes[i].lit);
+	free(c->nodes);
+	free(c->alts);
+	free(c->seqs);
+	free(c->pairs);
+	memset(c, 0, sizeof(*c));
+}
+
+struct g2m_fn_memo {
+	size_t node, pos, end;
+	unsigned char value;
+	unsigned char used;
+};
+
+struct g2m_fn_match {
+	const struct g2m_fn_comp *comp;
+	const char *str;
+	size_t len;
+	int flags;
+	struct g2m_fn_memo *memo;
+	size_t memo_cap, memo_n;
+	unsigned long steps;
+	unsigned depth;
+	int exhausted;
+};
+
+static uint64_t g2m_fn_hash(size_t node, size_t pos, size_t end)
+{
+	uint64_t h = (uint64_t)node * UINT64_C(0x9e3779b97f4a7c15);
+
+	h ^= (uint64_t)pos * UINT64_C(0xc2b2ae3d27d4eb4f);
+	h ^= (uint64_t)end * UINT64_C(0x165667b19e3779f9);
+	h ^= h >> 29;
+	h *= UINT64_C(0xbf58476d1ce4e5b9);
+	h ^= h >> 32;
+	return h;
+}
+
+static int g2m_fn_memo_get(struct g2m_fn_match *m, size_t node, size_t pos,
+			   size_t end, int *value)
+{
+	size_t mask, i;
+
+	if (m->memo_cap == 0)
+		return 0;
+	mask = m->memo_cap - 1;
+	i = (size_t)g2m_fn_hash(node, pos, end) & mask;
+	for (;;) {
+		struct g2m_fn_memo *e = &m->memo[i];
+
+		if (!e->used)
+			return 0;
+		if (e->node == node && e->pos == pos && e->end == end) {
+			*value = e->value;
+			return 1;
+		}
+		i = (i + 1) & mask;
+	}
+}
+
+static void g2m_fn_memo_insert(struct g2m_fn_match *m,
+			       const struct g2m_fn_memo *entry)
+{
+	size_t mask = m->memo_cap - 1;
+	size_t i = (size_t)g2m_fn_hash(entry->node, entry->pos, entry->end)
+		   & mask;
+
+	while (m->memo[i].used)
+		i = (i + 1) & mask;
+	m->memo[i] = *entry;
+	m->memo[i].used = 1;
+	m->memo_n++;
+}
+
+static void g2m_fn_memo_grow(struct g2m_fn_match *m)
+{
+	struct g2m_fn_memo *old = m->memo;
+	size_t oldcap = m->memo_cap;
+	size_t ncap = oldcap ? oldcap * 4 : G2M_FN_MEMO_INIT;
+	size_t i;
+
+	if (ncap > G2M_FN_MEMO_MAX)
+		ncap = G2M_FN_MEMO_MAX;
+	if (ncap <= oldcap)
+		return;
+	m->memo = calloc(ncap, sizeof(*m->memo));
+	if (!m->memo) {
+		m->memo = old;
+		return;
+	}
+	m->memo_cap = ncap;
+	m->memo_n = 0;
+	for (i = 0; i < oldcap; i++)
+		if (old[i].used)
+			g2m_fn_memo_insert(m, &old[i]);
+	free(old);
+}
+
+static void g2m_fn_memo_put(struct g2m_fn_match *m, size_t node, size_t pos,
+			    size_t end, int value)
+{
+	struct g2m_fn_memo entry;
+
+	if (m->memo_cap == 0 || (m->memo_n + 1) * 4 > m->memo_cap * 3)
+		g2m_fn_memo_grow(m);
+	if (m->memo_cap == 0 || (m->memo_n + 1) * 4 > m->memo_cap * 3)
+		return;		/* table full: correctness, not speed */
+	entry.node = node;
+	entry.pos = pos;
+	entry.end = end;
+	entry.value = (unsigned char)(value != 0);
+	entry.used = 0;
+	g2m_fn_memo_insert(m, &entry);
+}
+
+static int g2m_fn_tick(struct g2m_fn_match *m)
+{
+	if (++m->steps > G2M_FN_MAX_STEPS) {
+		m->exhausted = 1;
+		return 0;
+	}
+	return 1;
+}
+
+static int g2m_fn_match_node(struct g2m_fn_match *m, size_t nid, size_t pos,
+			    size_t end);
+
+static int g2m_fn_match_seq(struct g2m_fn_match *m, size_t seq, size_t pos,
+			   size_t end)
+{
+	size_t first = m->comp->seqs[seq];
+
+	if (first == G2M_FN_NONE)
+		return pos == end;
+	return g2m_fn_match_node(m, first, pos, end);
+}
+
+/*
+ * Match the continuation of NODE's sequence at POS.  At the end of the
+ * whole pattern FNM_LEADING_DIR accepts a trailing "/...".
+ */
+static int g2m_fn_rest(struct g2m_fn_match *m, const struct g2m_fn_node *node,
+		       size_t pos, size_t end)
+{
+	if (node->next != G2M_FN_NONE)
+		return g2m_fn_match_node(m, node->next, pos, end);
+	if (pos == end)
+		return 1;
+	return node->leading && (m->flags & FNM_LEADING_DIR)
+	       && pos < end && m->str[pos] == '/';
+}
+
+/*
+ * Match one literal run against [POS, END).  The run is tried against
+ * every prefix, and the rest of the sequence decides how much it must
+ * consume.
+ */
+static int g2m_fn_match_lit(struct g2m_fn_match *m,
+			    const struct g2m_fn_node *node, size_t pos,
+			    size_t end)
+{
+	int f = m->flags & (FNM_PATHNAME | FNM_NOESCAPE | FNM_CASEFOLD);
+	int sentinel = 0;
+	size_t plen = strlen(node->lit);
+	size_t span = end - pos;
+	size_t off = 0;
+	char *pat = node->lit;
+	char *buf;
+	size_t k;
+	int rc = 0;
+
+	if (m->flags & FNM_PERIOD) {
+		if (pos == 0)
+			f |= FNM_PERIOD;
+		else if ((m->flags & FNM_PATHNAME) && m->str[pos - 1] == '/')
+			f |= FNM_PERIOD;
+		else if (m->flags & FNM_PATHNAME)
+			sentinel = 1;	/* first component is not leading */
+	}
+
+	if (sentinel) {
+		pat = malloc(plen + 2);
+		if (!pat)
+			return 0;
+		pat[0] = 'x';
+		memcpy(pat + 1, node->lit, plen + 1);
+		off = 1;
+	}
+
+	buf = malloc(span + 1 + off);
+	if (!buf) {
+		if (sentinel)
+			free(pat);
+		return 0;
+	}
+	if (off)
+		buf[0] = 'x';
+	memcpy(buf + off, m->str + pos, span);
+
+	for (k = 0; k <= span; k++) {
+		if (node->next == G2M_FN_NONE && k != span
+		    && !(node->leading && (m->flags & FNM_LEADING_DIR)
+			 && m->str[pos + k] == '/'))
+			continue;
+		if (!g2m_fn_rest(m, node, pos + k, end))
+			continue;
+		buf[off + k] = '\0';
+		rc = g2m_musl_fnmatch(pat, buf, f) == 0;
+		buf[off + k] = m->str[pos + k];
+		if (rc)
+			break;
+	}
+
+	free(buf);
+	if (sentinel)
+		free(pat);
+	return rc;
+}
+
+/*
+ * Match a repetition group.  REACH[r] records that the group can consume
+ * exactly [POS, POS+r); repetitions are then a closure over the
+ * alternatives, so an alternative that matches the empty string cannot
+ * loop forever.
+ */
+static int g2m_fn_match_repeat(struct g2m_fn_match *m,
+			       const struct g2m_fn_node *node, size_t pos,
+			       size_t end)
+{
+	size_t span = end - pos;
+	unsigned char *reach = calloc(span + 1, 1);
+	size_t r, e, i;
+	int rc = 0;
+
+	if (!reach) {
+		m->exhausted = 1;
+		return 0;
+	}
+	if (node->op == '*') {
+		reach[0] = 1;
+	} else {
+		for (i = 0; i < node->alt_count; i++) {
+			size_t seq = m->comp->alts[node->alt_first + i];
+
+			for (e = 0; e <= span; e++)
+				if (g2m_fn_match_seq(m, seq, pos, pos + e))
+					reach[e] = 1;
+			if (m->exhausted)
+				break;
+		}
+	}
+	for (r = 0; r <= span; r++) {
+		if (!reach[r])
+			continue;
+		for (i = 0; i < node->alt_count; i++) {
+			size_t seq = m->comp->alts[node->alt_first + i];
+
+			for (e = r; e <= span; e++)
+				if (!reach[e]
+				    && g2m_fn_match_seq(m, seq, pos + r,
+							pos + e))
+					reach[e] = 1;
+			if (m->exhausted)
+				break;
+		}
+		if (m->exhausted)
+			break;
+	}
+	for (r = 0; r <= span; r++)
+		if (reach[r] && g2m_fn_rest(m, node, pos + r, end)) {
+			rc = 1;
+			break;
+		}
+	free(reach);
+	return rc;
+}
+
+static int g2m_fn_match_group(struct g2m_fn_match *m,
+			      const struct g2m_fn_node *node, size_t pos,
+			      size_t end)
+{
+	size_t i, k;
+
+	switch (node->op) {
+	case '?':
+		if (g2m_fn_rest(m, node, pos, end))
+			return 1;
+		/* FALLTHROUGH */
+	case '@':
+		for (i = 0; i < node->alt_count; i++) {
+			size_t seq = m->comp->alts[node->alt_first + i];
+
+			for (k = pos; k <= end; k++)
+				if (g2m_fn_match_seq(m, seq, pos, k)
+				    && g2m_fn_rest(m, node, k, end))
+					return 1;
+		}
+		return 0;
+	case '!':
+		for (k = pos; k <= end; k++) {
+			int blocked = 0;
+
+			for (i = 0; i < node->alt_count; i++)
+				if (g2m_fn_match_seq(m,
+					m->comp->alts[node->alt_first + i],
+					pos, k)) {
+					blocked = 1;
+					break;
+				}
+			if (!blocked && g2m_fn_rest(m, node, k, end))
+				return 1;
+		}
+		return 0;
+	case '*':
+	case '+':
+		return g2m_fn_match_repeat(m, node, pos, end);
+	}
+	return 0;
+}
+
+static int g2m_fn_match_node(struct g2m_fn_match *m, size_t nid, size_t pos,
+			    size_t end)
+{
+	const struct g2m_fn_node *node;
+	int value;
+
+	if (pos > end || end > m->len)
+		return 0;
+	if (m->depth >= G2M_FN_MAX_CALL_DEPTH || !g2m_fn_tick(m)) {
+		m->exhausted = 1;
+		return 0;
+	}
+	if (g2m_fn_memo_get(m, nid, pos, end, &value))
+		return value;
+
+	m->depth++;
+	node = &m->comp->nodes[nid];
+	if (node->kind == G2M_FN_LITERAL)
+		value = g2m_fn_match_lit(m, node, pos, end);
+	else
+		value = g2m_fn_match_group(m, node, pos, end);
+	m->depth--;
+
+	g2m_fn_memo_put(m, nid, pos, end, value);
+	return value;
+}
+
+G2M_EXPORT int fnmatch(const char *pattern, const char *string, int flags)
+{
+	struct g2m_fn_comp comp;
+	struct g2m_fn_match match;
+	size_t top;
+	int rc;
+
+	size_t plen;
+
+	if (!(flags & G2M_FNM_EXTMATCH) || pattern == NULL || string == NULL)
+		return g2m_musl_fnmatch(pattern, string, flags);
+
+	plen = strlen(pattern);
+	memset(&comp, 0, sizeof(comp));
+	if (g2m_fn_build_pairs(&comp, pattern, plen, flags)) {
+		g2m_fn_free(&comp);
+		return FNM_NOMATCH;
+	}
+	if (comp.npairs == 0) {
+		/* No complete extglob group: ordinary fnmatch. */
+		g2m_fn_free(&comp);
+		return g2m_musl_fnmatch(pattern, string, flags);
+	}
+	top = g2m_fn_parse_seq(&comp, pattern, pattern + plen, flags, 0);
+	if (comp.oom || top == G2M_FN_NONE) {
+		g2m_fn_free(&comp);
+		return FNM_NOMATCH;
+	}
+
+	memset(&match, 0, sizeof(match));
+	match.comp = &comp;
+	match.str = string;
+	match.len = strlen(string);
+	match.flags = flags;
+	rc = g2m_fn_match_seq(&match, top, 0, match.len) ? 0 : FNM_NOMATCH;
+
+	free(match.memo);
+	g2m_fn_free(&comp);
+	return rc;
+}

@@ -20,7 +20,6 @@
 #include <wchar.h>
 #include <sys/random.h>
 
-/* ---- multibyte ------------------------------------------------------ */
 
 G2M_EXPORT size_t __mbrlen(const char *s, size_t n, mbstate_t *ps)
 {
@@ -28,7 +27,6 @@ G2M_EXPORT size_t __mbrlen(const char *s, size_t n, mbstate_t *ps)
 	return mbrlen(s, n, ps);
 }
 
-/* ---- locale-aware time formatting ----------------------------------- */
 
 G2M_EXPORT size_t __strftime_l(char *s, size_t maxsize, const char *format,
 			       const struct tm *tp, locale_t loc)
@@ -38,7 +36,6 @@ G2M_EXPORT size_t __strftime_l(char *s, size_t maxsize, const char *format,
 	return strftime_l(s, maxsize, format, tp, loc);
 }
 
-/* ---- arc4random ----------------------------------------------------- */
 
 static void entropy_fatal(void)
 {

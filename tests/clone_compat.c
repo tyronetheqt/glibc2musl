@@ -73,7 +73,6 @@ static unsigned long get_fs(void)
 	return v;
 }
 
-/* ---- ordinary fork-like clone (!CLONE_VM) --------------------------- */
 
 struct fork_ctx {
 	int fd;
@@ -111,7 +110,6 @@ static void test_fork_clone(void)
 	munmap(st, STACK_SIZE);
 }
 
-/* ---- CLONE_VM | CLONE_VFORK ------------------------------------------ */
 
 static volatile int vfork_ran;
 
@@ -189,7 +187,6 @@ static void test_zygote_flags(void)
 	munmap(st, STACK_SIZE);
 }
 
-/* ---- parent/child tid pointers -------------------------------------- */
 
 struct tid_ctx {
 	volatile int *child_tid_ptr;
@@ -234,7 +231,6 @@ static void test_tid_pointers(void)
 	munmap(st, STACK_SIZE);
 }
 
-/* ---- argument validation -------------------------------------------- */
 
 static int dummy_child(void *arg)
 {

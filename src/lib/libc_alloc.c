@@ -157,7 +157,6 @@ __libc_scratch_buffer_grow (struct scratch_buffer *buffer)
 	void *new_ptr;
 	size_t new_length = buffer->length * 2;
 
-	/* Discard the old buffer.  */
 	scratch_buffer_free (buffer);
 
 	/* Check for overflow.  */

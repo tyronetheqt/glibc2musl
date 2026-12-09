@@ -279,7 +279,6 @@ static void test_stream_io(void)
 	CHECK(memcmp(buf, "abc", 3) == 0);
 	CHECK(getc(fp) == '|');
 
-	/* Block read. */
 	CHECK(fseek(fp, 0, SEEK_SET) == 0);
 	CHECK(_IO_sgetn(fp, buf, 5) == 5);
 	CHECK(memcmp(buf, "abc|4", 5) == 0);
@@ -296,7 +295,6 @@ static void test_stream_io(void)
 	CHECK(_IO_sungetc(fp) == 'a');
 	CHECK(getc(fp) == 'a');
 
-	/* Position save/restore. */
 	CHECK(fseek(fp, 5, SEEK_SET) == 0);
 	{
 		fpos_t pos;
@@ -309,7 +307,6 @@ static void test_stream_io(void)
 		CHECK(_IO_ftell(fp) == 5);
 	}
 
-	/* Buffered read. */
 	CHECK(fseek(fp, 0, SEEK_SET) == 0);
 	memset(buf, 0, sizeof buf);
 	CHECK(_IO_fread(buf, 1, 5, fp) == 5);
@@ -596,7 +593,6 @@ static void test_fdopen(void)
 	unlink(path);
 }
 
-/* Raw descriptor-style entry points on a fresh stream. */
 static void test_file_io(void)
 {
 	FILE *fp = open_tmp();
@@ -611,7 +607,6 @@ static void test_file_io(void)
 	CHECK(_IO_fclose(fp) == 0);
 }
 
-/* Buffered entry points and the peek/consume distinction. */
 static void test_file_buffered(void)
 {
 	FILE *fp = open_tmp();

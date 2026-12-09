@@ -157,7 +157,6 @@ static void check_append(void)
 			report("append", "b*", all[i]);
 	globfree(&g);
 
-	/* Same, with reserved offsets. */
 	memset(&g, 0, sizeof(g));
 	g.gl_offs = 2;
 	if (glob("a*", GLOB_DOOFFS, NULL, &g) != 0) {

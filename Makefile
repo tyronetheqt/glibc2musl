@@ -75,7 +75,8 @@ validate-toolchain:
 $(LOADER): $(LOADER_SRC) Makefile | validate-build validate-toolchain
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -static-pie -DG2M_LIBDIR='"$(LIBDIR)"' \
-		-DG2M_MUSL_LOADER='"$(MUSL_LOADER)"' $(LDFLAGS) -o $@ $<
+		-DG2M_MUSL_LOADER='"$(MUSL_LOADER)"' -Wl,--wrap=__libc_start_main \
+		$(LDFLAGS) -o $@ $<
 
 $(SHIM): $(SHIM_SRC) $(SHIM_ASM) $(wildcard include/*.h) Makefile | validate-build validate-toolchain
 	@mkdir -p $(dir $@)
@@ -242,7 +243,7 @@ install: all
 	install -m0644 -t "$(DESTDIR)$(PREFIX)/share/man/man1" \
 		docs/glibc2musl-run.1 docs/glibc2musl-setup.1
 	install -m0644 -t "$(DESTDIR)$(DOCDIR)" \
-		README.md LICENSE docs/DESIGN.md docs/RESEARCH-SYMBOLS.md
+		README.md LICENSE
 	@if [ -n '$(THIRD_PARTY_NOTICES)' ]; then \
 		for f in $(THIRD_PARTY_NOTICES); do \
 			install -m0644 "$$f" "$(DESTDIR)$(DOCDIR)/"; \

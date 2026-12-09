@@ -29,8 +29,6 @@ typedef double v2df __attribute__((vector_size(16)));
 
 /* Lane 0 is the lowest-addressed element, i.e. the low lane of xmm0. */
 
-/* ---- single precision: four floats per vector ----------------------- */
-
 MVEC_EXPORT v4sf _ZGVbN4v_expf(v4sf x)
 {
 	return (v4sf){ expf(x[0]), expf(x[1]), expf(x[2]), expf(x[3]) };
@@ -56,8 +54,6 @@ MVEC_EXPORT v4sf _ZGVbN4vv_powf(v4sf x, v4sf y)
 	return (v4sf){ powf(x[0], y[0]), powf(x[1], y[1]),
 		       powf(x[2], y[2]), powf(x[3], y[3]) };
 }
-
-/* ---- double precision: two doubles per vector ----------------------- */
 
 MVEC_EXPORT v2df _ZGVbN2v_exp(v2df x)
 {

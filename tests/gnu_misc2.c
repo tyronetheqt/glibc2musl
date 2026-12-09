@@ -84,9 +84,6 @@ static void check_ldouble(const char *what, long double got,
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* strto*_l                                                            */
-/* ------------------------------------------------------------------ */
 
 /* The glibc header redirects strtoll_l to __isoc23_strtoll_l; these
  * aliases reach the classic (non-C23) symbols. */
@@ -164,9 +161,6 @@ static void test_strto_l(void)
 	freelocale(loc);
 }
 
-/* ------------------------------------------------------------------ */
-/* gnu_dev_*                                                           */
-/* ------------------------------------------------------------------ */
 
 static void test_gnu_dev(void)
 {
@@ -199,9 +193,6 @@ static void test_gnu_dev(void)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* jnl / ynl                                                           */
-/* ------------------------------------------------------------------ */
 
 /*
  * glibc keeps jnl/ynl in libm, which the test link line does not include.
@@ -244,9 +235,6 @@ static void test_bessel(void)
 	check_true("ynl(2,-1) is NaN", isnan(ynl(2, -1.0L)) != 0);
 }
 
-/* ------------------------------------------------------------------ */
-/* floating-point classifiers                                          */
-/* ------------------------------------------------------------------ */
 
 static void test_classifiers(void)
 {
@@ -283,9 +271,6 @@ static void test_classifiers(void)
 	check_int("isinfl NaN", p_isinfl(lnan), 0);
 }
 
-/* ------------------------------------------------------------------ */
-/* profiling hook                                                      */
-/* ------------------------------------------------------------------ */
 
 static void test_profiling_hook(void)
 {
@@ -296,9 +281,6 @@ static void test_profiling_hook(void)
 	_dl_mcount_wrapper_check(NULL);
 }
 
-/* ------------------------------------------------------------------ */
-/* GNU error()                                                         */
-/* ------------------------------------------------------------------ */
 
 static int capture_stderr(FILE **tmp, int *saved)
 {
@@ -433,9 +415,6 @@ static void test_error(void)
 	error_one_per_line = 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* getprotobyname_r                                                    */
-/* ------------------------------------------------------------------ */
 
 struct proto_thread_arg {
 	int id;
@@ -515,9 +494,6 @@ static void test_getprotobyname_r(void)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* getprotobynumber_r / getprotoent_r                                  */
-/* ------------------------------------------------------------------ */
 
 static void test_getprotobynumber_r(void)
 {
@@ -588,9 +564,6 @@ static void test_getprotoent_r(void)
 	endprotoent();
 }
 
-/* ------------------------------------------------------------------ */
-/* reentrant database enumeration                                      */
-/* ------------------------------------------------------------------ */
 
 static void test_pwent_grent_r(void)
 {
@@ -754,9 +727,6 @@ static void test_hostent_r(void)
 	endhostent();
 }
 
-/* ------------------------------------------------------------------ */
-/* base64                                                              */
-/* ------------------------------------------------------------------ */
 
 /*
  * __b64_* are libresolv entry points on glibc, and the test link line has
@@ -812,15 +782,12 @@ static void test_base64(void)
 		  b64_pton(" Zm9v YmFy\n", raw, sizeof raw), 6);
 	check_true("b64 pton whitespace value",
 		   memcmp(raw, "foobar", 6) == 0);
-	/* Target size checks. */
 	check_int("b64 ntop short",
 		  b64_ntop((const unsigned char *)"abc", 3, out, 4), -1);
 	check_int("b64 ntop exact",
 		  b64_ntop((const unsigned char *)"abc", 3, out, 5), 4);
 	check_int("b64 pton short", b64_pton("Zm9vYmFy", raw, 5), -1);
-	/* Counting mode with a NULL target. */
 	check_int("b64 pton count", b64_pton("Zm9vYmFy", NULL, 0), 6);
-	/* Malformed input. */
 	check_int("b64 pton bad char", b64_pton("Zm9v!mFy", raw, sizeof raw),
 		  -1);
 	check_int("b64 pton incomplete", b64_pton("Zm9vY", raw, sizeof raw),
@@ -832,9 +799,6 @@ static void test_base64(void)
 		  -1);
 }
 
-/* ------------------------------------------------------------------ */
-/* innetgr                                                             */
-/* ------------------------------------------------------------------ */
 
 typedef int (*innetgr_file_fn)(const char *, const char *, const char *,
 			       const char *, const char *);
@@ -895,9 +859,6 @@ static void test_innetgr(void)
 	unlink(path);
 }
 
-/* ------------------------------------------------------------------ */
-/* _nl_msg_cat_cntr                                                    */
-/* ------------------------------------------------------------------ */
 
 extern int _nl_msg_cat_cntr;
 
@@ -908,9 +869,6 @@ static void test_msg_cat_cntr(void)
 	check_true("_nl_msg_cat_cntr readable", _nl_msg_cat_cntr >= 0);
 }
 
-/* ------------------------------------------------------------------ */
-/* parse_printf_format                                                 */
-/* ------------------------------------------------------------------ */
 
 #define PF_SENTINEL 0x12345678
 
@@ -1015,9 +973,6 @@ static void test_parse_printf_format(void)
 		  (long long)parse_printf_format("%d", 0, NULL), 1);
 }
 
-/* ------------------------------------------------------------------ */
-/* random_r family                                                     */
-/* ------------------------------------------------------------------ */
 
 union rand_state {
 	char c[512];
@@ -1119,9 +1074,6 @@ static void test_random_r(void)
 	check_int("setstate_r null buf errno", errno, EINVAL);
 }
 
-/* ------------------------------------------------------------------ */
-/* fortified wrappers                                                  */
-/* ------------------------------------------------------------------ */
 
 extern size_t __strlcpy_chk(char *, const char *, size_t, size_t);
 extern size_t __wcstombs_chk(char *, const wchar_t *, size_t, size_t);

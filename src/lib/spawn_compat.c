@@ -121,8 +121,6 @@ static const g2m_fa *g2m_fa_cof(const posix_spawn_file_actions_t *fa)
 	return (const g2m_fa *)(const void *)fa;
 }
 
-/* ---- real musl entry points ----------------------------------------- */
-
 typedef int (*g2m_spawn_fn)(pid_t *, const char *,
 			    const posix_spawn_file_actions_t *,
 			    const posix_spawnattr_t *, char *const[],
@@ -160,8 +158,6 @@ static void *g2m_next_sym(void *volatile *slot, const char *name)
 	}
 	return p;
 }
-
-/* ---- file actions --------------------------------------------------- */
 
 static int g2m_valid_fd(int fd)
 {
@@ -455,8 +451,6 @@ posix_spawn_file_actions_addtcsetpgrp_np(posix_spawn_file_actions_t *fa,
 	return 0;
 }
 
-/* ---- PATH search (async-signal-safe) --------------------------------- */
-
 /*
  * execve with PATH search, usable in the forked child.  It mirrors
  * musl's __execvpe: only EACCES/ENOENT/ENOTDIR continue the search and
@@ -537,8 +531,6 @@ static int g2m_execvpe(const char *file, char *const argv[],
 	return g2m_execvpe_mode(file, argv, envp, 0);
 }
 
-/* ---- fork-based execution for closefrom/tcsetpgrp -------------------- */
-
 struct g2m_fork_args {
 	const char *path;
 	char *const *argv;
@@ -600,7 +592,6 @@ struct g2m_dirent64 {
 	char d_name[];
 };
 
-/* Close every descriptor >= from that /proc lists, except keep. */
 static int g2m_closefrom_scan(int from, int keep)
 {
 	char buf[1024];
@@ -946,8 +937,6 @@ static int g2m_fork_spawn(pid_t *pid, const char *path, const g2m_fa *fa,
 	return 0;
 }
 
-/* ---- posix_spawn ----------------------------------------------------- */
-
 static int g2m_validate_attr(const posix_spawnattr_t *attr)
 {
 	if (!attr)
@@ -959,8 +948,6 @@ static int g2m_validate_attr(const posix_spawnattr_t *attr)
 		return ENOTSUP;
 	return 0;
 }
-
-/* ---- pidfd execution ------------------------------------------------- */
 
 /*
  * pidfd_spawn[p] must obtain the pidfd from the child's creation, not by
@@ -1015,7 +1002,6 @@ static void g2m_reap_pidfd(int pidfd)
 	} while (r < 0 && errno == EINTR);
 }
 
-/* Common implementation of pidfd_spawn[p]. */
 static int g2m_spawn_pidfd(int *pidfd_out, const char *path,
 			   const posix_spawn_file_actions_t *fa,
 			   const posix_spawnattr_t *attr, char *const argv[],

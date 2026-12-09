@@ -71,9 +71,6 @@ static void check_str(const char *what, const char *got, const char *want)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* string and memory                                                  */
-/* ------------------------------------------------------------------ */
 
 static void test_string(void)
 {
@@ -306,9 +303,6 @@ static void test_string(void)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* signal                                                             */
-/* ------------------------------------------------------------------ */
 
 static volatile sig_atomic_t got_signal;
 
@@ -453,9 +447,6 @@ static void test_signal(void)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* I/O and syscalls                                                   */
-/* ------------------------------------------------------------------ */
 
 static void test_io(void)
 {
@@ -795,9 +786,6 @@ static void test_io(void)
 		check_int("__setpgid", p_setpgid(getpid(), getpgrp()), 0);
 }
 
-/* ------------------------------------------------------------------ */
-/* scheduling, rlimits, time, misc                                    */
-/* ------------------------------------------------------------------ */
 
 static void test_misc(void)
 {

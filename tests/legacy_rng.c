@@ -50,7 +50,6 @@ static void check_double(const char *what, double got, double want)
 	}
 }
 
-/* ---- drand48_r family ------------------------------------------------ */
 
 static const long lrand_seq[] = {
 	1591021091, 460710097, 726270023, 693929866, 2144692181
@@ -70,7 +69,6 @@ static void test_drand48(void)
 	double d;
 	size_t i;
 
-	/* lrand48_r */
 	memset(&st, 0, sizeof st);
 	check_int("srand48_r", srand48_r(1234, &st), 0);
 	for (i = 0; i < sizeof lrand_seq / sizeof lrand_seq[0]; i++) {
@@ -83,7 +81,6 @@ static void test_drand48(void)
 	for (i = 0; i < sizeof lrand_seq / sizeof lrand_seq[0]; i++)
 		check_int("musl lrand48 cross-check", lrand48(), lrand_seq[i]);
 
-	/* mrand48_r */
 	memset(&st, 0, sizeof st);
 	srand48_r(1234, &st);
 	for (i = 0; i < sizeof mrand_seq / sizeof mrand_seq[0]; i++) {
@@ -94,7 +91,6 @@ static void test_drand48(void)
 	for (i = 0; i < sizeof mrand_seq / sizeof mrand_seq[0]; i++)
 		check_int("musl mrand48 cross-check", mrand48(), mrand_seq[i]);
 
-	/* drand48_r */
 	memset(&st, 0, sizeof st);
 	srand48_r(1234, &st);
 	for (i = 0; i < sizeof drand_seq / sizeof drand_seq[0]; i++) {
@@ -177,7 +173,6 @@ static void test_drand48(void)
 	}
 }
 
-/* ---- ecvt/fcvt family ------------------------------------------------ */
 
 struct cvt_case {
 	double value;
@@ -292,7 +287,6 @@ static void test_ecvt_fcvt(void)
 	check_int("ecvt_r nan sign", sign, 0);
 }
 
-/* ---- printf_size ----------------------------------------------------- */
 
 static void check_size(const char *what, wchar_t spec, int is_ld,
 		       long double value, int width, int prec, int left,

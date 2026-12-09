@@ -42,7 +42,7 @@ missing=
 [ -n "$GLIBC_RUNTIME" ] || missing="$missing G2M_GLIBC_RUNTIME"
 if [ -n "$missing" ]; then
 	printf 'app-workflows: missing fixture:%s\n' "$missing" >&2
-	printf 'app-workflows: see docs/RELEASE.md\n' >&2
+	printf 'app-workflows: see CONTRIBUTING.md\n' >&2
 	exit 77
 fi
 [ -d "$APP_BIN" ] || {
@@ -109,7 +109,6 @@ show() {
 	sed -n '1,5p' "$1" | sed 's/^/    /' >&2
 }
 
-# ---------------------------------------------------------------- sqlite ----
 case_sqlite() {
 	need_exe sqlite3 sqlite || return 0
 	d=$work/sqlite
@@ -152,7 +151,6 @@ EOF
 	fi
 }
 
-# ------------------------------------------------------------------- git ----
 case_git() {
 	need_exe git git || return 0
 	d=$work/git
@@ -216,7 +214,6 @@ EOF
 	unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
 }
 
-# ------------------------------------------------------------------- vim ----
 case_vim() {
 	need_exe vim.tiny vim || return 0
 	d=$work/vim
@@ -249,7 +246,6 @@ EOF
 	fi
 }
 
-# --------------------------------------------------------------- openssl ----
 case_openssl() {
 	need_exe openssl openssl || return 0
 	d=$work/openssl
@@ -288,7 +284,6 @@ case_openssl() {
 	fi
 }
 
-# ------------------------------------------------------------------ main ----
 [ "$#" -gt 0 ] || set -- sqlite git vim openssl
 for case_name in "$@"; do
 	case $case_name in

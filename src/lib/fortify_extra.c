@@ -33,7 +33,6 @@ static int g2m_overflows(size_t len, size_t os)
 	return os != (size_t)-1 && len > os;
 }
 
-/* ---- wide bounded string helpers ------------------------------------- */
 
 /*
  * musl has strlcpy/strlcat but not the wide equivalents, so mirror glibc's
@@ -75,7 +74,6 @@ static size_t g2m_wcslcat(wchar_t *dst, const wchar_t *src, size_t size)
 	return dstlen + srclen;
 }
 
-/* ---- wide string input ----------------------------------------------- */
 
 /*
  * glibc's __fgetws_chk reads at most MIN(n - 1, size) wide characters and
@@ -135,7 +133,6 @@ G2M_EXPORT wchar_t *__fgetws_unlocked_chk(wchar_t *s, size_t size, int n,
 	return g2m_fgetws_chk(s, size, n, fp, 0);
 }
 
-/* ---- terminal names -------------------------------------------------- */
 
 G2M_EXPORT int __ptsname_r_chk(int fd, char *buf, size_t buflen, size_t nreal)
 {
@@ -144,7 +141,6 @@ G2M_EXPORT int __ptsname_r_chk(int fd, char *buf, size_t buflen, size_t nreal)
 	return ptsname_r(fd, buf, buflen);
 }
 
-/* ---- bounded string copy/append -------------------------------------- */
 
 G2M_EXPORT size_t __strlcat_chk(char *dst, const char *src, size_t n,
 				size_t dstlen)
@@ -170,7 +166,6 @@ G2M_EXPORT size_t __wcslcat_chk(wchar_t *dst, const wchar_t *src, size_t n,
 	return g2m_wcslcat(dst, src, n);
 }
 
-/* ---- wide character conversion --------------------------------------- */
 
 G2M_EXPORT size_t __wcsrtombs_chk(char *dst, const wchar_t **src, size_t len,
 				  mbstate_t *ps, size_t dstlen)
@@ -199,7 +194,6 @@ G2M_EXPORT int __wctomb_chk(char *s, wchar_t wc, size_t buflen)
 	return wctomb(s, wc);
 }
 
-/* ---- message queues -------------------------------------------------- */
 
 /*
  * mq_open is variadic: mode and attributes are only read when O_CREAT is

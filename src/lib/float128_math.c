@@ -78,7 +78,6 @@ static inline f128 from_ld(long double x)
 	return (f128)x;
 }
 
-/* ---- classification ------------------------------------------------- */
 
 /*
  * These inspect the binary128 encoding directly, so they are exact,
@@ -152,7 +151,6 @@ G2M_EXPORT int __fpclassifyf128(f128 x)
 #undef F128_EXP_MASK
 #undef F128_FRAC_MASK
 
-/* ---- real unary functions ------------------------------------------- */
 
 #define F128_UNARY(name, ldname) \
 	G2M_EXPORT f128 name(f128 x) \
@@ -192,7 +190,6 @@ F128_UNARY(tanhf128, tanhl)
 F128_UNARY(tgammaf128, tgammal)
 F128_UNARY(truncf128, truncl)
 
-/* ---- real binary/ternary functions ---------------------------------- */
 
 G2M_EXPORT f128 atan2f128(f128 y, f128 x)
 {
@@ -243,7 +240,6 @@ G2M_EXPORT f128 copysignf128(f128 x, f128 y)
 	return ux.f;
 }
 
-/* ---- rounding to integer -------------------------------------------- */
 
 G2M_EXPORT long int lroundf128(f128 x)
 {
@@ -265,7 +261,6 @@ G2M_EXPORT long long int llrintf128(f128 x)
 	return llrintl(to_ld(x));
 }
 
-/* ---- decomposition and scaling -------------------------------------- */
 
 G2M_EXPORT f128 frexpf128(f128 x, int *exp)
 {
@@ -301,7 +296,6 @@ G2M_EXPORT f128 logbf128(f128 x)
 	return from_ld(logbl(to_ld(x)));
 }
 
-/* ---- Bessel functions ----------------------------------------------- */
 
 /*
  * musl has no jnl/ynl.  These wrappers therefore fall back to the
@@ -318,7 +312,6 @@ G2M_EXPORT f128 ynf128(int n, f128 x)
 	return from_ld((long double)yn(n, (double)to_ld(x)));
 }
 
-/* ---- complex functions ---------------------------------------------- */
 
 #define F128_COMPLEX(name, ldname) \
 	G2M_EXPORT cf128 name(cf128 z) \
@@ -352,7 +345,6 @@ G2M_EXPORT f128 cabsf128(cf128 z)
 	return from_ld(cabsl((_Complex long double)z));
 }
 
-/* ---- string conversion ---------------------------------------------- */
 
 /*
  * glibc's strfromf128 accepts "%[.precision](a|A|e|E|f|F|g|G)" and

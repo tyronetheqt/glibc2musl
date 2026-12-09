@@ -50,7 +50,6 @@ int main(void)
 	/* A parser with no options or callback accepts an empty argument list. */
 	if (argp_parse(&empty, 1, none, 0, 0, 0) != 0) return 4;
 
-	/* The same holds for the existing parser when no arguments are given. */
 	verbose = 0;
 	output = NULL;
 	if (argp_parse(&argp, 1, none, 0, 0, 0) != 0) return 5;

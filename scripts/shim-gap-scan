@@ -1,42 +1,10 @@
 #!/bin/sh
 # shim-gap-scan - mine missing shim symbols and libraries from a corpus.
 #
-# Every readable regular file under CORPUS (default: vendor/corpus) that is
-# an x86-64 ELF object is handed to the glibc2musl loader in dependency-listing
-# mode:
-#
-#   G2M_LIBDIR=build/lib build/ld-linux-x86-64.so.2 --list FILE
-#
-# The loader maps and relocates the file, but --list makes musl's loader exit
-# before constructors and before the program's main(), so nothing from the
-# corpus is ever executed and no glibc interpreter is used.  Stderr is mined
-# for
-#
-#   Error relocating PATH: SYMBOL: symbol not found
-#   Error loading shared library LIBRARY: ...
-#
-# and the failures are aggregated per symbol and per library, together with
-# the binaries that need them.
-#
-# Usage: shim-gap-scan [OPTION]...
-#
-#   --corpus DIR      corpus directory to scan (default: vendor/corpus)
-#   --lib-path DIRS   extra loader library search path (colon separated)
-#   --executables-only
-#                     only scan ELF files with a PT_INTERP program header
-#                     (main programs), not plugin/shared-library DSOs
-#   --exclude-prefix DIR
-#                     drop files under DIR (repeatable); useful for plugin
-#                     trees
-#   --top N           rows per table ranking (default 20; 0 shows everything)
-#                     (JSON output always contains every entry)
-#   --json            machine readable output
-#   --keep-going      continue after a timeout or a loader crash
-#   --timeout SEC     per-file timeout in seconds (default 10)
-#   -h, --help        show this help
-#
-# Counts are the number of distinct binaries that need a symbol or library.
-# The JSON output records the selected mode and filters.
+# Every x86-64 ELF file under CORPUS is handed to the glibc2musl loader in
+# --list mode: the loader maps and relocates it but exits before constructors
+# and main(), so nothing from the corpus is executed and no glibc interpreter
+# is used.  Loader errors are aggregated per missing symbol and library.
 #
 # Environment: G2M_GAP_CORPUS, G2M_GAP_LIB_PATH, G2M_GAP_TIMEOUT,
 # G2M_GAP_TOP, BUILD, TMPDIR.  LD_PRELOAD is cleared for the scan so the host
@@ -271,7 +239,6 @@ if command -v timeout >/dev/null 2>&1; then
 		timeout "$rt_secs" "$@"
 	}
 else
-	# Fallback for systems without timeout(1).
 	run_timeout() {
 		rt_secs=$1
 		shift

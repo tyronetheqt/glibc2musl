@@ -93,13 +93,13 @@ static int check_fcntl(const char *path)
 	fd = open64(path, O_RDWR);
 	if (fd < 0) return 20;
 
-	if (fcntl64(fd, F_GETFD) < 0) return 21;		/* no argument */
-	if (fcntl64(fd, F_SETFD, FD_CLOEXEC) < 0) return 22;	/* int */
+	if (fcntl64(fd, F_GETFD) < 0) return 21;
+	if (fcntl64(fd, F_SETFD, FD_CLOEXEC) < 0) return 22;
 	if (!(fcntl64(fd, F_GETFD) & FD_CLOEXEC)) return 23;
 	if (fcntl64(fd, F_SETFD, 0) < 0) return 24;
 	if ((fcntl64(fd, F_GETFL) & O_ACCMODE) != O_RDWR) return 25;
 
-	dupfd = fcntl64(fd, F_DUPFD, 100);			/* int */
+	dupfd = fcntl64(fd, F_DUPFD, 100);
 	if (dupfd < 100) return 26;
 	close(dupfd);
 	dupfd = fcntl64(fd, F_DUPFD_CLOEXEC, 110);
@@ -114,7 +114,7 @@ static int check_fcntl(const char *path)
 	if (fcntl64(fd, F_SETSIG, 0) < 0) return 33;
 	if (fcntl64(fd, F_GETLEASE) != F_UNLCK) return 34;
 
-	memset(&fl, 0, sizeof fl);				/* pointer */
+	memset(&fl, 0, sizeof fl);
 	fl.l_type = F_WRLCK;
 	fl.l_whence = SEEK_SET;
 	if (fcntl64(fd, F_SETLK, &fl) < 0) return 35;
@@ -131,7 +131,7 @@ static int check_fcntl(const char *path)
 	fl.l_type = F_UNLCK;
 	if (fcntl64(fd, F_SETLKW, &fl) < 0) return 40;
 
-	owner.type = F_OWNER_PID;				/* pointer */
+	owner.type = F_OWNER_PID;
 	owner.pid = getpid();
 	if (fcntl64(fd, F_SETOWN_EX, &owner) < 0) return 41;
 	owner.type = 0;
@@ -139,16 +139,16 @@ static int check_fcntl(const char *path)
 	if (fcntl64(fd, F_GETOWN_EX, &owner) < 0) return 42;
 	if (owner.type != F_OWNER_PID || owner.pid != getpid()) return 43;
 
-	hint = RWH_WRITE_LIFE_SHORT;				/* pointer */
+	hint = RWH_WRITE_LIFE_SHORT;
 	got = 0;
 	if (fcntl64(fd, F_SET_RW_HINT, &hint) < 0) return 44;
 	if (fcntl64(fd, F_GET_RW_HINT, &got) < 0) return 45;
 	if (got != hint) return 46;
 
 	if (pipe(p) < 0) return 47;
-	size = fcntl64(p[0], F_GETPIPE_SZ);			/* no argument */
+	size = fcntl64(p[0], F_GETPIPE_SZ);
 	if (size <= 0) return 48;
-	if (fcntl64(p[0], F_SETPIPE_SZ, size) != size) return 49;	/* int */
+	if (fcntl64(p[0], F_SETPIPE_SZ, size) != size) return 49;
 	close(p[0]);
 	close(p[1]);
 

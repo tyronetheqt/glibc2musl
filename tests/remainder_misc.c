@@ -150,7 +150,6 @@ typedef bool (*fc_for_path_fn)(struct fcd *, const char *);
 typedef bool (*fc_for_fp_fn)(struct fcd *, FILE *);
 typedef bool (*fc_unchanged_fn)(const struct fcd *, const struct fcd *);
 
-/* ------------------------------------------------------------------ */
 
 static void test_assert(void)
 {
@@ -544,17 +543,17 @@ static void test_seterr(void)
 
 	memset(&m, 0, sizeof m);
 	memset(&e, 0, sizeof e);
-	m.rm_direction = 1; /* REPLY */
-	m.ru.RM_rmb.rp_stat = 0; /* MSG_ACCEPTED */
-	m.ru.RM_rmb.ru.RP_ar.ar_stat = 0; /* SUCCESS */
+	m.rm_direction = 1;
+	m.ru.RM_rmb.rp_stat = 0;
+	m.ru.RM_rmb.ru.RP_ar.ar_stat = 0;
 	e.re_status = 99;
 	fn(&m, &e);
 	CHECK(e.re_status == 0, "SUCCESS -> status %d", e.re_status);
 
 	memset(&m, 0, sizeof m);
 	memset(&e, 0, sizeof e);
-	m.ru.RM_rmb.rp_stat = 1; /* MSG_DENIED */
-	m.ru.RM_rmb.ru.RP_dr.rj_stat = 0; /* RPC_MISMATCH */
+	m.ru.RM_rmb.rp_stat = 1;
+	m.ru.RM_rmb.ru.RP_dr.rj_stat = 0;
 	m.ru.RM_rmb.ru.RP_dr.ru.RJ_versions.low = 2;
 	m.ru.RM_rmb.ru.RP_dr.ru.RJ_versions.high = 3;
 	fn(&m, &e);

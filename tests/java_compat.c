@@ -1,12 +1,8 @@
 /*
- * Glibc-linked discovery test for the shim's libgcc CPU-model bridge.
- *
- * libgcc_s references __cpu_indicator_init and __cpu_model with a non-default
- * symbol version, which musl cannot resolve.  The shim exports unversioned
- * definitions; this checks that they are present, that the initializer runs
- * and is idempotent, and that the result is a truthful CPU model (the x86-64
- * baseline always includes SSE and SSE2, and a known vendor string must map
- * to the matching libgcc vendor number).
+ * Glibc-linked discovery test for the shim's libgcc CPU-model bridge:
+ * libgcc_s references __cpu_indicator_init and __cpu_model with a
+ * non-default symbol version, which musl cannot resolve, so the shim
+ * exports them unversioned.
  */
 #define _GNU_SOURCE
 #include <cpuid.h>

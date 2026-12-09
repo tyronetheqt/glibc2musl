@@ -72,6 +72,41 @@
 
 extern const Elf64_Ehdr __ehdr_start;
 
+/*
+ * Set when running as another program's PT_INTERP: AT_PHDR and friends
+ * then describe that program, not us, which breaks musl's static-PIE
+ * TLS setup.  __wrap___libc_start_main rewrites them to describe us;
+ * it needs -Wl,--wrap=__libc_start_main (see Makefile).
+ */
+static int run_as_interp;
+
+int __wrap___libc_start_main(int (*)(int, char **, char **), int, char **,
+	void (*)(void), void (*)(void), void (*)(void));
+int __real___libc_start_main(int (*)(int, char **, char **), int, char **,
+	void (*)(void), void (*)(void), void (*)(void));
+
+__attribute__((no_stack_protector))
+int __wrap___libc_start_main(int (*main_fn)(int, char **, char **), int argc,
+	char **argv, void (*init)(void), void (*fini)(void), void (*ldso)(void))
+{
+	char **envp = argv + argc + 1;
+	size_t *auxv;
+
+	while (*envp) envp++;
+	for (auxv = (size_t *)(envp + 1); auxv[0]; auxv += 2)
+		if (auxv[0] == AT_BASE && auxv[1]) run_as_interp = 1;
+	if (run_as_interp)
+		for (auxv = (size_t *)(envp + 1); auxv[0]; auxv += 2) {
+			if (auxv[0] == AT_PHDR)
+				auxv[1] = (size_t)&__ehdr_start + __ehdr_start.e_phoff;
+			else if (auxv[0] == AT_PHENT)
+				auxv[1] = __ehdr_start.e_phentsize;
+			else if (auxv[0] == AT_PHNUM)
+				auxv[1] = __ehdr_start.e_phnum;
+		}
+	return __real___libc_start_main(main_fn, argc, argv, init, fini, ldso);
+}
+
 static void eprint(const char *fmt, ...)
 {
 	va_list ap;
@@ -84,8 +119,7 @@ static void eprint(const char *fmt, ...)
 
 static int invoked_directly(void)
 {
-	const char *own_phdr = (const char *)&__ehdr_start + __ehdr_start.e_phoff;
-	return (const void *)getauxval(AT_PHDR) == own_phdr;
+	return !run_as_interp;
 }
 
 static char *concat3(const char *a, const char *b, const char *c)
@@ -105,7 +139,6 @@ static char *concat3(const char *a, const char *b, const char *c)
 	return r;
 }
 
-/* Append part to a colon separated list. */
 static char *append_list(char *list, const char *part)
 {
 	if (!part || !*part) return list;
@@ -171,7 +204,6 @@ int main(int argc, char **argv)
 	if (!musl_loader || !*musl_loader) musl_loader = G2M_MUSL_LOADER;
 
 	if (invoked_directly()) {
-		/* Explicit invocation: parse loader options. */
 		for (i = 1; i < argc; i++) {
 			char *a = argv[i];
 			char *opt, *val, *eq;
@@ -234,7 +266,6 @@ int main(int argc, char **argv)
 		user_argv0 = argv[0];
 		first_arg = 0;
 		args_start = 1;
-		/* PROG is already the resolved real path. */
 		setenv("G2M_EXEC_PATH", prog, 1);
 	}
 

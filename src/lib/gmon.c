@@ -261,7 +261,6 @@ G2M_EXPORT void __monstartup(unsigned long lowpc, unsigned long highpc)
 	gmon_startup(lowpc, highpc);
 }
 
-/* ---- gmon.out writer ------------------------------------------------- */
 
 static int gmon_fd_write(int fd, const void *buf, size_t len)
 {

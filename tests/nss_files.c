@@ -101,9 +101,6 @@ check_nonnull(const char *what, const void *got)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* Line parsers                                                       */
-/* ------------------------------------------------------------------ */
 
 static void
 test_pwent(void)
@@ -437,9 +434,6 @@ test_etherent(void)
 	check_int("etherent overflow status", ret, 0);
 }
 
-/* ------------------------------------------------------------------ */
-/* Stream / string APIs                                               */
-/* ------------------------------------------------------------------ */
 
 static FILE *
 make_tmpfile(const char *contents)
@@ -615,9 +609,6 @@ test_putsgent(void)
 	fclose(fp);
 }
 
-/* ------------------------------------------------------------------ */
-/* Real-database smoke tests (read-only, skipped when unreadable)      */
-/* ------------------------------------------------------------------ */
 
 static int
 readable(const char *path)

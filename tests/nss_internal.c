@@ -20,9 +20,6 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-/* ------------------------------------------------------------------ */
-/* Declarations for the internal interfaces under test                 */
-/* ------------------------------------------------------------------ */
 
 struct nss_action;
 typedef struct nss_action *nss_action_list;
@@ -115,9 +112,6 @@ enum {
 	nss_file_pwent = 6
 };
 
-/* ------------------------------------------------------------------ */
-/* Checks                                                             */
-/* ------------------------------------------------------------------ */
 
 static int failures;
 
@@ -169,9 +163,6 @@ check_status(const char *what, enum nss_status got, enum nss_status want)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* Numeric host name recognition                                      */
-/* ------------------------------------------------------------------ */
 
 static void
 test_digits_dots(void)
@@ -202,9 +193,6 @@ test_digits_dots(void)
 	free(buffer);
 }
 
-/* ------------------------------------------------------------------ */
-/* Hash                                                               */
-/* ------------------------------------------------------------------ */
 
 static void
 test_hash(void)
@@ -218,9 +206,6 @@ test_hash(void)
 	check_uint("hash prefix", __nss_hash("hostsX", 5), 0xfd902f2b);
 }
 
-/* ------------------------------------------------------------------ */
-/* Database dispatch                                                  */
-/* ------------------------------------------------------------------ */
 
 static void
 test_database(void)
@@ -353,9 +338,6 @@ test_next(void)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* nss_files plumbing                                                 */
-/* ------------------------------------------------------------------ */
 
 static void
 test_data_plumbing(void)
@@ -432,9 +414,6 @@ test_readline(void)
 	fclose(fp);
 }
 
-/* ------------------------------------------------------------------ */
-/* Netgroup line parser                                               */
-/* ------------------------------------------------------------------ */
 
 static void
 test_netgroup_parse(void)
@@ -482,9 +461,6 @@ test_netgroup_parse(void)
 	check_status("netgroup end status", status, NSS_STATUS_RETURN);
 }
 
-/* ------------------------------------------------------------------ */
-/* Ethers forwarding                                                  */
-/* ------------------------------------------------------------------ */
 
 static void
 test_ethers(void)

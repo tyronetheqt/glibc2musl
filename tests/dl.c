@@ -125,7 +125,6 @@ int main(void)
 		       main_map->l_addr ? "nonzero (PIE/ET_DYN)"
 					: "zero (ET_EXEC)");
 
-	/* The same, with the symbol table entry of an exported function. */
 	memset(&info, 0, sizeof info);
 	extra = 0;
 	check(dladdr1((void *)malloc, &info, &extra, RTLD_DL_SYMENT) != 0,

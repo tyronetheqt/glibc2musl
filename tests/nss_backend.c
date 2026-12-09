@@ -92,9 +92,6 @@ check_status(const char *what, enum nss_status got, enum nss_status want)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* passwd / group                                                     */
-/* ------------------------------------------------------------------ */
 
 static int root_user_present;
 
@@ -176,9 +173,6 @@ test_group(void)
 		     NSS_STATUS_SUCCESS);
 }
 
-/* ------------------------------------------------------------------ */
-/* hosts                                                              */
-/* ------------------------------------------------------------------ */
 
 static void
 check_hostent(const char *what, const struct hostent *he)

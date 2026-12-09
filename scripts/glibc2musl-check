@@ -1,8 +1,5 @@
 #!/bin/sh
 # glibc2musl-check - classify a glibc program's native-shim dependencies.
-#
-# Runs the checkout's musl loader stub with --list, so the libraries are
-# resolved without a glibc runtime, then classifies every resolved object.
 # Read-only: the target and the system are never modified.
 set -eu
 
@@ -135,8 +132,6 @@ missing=$work/missing
 : >"$risks"
 : >"$fails"
 : >"$missing"
-
-# --- reporting helpers ----------------------------------------------------
 
 json_escape() {
 	printf '%s' "$1" | tr -d '\000-\037' |
@@ -279,8 +274,6 @@ handle_lib() { # NAME PATH
 	esac
 }
 
-# --- resolve the dependency graph ----------------------------------------
-
 app_build=unknown
 interp=
 list_status=0
@@ -367,8 +360,6 @@ fi
 if ! command -v readelf >/dev/null 2>&1; then
 	add_warning 'readelf not found; ELF build checks were skipped'
 fi
-
-# --- summary -------------------------------------------------------------
 
 count_class() {
 	grep -c "^$1	" "$entries" 2>/dev/null || :

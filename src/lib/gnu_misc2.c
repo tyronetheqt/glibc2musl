@@ -1,9 +1,6 @@
 /*
  * Miscellaneous GNU C Library interfaces that do not belong to a more
- * specific shim module: the strto*_l integer wrappers (classic and C23),
- * <sys/sysmacros.h> device-number helpers, long-double Bessel wrappers,
- * the GNU error() family, the reentrant protocol lookup, printf format
- * introspection, the BSD random_r state API and two fortified wrappers.
+ * specific shim module.
  *
  * All code here is a fresh implementation written from the documented
  * public interfaces and the observable glibc ABI; no GNU C Library source
@@ -38,9 +35,6 @@ extern void __chk_fail(void);
 extern long long int __isoc23_strtoll(const char *, char **, int);
 extern unsigned long long int __isoc23_strtoull(const char *, char **, int);
 
-/* ------------------------------------------------------------------ */
-/* strto*_l                                                            */
-/* ------------------------------------------------------------------ */
 
 /*
  * musl has exactly one numeric locale: digits are ASCII, and isspace is
@@ -77,9 +71,6 @@ G2M_EXPORT unsigned long long int __isoc23_strtoull_l(const char *s, char **end,
 	return __isoc23_strtoull(s, end, base);
 }
 
-/* ------------------------------------------------------------------ */
-/* <sys/sysmacros.h> internals                                          */
-/* ------------------------------------------------------------------ */
 
 /*
  * Linux dev_t encoding (the layout glibc documents in bits/sysmacros.h):
@@ -107,9 +98,6 @@ G2M_EXPORT unsigned long long gnu_dev_makedev(unsigned int major,
 		| ((unsigned long long)(minor & 0xffffff00U) << 12);
 }
 
-/* ------------------------------------------------------------------ */
-/* Bessel functions of the first and second kind, long double API      */
-/* ------------------------------------------------------------------ */
 
 /*
  * musl only provides the double-precision jn/yn.  The long double entry
@@ -127,9 +115,6 @@ G2M_EXPORT long double ynl(int n, long double x)
 	return (long double)yn(n, (double)x);
 }
 
-/* ------------------------------------------------------------------ */
-/* Profiling hooks                                                     */
-/* ------------------------------------------------------------------ */
 
 /*
  * glibc's loader exposes _dl_mcount_wrapper_check() for profiled shared
@@ -152,9 +137,6 @@ G2M_EXPORT void _dl_mcount_wrapper_check(void *selfpc)
 	(void)selfpc;
 }
 
-/* ------------------------------------------------------------------ */
-/* Pre-C99 floating-point classifiers                                  */
-/* ------------------------------------------------------------------ */
 
 /*
  * glibc exports the pre-C99 classifier functions as real symbols even
@@ -191,9 +173,6 @@ G2M_EXPORT int isinfl(long double x)
 	return __builtin_isinf_sign(x);
 }
 
-/* ------------------------------------------------------------------ */
-/* GNU error() family                                                  */
-/* ------------------------------------------------------------------ */
 
 /*
  * glibc exports these as writable data.  They are weak here so that an
@@ -292,9 +271,6 @@ G2M_WEAK G2M_EXPORT void error_at_line(int status, int errnum,
 	va_end(ap);
 }
 
-/* ------------------------------------------------------------------ */
-/* getprotobyname_r                                                    */
-/* ------------------------------------------------------------------ */
 
 /*
  * /etc/protocols parser.  Returns 1 when the entry matched, 0 when the
@@ -390,7 +366,6 @@ static int g2m_copy_protoent(const char *name, int number,
 		p += len;
 	}
 	alias_vec = (char **)(buf + vec_off);
-	/* Fill the vector with pointers to the strings just copied. */
 	p = buf + strlen(name) + 1;
 	for (i = 0; i < naliases; i++) {
 		alias_vec[i] = p;
@@ -526,9 +501,6 @@ G2M_EXPORT int getprotoent_r(struct protoent *result_buf, char *buf,
 	return rc;
 }
 
-/* ------------------------------------------------------------------ */
-/* parse_printf_format                                                */
-/* ------------------------------------------------------------------ */
 
 /* Values from the glibc <printf.h> ABI. */
 enum {
@@ -1033,9 +1005,6 @@ G2M_EXPORT int setstate_r(char *arg_state, struct random_data *buf)
 	return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* Fortified wrappers                                                  */
-/* ------------------------------------------------------------------ */
 
 G2M_EXPORT size_t __strlcpy_chk(char *dst, const char *src, size_t n,
 				size_t dstlen)
@@ -1056,9 +1025,6 @@ G2M_EXPORT size_t __wcstombs_chk(char *dst, const wchar_t *src, size_t len,
 	return wcsrtombs(dst, &src, len, &state);
 }
 
-/* ------------------------------------------------------------------ */
-/* Reentrant database enumeration                                      */
-/* ------------------------------------------------------------------ */
 
 /*
  * The _r variants return 0 and fill *RESULT on success, ENOENT with
@@ -1308,7 +1274,6 @@ static ssize_t g2m_read_logical_line(FILE *fp, char **buf, size_t *cap)
 	return (ssize_t)used;
 }
 
-/* ---- services -------------------------------------------------------- */
 
 static FILE *g2m_serv_fp;
 static pthread_mutex_t g2m_serv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1408,7 +1373,6 @@ out:
 	return rc;
 }
 
-/* ---- networks -------------------------------------------------------- */
 
 /* Convert a /etc/networks address to the host-order n_net value.  Short
  * forms are padded to four components, like glibc's files parser. */
@@ -1584,7 +1548,6 @@ G2M_EXPORT int getnetbyaddr_r(uint32_t net, int type,
 				 buflen, result, h_errnop);
 }
 
-/* ---- hosts ----------------------------------------------------------- */
 
 static FILE *g2m_host_fp;
 static pthread_mutex_t g2m_host_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1660,9 +1623,6 @@ out:
 	return rc;
 }
 
-/* ------------------------------------------------------------------ */
-/* innetgr                                                             */
-/* ------------------------------------------------------------------ */
 
 static int g2m_ng_match_field(const char *pattern, const char *value,
 			      int fold_case)
@@ -1695,7 +1655,6 @@ static char *g2m_ng_trim(char *s)
 	return s;
 }
 
-/* Test the members of one netgroup line. */
 static int g2m_ng_line(struct g2m_ng_ctx *ctx, char *p);
 
 static int g2m_ng_group(struct g2m_ng_ctx *ctx, const char *group)
@@ -1818,9 +1777,6 @@ G2M_EXPORT int innetgr(const char *netgroup, const char *host,
 				domain);
 }
 
-/* ------------------------------------------------------------------ */
-/* Base64                                                              */
-/* ------------------------------------------------------------------ */
 
 static const char g2m_b64_alphabet[] =
 	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1960,9 +1916,6 @@ G2M_EXPORT int __b64_pton(const char *src, unsigned char *target,
 	return (int)out;
 }
 
-/* ------------------------------------------------------------------ */
-/* Message catalog counter                                             */
-/* ------------------------------------------------------------------ */
 
 /*
  * glibc's gettext implementation watches this counter to notice that a

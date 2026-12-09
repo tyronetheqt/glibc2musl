@@ -1,13 +1,8 @@
 /*
- * glibc-linked check for the libresolv.so.2 companion shim.
- *
- * The release audit noted that no test binary ever loads libresolv.so.2, so
- * the companion shim was only covered by install/clean file-presence checks.
- * This test opens it the way an application would (dlopen by soname at
- * runtime), resolves the classic resolver entry points, calls only harmless
- * functions (dn_expand on a crafted DNS name, res_init, res_mkquery - no
- * network traffic), and verifies through dladdr that the handle really is
- * our shim in the shim directory.
+ * glibc-linked check for the libresolv.so.2 companion shim: dlopen by
+ * soname, resolve the classic resolver entry points, call only harmless
+ * functions (no network traffic), and verify through dladdr that the handle
+ * really is our shim.
  */
 #define _GNU_SOURCE
 #include <arpa/nameser.h>

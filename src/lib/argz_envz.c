@@ -1,10 +1,7 @@
 /*
- * Internal argz aliases musl does not provide.
- *
- * The public argz/envz API lives in gnu_util.c; glibc additionally exports
- * the __argz_* spellings declared by <argz.h>, and some applications (and
- * glibc's own inline wrappers) reference them directly.  Implement them
- * here with glibc's semantics instead of leaving the names unresolved.
+ * Internal argz aliases musl does not provide.  glibc exports the
+ * __argz_* spellings declared by <argz.h> (the public API lives in
+ * gnu_util.c), and some applications reference them directly.
  */
 #include "g2m.h"
 #include <stddef.h>

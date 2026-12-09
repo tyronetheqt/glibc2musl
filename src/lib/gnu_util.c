@@ -1,7 +1,5 @@
 /*
- * GNU utility extensions that musl does not provide: rawmemchr, GNU
- * basename, rpmatch, strerrorname_np, group_member, the argz/envz
- * string-vector API and __strdup.
+ * GNU utility extensions that musl does not provide.
  *
  * Fresh implementation written from the public interface semantics; no
  * GNU C Library source was copied.  The errno name table mirrors glibc's
@@ -20,7 +18,6 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-/* ---- rawmemchr ------------------------------------------------------- */
 
 G2M_EXPORT void *rawmemchr(const void *s, int c)
 {
@@ -33,7 +30,6 @@ G2M_EXPORT void *rawmemchr(const void *s, int c)
 	return (void *)p;
 }
 
-/* ---- basename -------------------------------------------------------- */
 
 /*
  * Two basename(3) contracts share one symbol on a musl host:
@@ -117,7 +113,6 @@ G2M_EXPORT char *basename(const char *filename)
 	return (char *)(slash ? slash + 1 : filename);
 }
 
-/* ---- rpmatch --------------------------------------------------------- */
 
 /*
  * Match RESPONSE against one locale pattern.  Returns MATCH on success,
@@ -152,7 +147,6 @@ G2M_EXPORT int rpmatch(const char *response)
 	return rc ? rc : g2m_rpmatch_one(response, NOEXPR, 0, -1);
 }
 
-/* ---- strerrorname_np ------------------------------------------------- */
 
 /*
  * Canonical errno names as glibc reports them on x86-64 Linux.  Index 0
@@ -225,7 +219,6 @@ G2M_EXPORT const char *strerrorname_np(int errnum)
 	return g2m_errornames[errnum];
 }
 
-/* ---- group_member ---------------------------------------------------- */
 
 /*
  * Nonzero when GID is the real or effective group or one of the
@@ -263,7 +256,6 @@ G2M_EXPORT int group_member(gid_t gid)
 	return 0;
 }
 
-/* ---- argz / envz ------------------------------------------------------ */
 
 /*
  * musl does not install the GNU <argz.h>/<envz.h> interfaces.  An argz
@@ -576,7 +568,6 @@ G2M_EXPORT int argz_replace(char **argz, size_t *argz_len, const char *str,
 	return 0;
 }
 
-/* ---- envz ------------------------------------------------------------ */
 
 #define G2M_ENVZ_SEP '='
 
@@ -687,7 +678,6 @@ G2M_EXPORT void envz_strip(char **envz, size_t *envz_len)
 	*envz_len = (size_t)(entry - *envz);
 }
 
-/* ---- __strdup -------------------------------------------------------- */
 
 G2M_EXPORT char *__strdup(const char *s)
 {

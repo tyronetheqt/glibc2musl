@@ -35,9 +35,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ------------------------------------------------------------------ */
-/* glibc-compatible RPC/XDR types (musl has no RPC headers).           */
-
 typedef int bool_t;
 typedef int enum_t;
 typedef char *caddr_t;
@@ -119,9 +116,6 @@ _Static_assert(sizeof(XDR) == 48, "glibc x86-64 XDR layout");
 _Static_assert(offsetof(XDR, x_ops) == 8, "glibc x86-64 XDR layout");
 _Static_assert(offsetof(XDR, x_handy) == 40, "glibc x86-64 XDR layout");
 _Static_assert(sizeof(struct xdr_ops) == 80, "glibc x86-64 xdr_ops layout");
-
-/* ------------------------------------------------------------------ */
-/* Memory stream (glibc xdr_mem.c).                                     */
 
 static bool_t g2m_mem_getint32(XDR *xdrs, int32_t *ip)
 {
@@ -242,9 +236,6 @@ G2M_EXPORT void xdrmem_create(XDR *xdrs, const caddr_t addr,
 	xdrs->x_handy = size;
 }
 
-/* ------------------------------------------------------------------ */
-/* stdio stream (glibc xdr_stdio.c).                                    */
-
 static bool_t g2m_stdio_getint32(XDR *xdrs, int32_t *ip)
 {
 	uint32_t v;
@@ -342,10 +333,6 @@ G2M_EXPORT void xdrstdio_create(XDR *xdrs, FILE *file, enum xdr_op op)
 	xdrs->x_base = NULL;
 	xdrs->x_handy = 0;
 }
-
-/* ------------------------------------------------------------------ */
-/* Record-marked stream for TCP (glibc xdr_rec.c), implemented on top  */
-/* of the caller's read/write callback pair.                            */
 
 #define LAST_FRAG (1UL << 31)
 
@@ -734,9 +721,6 @@ G2M_EXPORT bool_t xdrrec_endofrecord(XDR *xdrs, bool_t sendnow)
 	rstrm->out_finger += BYTES_PER_XDR_UNIT;
 	return TRUE;
 }
-
-/* ------------------------------------------------------------------ */
-/* Generic XDR routines (glibc xdr.c, xdr_array.c, xdr_ref.c, ...).    */
 
 #define XDR_FALSE ((long)0)
 #define XDR_TRUE ((long)1)
@@ -1211,9 +1195,6 @@ G2M_EXPORT void xdr_free(xdrproc_t proc, char *objp)
 	(*proc)(&x, objp);
 }
 
-/* ------------------------------------------------------------------ */
-/* 8/16/32/64-bit fixed width types (glibc xdr_intXX_t.c).              */
-
 G2M_EXPORT bool_t xdr_int64_t(XDR *xdrs, int64_t *ip)
 {
 	int32_t t1, t2;
@@ -1378,9 +1359,6 @@ G2M_EXPORT bool_t xdr_uint8_t(XDR *xdrs, uint8_t *uip)
 	}
 }
 
-/* ------------------------------------------------------------------ */
-/* Floating point (glibc xdr_float.c), portable bit-pattern version.   */
-
 _Static_assert(sizeof(float) == 4, "XDR float is 32 bits");
 _Static_assert(sizeof(double) == 8, "XDR double is 64 bits");
 
@@ -1428,9 +1406,6 @@ G2M_EXPORT bool_t xdr_double(XDR *xdrs, double *dp)
 	}
 	return FALSE;
 }
-
-/* ------------------------------------------------------------------ */
-/* xdr_sizeof (glibc xdr_sizeof.c).                                     */
 
 static bool_t g2m_size_putlong(XDR *xdrs, const long *longp)
 {
@@ -1526,9 +1501,6 @@ G2M_EXPORT unsigned long xdr_sizeof(xdrproc_t func, void *data)
 	stat = func(&x, data);
 	return stat == TRUE ? x.x_handy : 0;
 }
-
-/* ------------------------------------------------------------------ */
-/* RPC message and authentication types (glibc rpc/rpc_msg.h etc.).    */
 
 #define MAX_AUTH_BYTES 400
 #define MAX_NETOBJ_SZ 1024
@@ -1798,8 +1770,6 @@ G2M_EXPORT bool_t xdr_authunix_parms(XDR *xdrs,
 	return FALSE;
 }
 
-/* ------------------------------------------------------------------ */
-/* Portmapper, DES-auth and keyserver XDR routines.                    */
 /*
  * These mirror glibc's sunrpc XDR helpers for <rpc/pmap_prot.h>,
  * <rpc/auth_des.h>, <rpc/key_prot.h> and <rpc/pmap_rmt.h>.  The struct

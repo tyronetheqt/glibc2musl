@@ -298,7 +298,6 @@ static void test_argz(void)
 	check_ptr("argz_create_sep empty argz", argz, NULL);
 	check_int("argz_create_sep empty len", (long long)len, 0);
 
-	/* Grow, append, insert, delete. */
 	argz_create_sep("a:b", ':', &argz, &len);
 	check_int("argz_add_sep rc", argz_add_sep(&argz, &len, ":c::d", ':'), 0);
 	check_argz("argz_add_sep", argz, len, want_mixed);

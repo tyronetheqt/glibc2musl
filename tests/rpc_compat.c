@@ -36,7 +36,6 @@ static int failures;
 	}								\
 } while (0)
 
-/* ------------------------------------------------------------------ */
 /* glibc-layout RPC types needed to drive the shim's CLIENT vtable.    */
 
 typedef int bool_t;
@@ -292,7 +291,6 @@ __asm__(".symver g2m_test_key_gendes_LOCAL,__key_gendes_LOCAL@GLIBC_2.2.5");
 #define svcerr_weakauth g2m_test_svcerr_weakauth
 #define svcerr_auth g2m_test_svcerr_auth
 
-/* ------------------------------------------------------------------ */
 /* Minimal XDR helpers for the test-side RPC server.                   */
 
 static void put32(unsigned char **pp, uint32_t v)
@@ -334,10 +332,10 @@ static void put_reply_head(unsigned char **o, uint32_t xid,
 			   uint32_t accept_stat)
 {
 	put32(o, xid);
-	put32(o, 1); /* REPLY */
-	put32(o, 0); /* MSG_ACCEPTED */
-	put32(o, 0); /* verifier flavor AUTH_NULL */
-	put32(o, 0); /* verifier length */
+	put32(o, 1);
+	put32(o, 0);
+	put32(o, 0);
+	put32(o, 0);
 	put32(o, accept_stat);
 }
 
@@ -554,7 +552,6 @@ static void server_stop(struct server *s)
 		close(s->fd);
 }
 
-/* ------------------------------------------------------------------ */
 /* Test cases.                                                       */
 
 static void test_xdr_void(void)
@@ -771,7 +768,7 @@ static void test_auth(void)
 
 	p = (const unsigned char *)u->ah_cred.oa_base;
 	end = p + u->ah_cred.oa_length;
-	CHECK(get32(&p, end, &v) == 0); /* stamp */
+	CHECK(get32(&p, end, &v) == 0);
 	CHECK(get32(&p, end, &mlen) == 0);
 	CHECK(mlen == strlen("testhost"));
 	CHECK((size_t)(end - p) >= ((mlen + 3u) & ~3u));
@@ -799,13 +796,13 @@ static void test_authenticate(void)
 	memset(&msg, 0, sizeof msg);
 	memset(&req, 0, sizeof req);
 	o = cred;
-	put32(&o, 0x11111111);	/* stamp */
-	put32(&o, 4);		/* machine name length */
+	put32(&o, 0x11111111);
+	put32(&o, 4);
 	memcpy(o, "host", 4);
 	o += 4;
-	put32(&o, 1000);		/* uid */
-	put32(&o, 1001);		/* gid */
-	put32(&o, 2);		/* gid count */
+	put32(&o, 1000);
+	put32(&o, 1001);
+	put32(&o, 2);
 	put32(&o, 10);
 	put32(&o, 20);
 	msg.cb_cred.oa_flavor = 1; /* AUTH_UNIX */

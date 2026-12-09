@@ -76,8 +76,6 @@ skip_exit() {
 	exit 77
 }
 
-# --- preflight ------------------------------------------------------------
-
 step 'Checking the musl toolchain and the glibc test fixture'
 command -v mktemp >/dev/null 2>&1 || skip_exit 'mktemp not found'
 make_cmd=${MAKE%% *}
@@ -101,8 +99,6 @@ if [ ! -f "$LIB/libc.so.6" ] || [ ! -d "$SYS/usr/include" ]; then
 	skip_exit "glibc test fixture not found: $SYS (set G2M_GLIBC_SYSROOT)"
 fi
 pass "musl toolchain and glibc fixture available"
-
-# --- clean copy -----------------------------------------------------------
 
 step 'Copying the working tree to a clean directory'
 work=$(mktemp -d "${TMPDIR:-/tmp}/g2m-release-test.XXXXXXXX") ||
@@ -136,8 +132,6 @@ else
 	skip 'copy verification (diff not available)'
 fi
 
-# --- make check -----------------------------------------------------------
-
 step 'Running make check in the clean copy'
 check_log=$work/make-check.log
 if (cd "$tree" && G2M_GLIBC_SYSROOT="$SYS" "$MAKE" check) \
@@ -151,8 +145,6 @@ else
 	tail -n 80 "$check_log" >&2
 	exit 1
 fi
-
-# --- launcher CLI and README quick start -----------------------------------
 
 step 'Checking the launcher CLI against the README quick start'
 cli_failures=$failures
@@ -201,8 +193,6 @@ grep -q -- '--desktop' "$tree/README.md" ||
 if [ "$failures" -eq "$cli_failures" ]; then
 	pass 'launcher CLI and README quick-start claims agree'
 fi
-
-# --- staged install -------------------------------------------------------
 
 step 'Staging make install'
 stage=$work/stage
@@ -265,8 +255,6 @@ else
 	fail "installed launcher is missing: $installed_run"
 fi
 
-# --- installed launcher with an explicit runtime ---------------------------
-
 step 'Running the installed launcher with an explicit runtime'
 if [ ! -f "$RUNTIME/libc.so.6" ] ||
 	[ ! -x "$RUNTIME/ld-linux-x86-64.so.2" ]; then
@@ -302,8 +290,6 @@ else
 		fail 'runtime probe: could not build the glibc test program'
 	fi
 fi
-
-# --- machine-specific references ------------------------------------------
 
 step 'Scanning tracked and shipped files for machine-specific references'
 patterns=$work/machine-patterns
@@ -346,8 +332,6 @@ scan_files 'tracked files' "$tracked"
 
 find "$stage" -type f >"$work/staged.list" 2>/dev/null || :
 scan_files 'staged install files' "$work/staged.list"
-
-# --- summary --------------------------------------------------------------
 
 step 'Summary'
 if [ "$failures" -ne 0 ]; then

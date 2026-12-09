@@ -23,9 +23,6 @@
 /* Opaque glibc stream type used by the list-management entry points. */
 struct _IO_FILE_plus;
 
-/* ------------------------------------------------------------------ */
-/* Basic stream operations.                                            */
-
 G2M_EXPORT int _IO_fclose(FILE *fp)
 {
 	return fclose(fp);
@@ -170,9 +167,6 @@ G2M_EXPORT int __asprintf(char **strp, const char *format, ...)
 	return result;
 }
 
-/* ------------------------------------------------------------------ */
-/* Buffering.                                                          */
-
 G2M_EXPORT void _IO_setbuffer(FILE *fp, char *buf, size_t size)
 {
 	if (buf == NULL)
@@ -192,9 +186,6 @@ G2M_EXPORT int _IO_do_write(FILE *fp, const char *data, size_t n)
 {
 	return fwrite(data, 1, n, fp) == n ? 0 : EOF;
 }
-
-/* ------------------------------------------------------------------ */
-/* Line/block reads.                                                   */
 
 G2M_EXPORT size_t _IO_sgetn(FILE *fp, void *data, size_t n)
 {
@@ -282,9 +273,6 @@ G2M_EXPORT ssize_t _IO_padn(FILE *fp, int pad, ssize_t count)
 	return written;
 }
 
-/* ------------------------------------------------------------------ */
-/* Character pushback.                                                 */
-
 G2M_EXPORT int _IO_ungetc(int c, FILE *fp)
 {
 	return ungetc(c, fp);
@@ -336,9 +324,6 @@ G2M_EXPORT wint_t _IO_sungetwc(FILE *fp)
 	return WEOF;
 }
 
-/* ------------------------------------------------------------------ */
-/* Wide-character slow paths.                                          */
-
 G2M_EXPORT wint_t __woverflow(FILE *fp, wint_t wch)
 {
 	/* WEOF is glibc's "flush this stream" request, not a character. */
@@ -362,9 +347,6 @@ G2M_EXPORT wint_t __wunderflow(FILE *fp)
 		ungetwc(c, fp);
 	return c;
 }
-
-/* ------------------------------------------------------------------ */
-/* Subprocess streams.                                                 */
 
 G2M_EXPORT FILE *_IO_popen(const char *command, const char *mode)
 {
@@ -390,9 +372,6 @@ G2M_EXPORT FILE *_IO_proc_open(FILE *fp, const char *command,
 	errno = ENOSYS;
 	return NULL;
 }
-
-/* ------------------------------------------------------------------ */
-/* Global stream list.                                                 */
 
 /*
  * musl keeps its stream list private.  The iterator therefore yields an
@@ -457,9 +436,6 @@ G2M_EXPORT void _IO_enable_locks(void)
 {
 }
 
-/* ------------------------------------------------------------------ */
-/* Flushing.                                                           */
-
 G2M_EXPORT int _IO_flush_all(void)
 {
 	return fflush(NULL) == 0 ? 0 : EOF;
@@ -474,9 +450,6 @@ G2M_EXPORT void _IO_flush_all_linebuffered(void)
 {
 	fflush(NULL);
 }
-
-/* ------------------------------------------------------------------ */
-/* Column accounting.                                                  */
 
 /*
  * Pure helpers from glibc's genops.c: when the text contains a newline the
@@ -503,9 +476,6 @@ G2M_EXPORT unsigned _IO_adjust_wcolumn(unsigned start, const wchar_t *line,
 			return (unsigned)(line + count - ptr - 1);
 	return start + (unsigned)count;
 }
-
-/* ------------------------------------------------------------------ */
-/* Descriptor-backed streams.                                          */
 
 G2M_EXPORT FILE *_IO_fdopen(int fd, const char *mode)
 {
@@ -565,7 +535,6 @@ G2M_EXPORT FILE *_IO_file_open(FILE *fp, const char *filename, int posix_mode,
 	return stream;
 }
 
-/* fp == NULL: plain open; otherwise reopen the existing musl stream. */
 G2M_EXPORT FILE *_IO_file_fopen(FILE *fp, const char *filename,
 				const char *mode, int is32not64)
 {
@@ -589,9 +558,6 @@ G2M_EXPORT void _IO_init(FILE *fp, int flags)
 	(void)fp;
 	(void)flags;
 }
-
-/* ------------------------------------------------------------------ */
-/* FILE vtable slow paths.                                             */
 
 G2M_EXPORT int _IO_file_close(FILE *fp)
 {
@@ -789,9 +755,6 @@ G2M_EXPORT void _IO_wsetb(FILE *fp, wchar_t *b, wchar_t *eb, int a)
 	errno = ENOTSUP;
 }
 
-/* ------------------------------------------------------------------ */
-/* Seeking.                                                            */
-
 G2M_EXPORT off_t _IO_file_seek(FILE *fp, off_t offset, int dir)
 {
 	if (fseeko(fp, offset, dir) != 0)
@@ -834,9 +797,6 @@ G2M_EXPORT off_t _IO_wfile_seekoff(FILE *fp, off_t offset, int dir, int mode)
 		return (off_t)-1;
 	return (off_t)ftello(fp);
 }
-
-/* ------------------------------------------------------------------ */
-/* Markers.                                                            */
 
 struct _IO_marker;
 
@@ -991,9 +951,6 @@ G2M_EXPORT void _IO_unsave_wmarkers(FILE *fp)
 	marker_drop_stream(fp);
 }
 
-/* ------------------------------------------------------------------ */
-/* String streams.                                                     */
-
 struct _IO_strfile;
 
 /*
@@ -1051,9 +1008,6 @@ G2M_EXPORT off_t _IO_str_seekoff(FILE *fp, off_t offset, int dir, int mode)
 		return (off_t)-1;
 	return (off_t)ftello(fp);
 }
-
-/* ------------------------------------------------------------------ */
-/* Wide vtable slow paths.                                             */
 
 G2M_EXPORT wint_t _IO_wdefault_uflow(FILE *fp)
 {

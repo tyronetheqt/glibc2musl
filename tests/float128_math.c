@@ -88,7 +88,6 @@ static int near_rel(f128 got, f128 want, f128 tol)
 	return qabs(got - want) <= tol * mag;
 }
 
-/* ---- real unary wrappers -------------------------------------------- */
 
 struct unary_case {
 	const char *name;
@@ -149,7 +148,6 @@ static void test_unary(void)
 	}
 }
 
-/* ---- real binary and ternary wrappers -------------------------------- */
 
 static void test_binary(void)
 {
@@ -216,7 +214,6 @@ static void test_binary_more(void)
 	}
 }
 
-/* ---- explicit 1e-18 relative-error checks ---------------------------- */
 
 static void test_relative_error(void)
 {
@@ -252,7 +249,6 @@ static void test_relative_error(void)
 		      "atan2f128 1e-18");
 }
 
-/* ---- complex wrappers ----------------------------------------------- */
 
 struct complex_case {
 	const char *name;
@@ -355,7 +351,6 @@ static void test_cabs(void)
 	CHECK(near_rel(cabsf128(z), (f128)cabsl(rz), TOL_QUAD), "cabsf128");
 }
 
-/* ---- rounding to long ----------------------------------------------- */
 
 static void test_lround(void)
 {
@@ -368,7 +363,6 @@ static void test_lround(void)
 	CHECK(lroundf128((f128)0.4L) == 0, "lroundf128(0.4)");
 }
 
-/* ---- Bessel wrappers (double-backed) --------------------------------- */
 
 static void test_bessel(void)
 {
@@ -387,7 +381,6 @@ static void test_bessel(void)
 		      "ynf128");
 }
 
-/* ---- special values ------------------------------------------------- */
 
 static f128 make_inf(int negative)
 {
@@ -475,7 +468,6 @@ static void test_special(void)
 	}
 }
 
-/* ---- precision limit ------------------------------------------------ */
 
 static void test_precision_limit(void)
 {
@@ -492,7 +484,6 @@ static void test_precision_limit(void)
 	      "sqrtf128 rounds 1+2^-100 to 1 (64-bit significand)");
 }
 
-/* ---- decomposition and scaling -------------------------------------- */
 
 static void test_decompose(void)
 {
@@ -534,7 +525,6 @@ static void test_decompose(void)
 	}
 }
 
-/* ---- classification ------------------------------------------------- */
 
 static void test_classify(void)
 {
@@ -580,7 +570,6 @@ static void test_classify(void)
 	}
 }
 
-/* ---- strtof128 ------------------------------------------------------ */
 
 static void test_strto(void)
 {
@@ -664,7 +653,6 @@ static void test_strto(void)
 	}
 }
 
-/* ---- strfromf128 ---------------------------------------------------- */
 
 static void test_strfrom(void)
 {

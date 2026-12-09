@@ -38,7 +38,6 @@
 #include <string.h>
 #include <unistd.h>
 
-/* ---- /proc/self/maps parsing ------------------------------------------ */
 
 #define G2M_MAPS_LINE 512
 #define G2M_MAPS_PATH 192
@@ -160,7 +159,6 @@ static void g2m_maps_scan(g2m_maps_fn fn, void *arg)
 	close(fd);
 }
 
-/* ---- locating the ELF load base --------------------------------------- */
 
 struct g2m_mapping_query {
 	uintptr_t address;
@@ -236,7 +234,6 @@ static int g2m_mapping_for(uintptr_t address, uintptr_t *base_out,
 	return 0;
 }
 
-/* ---- validating mapped ranges ---------------------------------------- */
 
 struct g2m_range_query {
 	uintptr_t address;
@@ -279,7 +276,6 @@ static int g2m_range_readable(uintptr_t address, size_t length,
 	return 1;
 }
 
-/* ---- ELF DT_NEEDED inspection ---------------------------------------- */
 
 #define G2M_MAX_PHDR 128
 #define G2M_MAX_DYN 1024
@@ -419,7 +415,6 @@ static int g2m_object_is_glibc(uintptr_t base, uintptr_t base_end)
 	return needed_overflow ? G2M_CALLER_UNKNOWN : G2M_CALLER_MUSL;
 }
 
-/* ---- per-call-site cache --------------------------------------------- */
 
 /*
  * Direct-mapped cache with a seqlock per slot and a global generation.
@@ -499,7 +494,6 @@ static void g2m_caller_cache_put(uintptr_t address, int answer, uint64_t epoch)
 	__atomic_store_n(&e->version, v + 2, __ATOMIC_RELEASE);
 }
 
-/* ---- public entry points --------------------------------------------- */
 
 G2M_EXPORT int g2m_caller_is_glibc(const void *return_address)
 {

@@ -38,7 +38,6 @@ static int failures;
 		} \
 	} while (0)
 
-/* ---- preadv64v2 / pwritev64v2 ---------------------------------------- */
 
 static int test_vectored_io(void)
 {
@@ -68,7 +67,6 @@ static int test_vectored_io(void)
 		riov2[i].iov_len = 4;
 	}
 
-	/* Write at an explicit offset. */
 	memset(expect, 0, sizeof expect);
 	memcpy(expect + 5, wdata, sizeof wdata);
 	memset(got, 0, sizeof got);
@@ -98,7 +96,6 @@ static int test_vectored_io(void)
 	CHECK(memcmp(rdata, wdata, sizeof wdata) == 0);
 	CHECK(lseek(fd, 0, SEEK_CUR) == 17);
 
-	/* Same for pwritev64v2. */
 	CHECK(lseek(fd, 0, SEEK_SET) == 0);
 	n = pwritev64v2(fd, wiov, 3, -1, 0);
 	CHECK(n == 12);
@@ -164,7 +161,6 @@ static int test_vectored_io(void)
 	return 0;
 }
 
-/* ---- close_range / closefrom ---------------------------------------- */
 
 /* Each descriptor test runs in a child so it can freely use high fd
  * numbers and even close everything without disturbing the harness. */
@@ -313,7 +309,6 @@ static void child_close_range(void)
 			CHECK(f >= 0);
 	}
 
-	/* Invalid range and unknown flags. */
 	errno = 0;
 	CHECK(close_range(10, 9, 0) == -1 && errno == EINVAL);
 	errno = 0;
@@ -390,7 +385,6 @@ static void child_closefrom_zero(void)
 		close(fd);
 }
 
-/* ---- forced-ENOSYS fallbacks (seccomp) ------------------------------- */
 
 /* The child runs with preadv2/pwritev2/close_range returning ENOSYS:
  * preadv/pwritev must fall back as glibc does, close_range must report the
@@ -481,7 +475,6 @@ static void child_enosys_fallbacks(void)
 	}
 }
 
-/* ---- __sched_cpualloc / __sched_cpufree ------------------------------ */
 
 static void test_cpu_alloc(void)
 {

@@ -46,7 +46,6 @@ static void *must_sym(const char *name)
 	return p;
 }
 
-/* ---- global objects -------------------------------------------------- */
 
 static void test_errlist(void)
 {
@@ -105,7 +104,6 @@ static void test_herrlist(void)
 		check(list[i] != NULL, "h_errlist entry is non-NULL");
 }
 
-/* ---- BSD signal interfaces ------------------------------------------- */
 
 typedef int (*sigblock_fn)(int);
 typedef int (*sigsetmask_fn)(int);
@@ -229,7 +227,6 @@ static void test_sigstack(void)
 	      "sigreturn reports ENOSYS");
 }
 
-/* ---- twalk_r --------------------------------------------------------- */
 
 struct walk_counter {
 	const void *seen[128];
@@ -291,7 +288,6 @@ static void test_twalk_r(void)
 	check(c.leaves > 0, "twalk_r reports leaf visits");
 }
 
-/* ---- other legacy interfaces ----------------------------------------- */
 
 static void test_wcstoq(void)
 {

@@ -18,7 +18,6 @@ static int check_gnu_basename(void)
 	const char *lit = "/usr/lib/";
 	char buf[] = "/usr/lib/";
 
-	/* A string literal survives the call unchanged. */
 	if (strcmp(basename(lit), "") != 0) return 9;
 	if (strcmp(lit, "/usr/lib/") != 0) return 10;
 	if (strcmp(basename("/"), "") != 0) return 11;
