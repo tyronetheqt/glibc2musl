@@ -57,13 +57,10 @@ page](docs/glibc2musl-run.1) for the differences between the modes.
 
 ## How it works
 
-With `--shim`, a small loader stub execs musl's loader with
-`--preload libglibc2musl.so.1` (using the shim's path) and a library path
-that puts the shim directory first. Musl does the loading. The shim supplies
-selected glibc names and translates some calls and object layouts.
-`--shim --native` instead points the GNU interpreter path at musl inside
-Bubblewrap and sets `LD_PRELOAD` there. Some AppImage launches also take
-that path.
+Like [gcompat](https://git.adelielinux.org/adelie/gcompat), `--shim` uses a
+loader stub. It execs musl's loader with `libglibc2musl.so.1` preloaded and
+puts the shim directory first in the library path. `--shim --native` points
+the GNU interpreter path at musl inside Bubblewrap and sets `LD_PRELOAD`.
 
 The default launcher mounts a matching glibc loader and library directory
 inside Bubblewrap. Glibc then handles its own relocations, versioned symbols,
@@ -105,18 +102,6 @@ The build requires the LP64 ABI. Other architectures are rejected and
 unverified. The repo has Gentoo musl run notes and an Alpine 3.20 build job.
 Void-musl and other distro setups are unverified. The
 [application notes](docs/SHIM-APPS.md) are old smoke tests, not a support list.
-
-## What I'd try first
-
-Use a native musl build if one is available. If you need a shim, try your
-distro's [gcompat](https://git.adelielinux.org/adelie/gcompat) package first.
-It uses the same general loader-and-preload approach. I don't have results
-that show this shim is a better replacement.
-
-For apps that need glibc itself, I'd use a glibc chroot or container, or a
-Flatpak if the app comes that way. A full glibc userspace avoids the shim's
-ABI guesses. This project's Bubblewrap launcher can be handy for a quick
-test with real glibc, but it still shares most of the host.
 
 ## Working on it
 
