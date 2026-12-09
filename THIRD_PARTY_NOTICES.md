@@ -19,10 +19,6 @@ headers and the upstream files they name.
 | `src/lib/xdr_ext.c` | Derived from glibc Sun RPC. LGPL-2.1-or-later and the Oracle BSD notice below. |
 | `src/loader/loader.c` | Project code with a dual GPL-3.0-or-later or MIT grant. |
 
-The original [December 6 provenance notes](https://github.com/tyronetheqt/glibc2musl/blob/d740c5a/THIRD_PARTY_NOTICES.md)
-record an older comparison against the local glibc, musl and gcompat
-trees. It didn't cover everything in the current tree.
-
 ## Regents' BSD notice
 
 The following is the notice carried by glibc's FTS sources and

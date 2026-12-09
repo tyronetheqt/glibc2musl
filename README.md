@@ -99,9 +99,7 @@ and devices. It does not sandbox the app.
   `readelf` is available. The runtime mount isn't a whole glibc userspace.
 
 The build requires the LP64 ABI. Other architectures are rejected and
-unverified. The repo has Gentoo musl run notes and an Alpine 3.20 build job.
-Void-musl and other distro setups are unverified. The
-[application notes](docs/SHIM-APPS.md) are old smoke tests, not a support list.
+unverified. CI builds on Alpine 3.20.
 
 ## Working on it
 
@@ -111,7 +109,7 @@ glibc-linked tests if a development sysroot is available. See
 
 For packaging, `make install DESTDIR="$PWD/build/stage"` stages the shim,
 launcher, setup script and man pages. The install includes `glibc2musl`
-as an alias for `glibc2musl-run`. See the [release notes](docs/RELEASE.md)
+as an alias for `glibc2musl-run`. See [packaging and checks](docs/RELEASE.md)
 for details and the [design notes](docs/DESIGN.md) for source references.
 
 GPL-3.0-or-later. See [LICENSE](LICENSE) and

@@ -24,6 +24,3 @@ behind these wrappers.
 
 See the [mutex and rwlock fixtures](../tests/pthread_object.c) and the
 [clock tests](../tests/pthread_clock.c) for cases exercised in the tree.
-The [original design study](https://github.com/tyronetheqt/glibc2musl/blob/d740c5a/docs/PTHREAD-OBJECT-MODEL.md)
-has measured layouts and proposed work across more object types. It's also
-available as `git show d740c5a:docs/PTHREAD-OBJECT-MODEL.md`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate data-driven markdown fragments for docs/RESEARCH-SYMBOLS.md."""
+"""Summarize local symbol-analysis data as Markdown fragments."""
 from collections import Counter, defaultdict
 from pathlib import Path
 import re

@@ -27,7 +27,8 @@ hasn't set either Vulkan driver variable.
 
 ## Musl and the preload
 
-The [stub](../src/loader/loader.c) is a static PIE with two entry paths:
+The shim uses stock musl. The [stub](../src/loader/loader.c) is a static
+PIE with two entry paths:
 direct command-line invocation and kernel invocation as an ELF
 interpreter. It execs musl's loader with an absolute or relative path to the
 shim in `--preload`, plus `--library-path`. This is the plain `--shim`
@@ -56,9 +57,9 @@ environment even for scripts.
 
 - [stdio](../src/lib/stdio_io.c) uses musl streams. `_IO_fopen` is a
   wrapper, `_IO_link_in` is a no-op, and `_IO_file_attach` returns
-  `ENOTSUP`. Standard-stream objects, vtables and arbitrary inline
-  glibc `FILE` access aren't bridged. See the [FILE
-  notes](FILE-BRIDGE-PLAN.md).
+  `ENOTSUP`. The shim doesn't supply glibc's standard-stream objects or
+  libio vtables. A wrapper can't intercept direct reads of `FILE` fields
+  compiled into the caller.
 - [Pthread wrappers](PTHREAD-OBJECT-MODEL.md) handle some mutex and rwlock
   layouts. Condition waits pass the mutex's backing object to musl.
   `pthread_attr_setaffinity_np` rejects nonempty sets. The 16-byte
@@ -77,9 +78,9 @@ environment even for scripts.
 - [Loader wrappers](../src/lib/misc.c) ignore both the version in `dlvsym`
   and the namespace ID in `dlmopen`. [dlinfo](../src/lib/dl.c) reports
   only the base namespace; its search-info result has one origin entry,
-  and its TLS queries fail for objects with TLS. Musl handles `dlopen`.
-  Glibc's private loader and thread state are absent. See the
-  [versioning notes](SYMBOL-VERSIONS.md).
+  and its TLS queries fail for objects with TLS. Musl handles `dlopen`
+  and symbol relocation without enforcing the caller's `GLIBC_*`
+  versions. Glibc's private loader and thread state are absent.
 - [Allocator wrappers](../src/lib/malloc.c) return zeroed `mallinfo` data.
   `mtrace` does nothing and `mcheck` fails with `ENOSYS`. The exported
   legacy hook variables aren't called by musl's allocator.
@@ -100,7 +101,5 @@ disabled regardless of host state. The preload reports glibc `2.36` unless
 `G2M_GLIBC_VERSION` overrides it. That string doesn't select an ABI.
 
 Tests check individual calls and a few loader paths.
-[`glibc2musl-check`](../scripts/glibc2musl-check) uses the loader's `--list`
-mode to look for missing dependencies and flag some ABI mixing. It can't
-predict later `dlopen` calls or tell whether two matching names mean the
-same thing. It isn't installed by `make install`.
+See [checking symbols and libraries](RESEARCH-SYMBOLS.md) for what the loader
+can report before launch.

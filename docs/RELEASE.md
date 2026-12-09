@@ -1,20 +1,16 @@
-# Release notes
+# Packaging and checks
 
-The checkout reports `0.2.0`. It is unreleased; `v0.1.0` is the release tag
-in the repository history. See the [changelog](../CHANGELOG.md) for what
-changed. There are no ABI or compatibility guarantees.
+The checkout reports `0.2.0` (unreleased). See the [changelog](../CHANGELOG.md).
 
 x86-64 is the only architecture this tree targets. The build needs Linux,
 musl and LP64. The runtime launcher needs Bubblewrap and a matching
-glibc runtime. Gentoo musl smoke tests and the Alpine build job tell us
-about those runs, not which applications a release can support.
+glibc runtime.
 
 ## Packaging
 
 When bumping the version, check `Makefile`, both launcher scripts and their
-man-page headers. The loader has its own string (`glibc2musl loader 0.2`
-in this tree). The dependency checker still prints `0.1.0` in its text
-report.
+man-page headers. Check the version strings in the loader and dependency
+checker too.
 
 `make dist` creates `build/glibc2musl-0.2.0.tar.gz` by default. It packages
 committed `HEAD`, refuses a dirty checkout, and doesn't include ignored

@@ -1,37 +1,22 @@
-# Symbol counts from the old gcompat comparison
+# Checking symbols and libraries
 
-On December 5, 2026, the comparison used glibc 2.41 from Debian trixie,
-musl 1.2.6 and gcompat 1.1.0, all on x86-64. It counted dynamic symbol names
-after stripping versions. This predates much of this shim.
+Build the shim with `make`. To inspect one program, run the
+[dependency checker](../scripts/glibc2musl-check) from the checkout:
 
-The report counted 2,859 names in glibc's `libc.so.6` and 33 in its
-loader. Of those, 1,377 libc names and 30 loader names didn't appear in
-the combined musl and gcompat export lists. In a separate pass over
-125 Debian binaries, 52 of 680 distinct `GLIBC_*` import names were missing
-from the combined list. Large-file aliases and C23 functions accounted
-for much of the observed gap.
+```sh
+scripts/glibc2musl-check ./program
+```
 
-These are name counts for that input set. They don't account for object
-layouts, semantics, symbol versions or libraries loaded later. They don't
-rank this shim against gcompat or estimate how many programs will run.
-
-## Running a new check
-
-`nm -D --defined-only` and `readelf --dyn-syms -W` show exports and imports.
-`readelf -V` shows the version tables. The [original
-report](https://github.com/tyronetheqt/glibc2musl/blob/d740c5a/docs/RESEARCH-SYMBOLS.md)
-has the package versions, commands and full gap lists. It is also
-available as `git show d740c5a:docs/RESEARCH-SYMBOLS.md`. Its `vendor/`
-inputs aren't included in a source release.
-
-To see missing libraries and symbols with this shim, build it first and
-run the [corpus scanner](../scripts/shim-gap-scan) on local fixtures:
+It uses the stub's `--list` mode to check library resolution and flag
+some ABI mismatches. It returns 0 for OK, 1 for RISK and 2 for FAIL.
+For a directory of binaries, the [corpus scanner](../scripts/shim-gap-scan)
+groups missing libraries and symbols:
 
 ```sh
 scripts/shim-gap-scan --corpus /path/to/corpus --executables-only
 ```
 
-The scanner uses the shim loader's `--list` mode and aggregates the
-diagnostics. Use `--help` for library search and output options. This checks
-what gets loaded and resolved for the listing; it doesn't run the app's
-normal code paths.
+Use `readelf --dyn-syms -W` and `readelf -V` to inspect a binary's
+imports and version requirements. A name resolving under musl doesn't
+show that the version, layout or behavior matches glibc. A listing also
+can't predict which libraries the program will open later.
