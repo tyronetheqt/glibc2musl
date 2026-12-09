@@ -565,6 +565,358 @@ static void test_explicit_stacksize(void)
 	CHECK(ret == (void *)0x37);
 }
 
+/* ---- glibc pthread_attr_t layout bridge ------------------------------ */
+
+/* glibc's x86-64 struct pthread_attr, as stored in pthread_attr_t. */
+struct glibc_attr_view {
+	int sched_priority;
+	int schedpolicy;
+	int flags;
+	int pad;
+	size_t guardsize;
+	void *stackaddr;
+	size_t stacksize;
+	void *extension;
+	void *unused;
+};
+
+#define GA_DETACHSTATE 0x0001
+#define GA_NOTINHERITSCHED 0x0002
+#define GA_SCOPEPROCESS 0x0004
+#define GA_STACKADDR 0x0008
+
+struct attr_canary {
+	unsigned char pre[16];
+	pthread_attr_t attr;
+	unsigned char post[16];
+};
+
+static void canary_fill(struct attr_canary *c)
+{
+	memset(c->pre, 0xa5, sizeof c->pre);
+	memset(c->post, 0x5a, sizeof c->post);
+}
+
+static int canary_ok(const struct attr_canary *c)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof c->pre; i++)
+		if (c->pre[i] != 0xa5)
+			return 0;
+	for (i = 0; i < sizeof c->post; i++)
+		if (c->post[i] != 0x5a)
+			return 0;
+	return 1;
+}
+
+static void view_get(struct glibc_attr_view *v, const pthread_attr_t *a)
+{
+	memcpy(v, a, sizeof *v);
+}
+
+static void view_put(pthread_attr_t *a, const struct glibc_attr_view *v)
+{
+	memcpy(a, v, sizeof *v);
+}
+
+static void test_attr_glibc_layout(void)
+{
+	struct attr_canary c;
+	struct glibc_attr_view v;
+	size_t size = 0;
+	int state = -1, inherit = -1, scope = -1;
+
+	_Static_assert(sizeof(struct glibc_attr_view) == sizeof(pthread_attr_t),
+		       "glibc and musl pthread_attr_t sizes differ");
+
+	note("test_attr_glibc_layout");
+	canary_fill(&c);
+	CHECK(pthread_attr_init(&c.attr) == 0);
+	CHECK(canary_ok(&c));
+	view_get(&v, &c.attr);
+	/* glibc's pthread_attr_init zeroes everything but the guard size. */
+	CHECK(v.sched_priority == 0);
+	CHECK(v.schedpolicy == 0);
+	CHECK(v.flags == 0);
+	CHECK(v.guardsize == (size_t)sysconf(_SC_PAGESIZE));
+	CHECK(v.stackaddr == NULL);
+	CHECK(v.stacksize == 0);
+	CHECK(v.extension == NULL);
+
+	CHECK(pthread_attr_getdetachstate(&c.attr, &state) == 0);
+	CHECK(state == PTHREAD_CREATE_JOINABLE);
+	CHECK(pthread_attr_setdetachstate(&c.attr,
+					 PTHREAD_CREATE_DETACHED) == 0);
+	view_get(&v, &c.attr);
+	CHECK((v.flags & GA_DETACHSTATE) != 0);
+	CHECK(pthread_attr_getdetachstate(&c.attr, &state) == 0);
+	CHECK(state == PTHREAD_CREATE_DETACHED);
+	CHECK(pthread_attr_setdetachstate(&c.attr,
+					 PTHREAD_CREATE_JOINABLE) == 0);
+	CHECK(pthread_attr_setdetachstate(&c.attr, 7) == EINVAL);
+
+	CHECK(pthread_attr_setguardsize(&c.attr, 32768) == 0);
+	CHECK(pthread_attr_getguardsize(&c.attr, &size) == 0);
+	CHECK(size == 32768);
+	view_get(&v, &c.attr);
+	CHECK(v.guardsize == 32768);
+
+	CHECK(pthread_attr_getstacksize(&c.attr, &size) == 0);
+	CHECK(size >= 128 * 1024 && size <= 32 * 1024 * 1024);
+	CHECK(pthread_attr_setstacksize(&c.attr, 256 * 1024) == 0);
+	CHECK(pthread_attr_getstacksize(&c.attr, &size) == 0);
+	CHECK(size == 256 * 1024);
+	view_get(&v, &c.attr);
+	CHECK(v.stacksize == 256 * 1024);
+	CHECK(pthread_attr_setstacksize(&c.attr, 1024) == EINVAL);
+
+	CHECK(pthread_attr_setinheritsched(&c.attr,
+					  PTHREAD_EXPLICIT_SCHED) == 0);
+	view_get(&v, &c.attr);
+	CHECK((v.flags & GA_NOTINHERITSCHED) != 0);
+	CHECK(pthread_attr_getinheritsched(&c.attr, &inherit) == 0);
+	CHECK(inherit == PTHREAD_EXPLICIT_SCHED);
+	CHECK(pthread_attr_setinheritsched(&c.attr, 9) == EINVAL);
+
+	CHECK(pthread_attr_getscope(&c.attr, &scope) == 0);
+	CHECK(scope == PTHREAD_SCOPE_SYSTEM);
+	view_get(&v, &c.attr);
+	CHECK(pthread_attr_setscope(&c.attr, PTHREAD_SCOPE_PROCESS) == ENOTSUP);
+	{
+		struct glibc_attr_view after;
+
+		view_get(&after, &c.attr);
+		CHECK(memcmp(&v, &after, sizeof v) == 0);
+	}
+
+	CHECK(pthread_attr_destroy(&c.attr) == 0);
+	CHECK(canary_ok(&c));
+}
+
+static void test_attr_raw_layout(void)
+{
+	pthread_attr_t a;
+	struct glibc_attr_view v;
+	struct sched_param sp;
+	char stack[64 * 1024];
+	void *addr = NULL;
+	size_t size = 0;
+	int state = -1, policy = -1, inherit = -1, scope = -1;
+
+	note("test_attr_raw_layout");
+	/* A glibc-layout object written field by field must read back through
+	 * the shim's accessors. */
+	memset(&v, 0, sizeof v);
+	v.schedpolicy = SCHED_OTHER;
+	v.flags = GA_DETACHSTATE | GA_NOTINHERITSCHED;
+	v.guardsize = 0x4000;
+	v.stackaddr = stack + sizeof stack;
+	v.stacksize = sizeof stack;
+	view_put(&a, &v);
+
+	CHECK(pthread_attr_getdetachstate(&a, &state) == 0);
+	CHECK(state == PTHREAD_CREATE_DETACHED);
+	CHECK(pthread_attr_getinheritsched(&a, &inherit) == 0);
+	CHECK(inherit == PTHREAD_EXPLICIT_SCHED);
+	CHECK(pthread_attr_getguardsize(&a, &size) == 0);
+	CHECK(size == 0x4000);
+	CHECK(pthread_attr_getstacksize(&a, &size) == 0);
+	CHECK(size == sizeof stack);
+	CHECK(pthread_attr_getstack(&a, &addr, &size) == 0);
+	CHECK(addr == stack);
+	CHECK(size == sizeof stack);
+	CHECK(pthread_attr_getstackaddr(&a, &addr) == 0);
+	CHECK(addr == stack);
+	CHECK(pthread_attr_getschedpolicy(&a, &policy) == 0);
+	CHECK(policy == SCHED_OTHER);
+	CHECK(pthread_attr_getscope(&a, &scope) == 0);
+	CHECK(scope == PTHREAD_SCOPE_SYSTEM);
+	CHECK(pthread_attr_getschedparam(&a, &sp) == 0);
+	CHECK(sp.sched_priority == 0);
+
+	/* Setters must land on those same offsets. */
+	memset(&v, 0, sizeof v);
+	view_put(&a, &v);
+	CHECK(pthread_attr_setstack(&a, stack, sizeof stack) == 0);
+	view_get(&v, &a);
+	CHECK(v.stackaddr == stack + sizeof stack);
+	CHECK(v.stacksize == sizeof stack);
+	CHECK((v.flags & GA_STACKADDR) != 0);
+
+	memset(&v, 0, sizeof v);
+	view_put(&a, &v);
+	CHECK(pthread_attr_setstackaddr(&a, stack) == 0);
+	view_get(&v, &a);
+	CHECK(v.stackaddr == stack);
+	CHECK((v.flags & GA_STACKADDR) != 0);
+
+	CHECK(pthread_attr_getschedpolicy(&a, &policy) == 0);
+	CHECK(policy == SCHED_OTHER);
+	sp.sched_priority = 0;
+	CHECK(pthread_attr_setschedparam(&a, &sp) == 0);
+	CHECK(pthread_attr_setschedpolicy(&a, SCHED_RR) == 0);
+	view_get(&v, &a);
+	CHECK(v.schedpolicy == SCHED_RR);
+}
+
+static void *attr_probe_thread(void *arg)
+{
+	return arg;
+}
+
+/*
+ * glibc's struct sched_param is one int (4-byte alignment); musl's is much
+ * larger and 8-byte aligned.  Force the caller's object to sit at 4 mod 8 so
+ * an access through musl's type is caught by the alignment sanitizer.
+ */
+static void test_attr_schedparam_alignment(void)
+{
+	struct {
+		int pad;
+		struct sched_param param;
+	} __attribute__((aligned(8))) s;
+	pthread_attr_t a;
+
+	note("test_attr_schedparam_alignment");
+	memset(&s, 0, sizeof s);
+	CHECK(((unsigned long)&s.param & 7) == 4);
+	CHECK(pthread_attr_init(&a) == 0);
+	CHECK(pthread_attr_setschedpolicy(&a, SCHED_OTHER) == 0);
+	CHECK(pthread_attr_setschedparam(&a, &s.param) == 0);
+	s.param.sched_priority = 0;
+	CHECK(pthread_attr_getschedparam(&a, &s.param) == 0);
+	CHECK(s.param.sched_priority == 0);
+	CHECK(pthread_attr_destroy(&a) == 0);
+}
+
+static void test_attr_getattr_np(void)
+{
+	struct attr_canary got;
+	pthread_attr_t a;
+	pthread_t t;
+	void *ret = NULL, *base = NULL;
+	size_t size = 0, guard = 0;
+	int state = -1;
+
+	note("test_attr_getattr_np");
+	CHECK(pthread_attr_init(&a) == 0);
+	CHECK(pthread_attr_setstacksize(&a, 256 * 1024) == 0);
+	CHECK(pthread_attr_setguardsize(&a, 16 * 1024) == 0);
+	CHECK(pthread_create(&t, &a, attr_probe_thread, (void *)0x77) == 0);
+	CHECK(pthread_attr_destroy(&a) == 0);
+
+	canary_fill(&got);
+	CHECK(pthread_getattr_np(t, &got.attr) == 0);
+	CHECK(canary_ok(&got));
+	CHECK(pthread_attr_getstack(&got.attr, &base, &size) == 0);
+	CHECK(base != NULL);
+	CHECK((char *)base + size > (char *)base);
+	CHECK(size >= 128 * 1024);
+	CHECK(size <= 1024 * 1024);
+	CHECK(pthread_attr_getguardsize(&got.attr, &guard) == 0);
+	CHECK(guard >= 4096 && guard <= 64 * 1024);
+	CHECK(pthread_attr_getdetachstate(&got.attr, &state) == 0);
+	CHECK(state == PTHREAD_CREATE_JOINABLE);
+	CHECK(pthread_attr_destroy(&got.attr) == 0);
+	CHECK(canary_ok(&got));
+
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == (void *)0x77);
+}
+
+static void test_attr_create_bridge(void)
+{
+	struct glibc_attr_view v;
+	pthread_attr_t a;
+	pthread_t t;
+	void *ret = NULL, *base = NULL;
+	size_t size = 0;
+	int r;
+
+	note("test_attr_create_bridge");
+	/* pthread_create must read the glibc layout, not musl's word 0. */
+	memset(&v, 0, sizeof v);
+	v.guardsize = 4096;
+	v.stacksize = 512 * 1024;
+	view_put(&a, &v);
+	CHECK(pthread_create(&t, &a, attr_probe_thread, (void *)0x55) == 0);
+
+	CHECK(pthread_getattr_np(t, &a) == 0);
+	r = pthread_attr_getstack(&a, &base, &size);
+	CHECK(r == 0);
+	if (r == 0) {
+		CHECK(base != NULL);
+		CHECK(size >= 256 * 1024);
+		CHECK(size <= 1024 * 1024);
+	}
+	CHECK(pthread_attr_destroy(&a) == 0);
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == (void *)0x55);
+}
+
+static void test_attr_unsupported_canaries(void)
+{
+	struct {
+		unsigned char pre[16];
+		cpu_set_t set;
+		unsigned char post[16];
+	} cs;
+	struct {
+		unsigned char pre[16];
+		sigset_t mask;
+		unsigned char post[16];
+	} sm;
+	pthread_attr_t a;
+	unsigned char before[sizeof(pthread_attr_t)];
+	size_t i;
+
+	note("test_attr_unsupported_canaries");
+	memset(&cs, 0x3c, sizeof cs);
+	memset(&sm, 0x3c, sizeof sm);
+	CHECK(pthread_attr_init(&a) == 0);
+	memcpy(before, &a, sizeof a);
+
+	CHECK(pthread_attr_getaffinity_np(&a, sizeof cs.set, &cs.set)
+	      == ENOTSUP);
+	CHECK(pthread_attr_setaffinity_np(&a, sizeof cs.set, &cs.set)
+	      == ENOTSUP);
+	CHECK(memcmp(before, &a, sizeof a) == 0);
+	for (i = 0; i < sizeof cs.pre; i++) {
+		CHECK(cs.pre[i] == 0x3c);
+		CHECK(cs.post[i] == 0x3c);
+	}
+
+	CHECK(pthread_attr_getsigmask_np(&a, &sm.mask) == ENOTSUP);
+	CHECK(pthread_attr_setsigmask_np(&a, &sm.mask) == ENOTSUP);
+	CHECK(memcmp(before, &a, sizeof a) == 0);
+	for (i = 0; i < sizeof sm.pre; i++) {
+		CHECK(sm.pre[i] == 0x3c);
+		CHECK(sm.post[i] == 0x3c);
+	}
+
+	CHECK(pthread_attr_destroy(&a) == 0);
+}
+
+static void test_attr_default_np(void)
+{
+	pthread_attr_t a;
+	struct glibc_attr_view v;
+	size_t size = 0;
+
+	note("test_attr_default_np");
+	CHECK(pthread_getattr_default_np(&a) == 0);
+	view_get(&v, &a);
+	CHECK(v.extension == NULL);
+	CHECK(v.stackaddr == NULL);
+	CHECK((v.flags & GA_STACKADDR) == 0);
+	CHECK(pthread_attr_getstacksize(&a, &size) == 0);
+	CHECK(size >= 128 * 1024 && size <= 32 * 1024 * 1024);
+	CHECK(pthread_attr_getguardsize(&a, &size) == 0);
+	CHECK(size <= 1024 * 1024);
+	CHECK(pthread_attr_destroy(&a) == 0);
+}
+
 
 static void test_init_attr(void)
 {
@@ -1027,6 +1379,13 @@ int main(void)
 	test_foreign_tp();
 	test_default_stack();
 	test_explicit_stacksize();
+	test_attr_glibc_layout();
+	test_attr_raw_layout();
+	test_attr_schedparam_alignment();
+	test_attr_getattr_np();
+	test_attr_create_bridge();
+	test_attr_unsupported_canaries();
+	test_attr_default_np();
 	test_init_attr();
 	test_adaptive();
 	test_destroy();

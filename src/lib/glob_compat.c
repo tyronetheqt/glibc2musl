@@ -328,30 +328,36 @@ static char *g2m_join(const char *prefix, size_t plen,
 	return s;
 }
 
+static int g2m_push_literal(const char *pattern, struct g2m_strvec *out)
+{
+	char *copy = strdup(pattern);
+
+	if (!copy)
+		return GLOB_NOSPACE;
+	if (g2m_vec_push(out, copy) != 0) {
+		free(copy);
+		return GLOB_NOSPACE;
+	}
+	return 0;
+}
+
 static int g2m_brace_expand(const char *pattern, int noescape,
 			   struct g2m_strvec *out, unsigned depth, int *had)
 {
 	const char *open, *close, *alt, *end;
 	size_t plen;
-	char *copy;
 	int rc;
 
-	if (depth > G2M_BRACE_MAX_DEPTH) {
-		copy = strdup(pattern);
-		return copy && !g2m_vec_push(out, copy) ? 0 : GLOB_NOSPACE;
-	}
+	if (depth > G2M_BRACE_MAX_DEPTH)
+		return g2m_push_literal(pattern, out);
 
 	open = g2m_brace_open(pattern, noescape);
-	if (!open) {
-		copy = strdup(pattern);
-		return copy && !g2m_vec_push(out, copy) ? 0 : GLOB_NOSPACE;
-	}
+	if (!open)
+		return g2m_push_literal(pattern, out);
 	close = g2m_brace_close(open + 1, noescape);
-	if (!close) {
+	if (!close)
 		/* An unmatched '{' is literal, as in glibc. */
-		copy = strdup(pattern);
-		return copy && !g2m_vec_push(out, copy) ? 0 : GLOB_NOSPACE;
-	}
+		return g2m_push_literal(pattern, out);
 
 	*had = 1;
 	plen = (size_t)(open - pattern);

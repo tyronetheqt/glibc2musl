@@ -151,6 +151,7 @@ int main(void)
 	empty = backtrace_symbols(frames, 0);
 	free(empty);
 	backtrace_symbols_fd(frames, 0, STDOUT_FILENO);
+	backtrace_symbols_fd(NULL, 0, STDOUT_FILENO);
 
 	len = snprintf(NULL, 0, "%d", n);
 	CHECK(len > 0);

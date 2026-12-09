@@ -39,10 +39,6 @@
  *     pthread_yield                            (glibc's is sched_yield)
  *     pthread_clockjoin_np                     (clock conversion + musl
  *                                               pthread_timedjoin_np)
- *     pthread_attr_getstackaddr/setstackaddr   (deprecated pair mapped onto
- *                                               musl's getstack/setstack; the
- *                                               stored address is the stack
- *                                               base, as glibc defines it)
  *     __pthread_get_minstack                   (conservative constant: the
  *                                               musl PTHREAD_STACK_MIN rounded
  *                                               to a page plus a guard page,
@@ -72,7 +68,6 @@
  *       protection)
  *
  *   Already provided by musl (do not redefine):
- *     pthread_getattr_default_np, pthread_setattr_default_np,
  *     pthread_condattr_setclock/getclock, pthread_mutexattr_getprotocol/
  *     setprotocol, pthread_mutex_getprioceiling/setprioceiling,
  *     pthread_getname_np/setname_np, pthread_getaffinity_np/setaffinity_np,
@@ -168,46 +163,10 @@ G2M_EXPORT int pthread_attr_setsigmask_np(pthread_attr_t *attr,
 }
 
 /*
- * Deprecated glibc pair.  glibc stores a stack base address and a separate
- * size; musl's getstack/setstack use the same base-address convention, so the
- * mapping is direct.  setstackaddr keeps the size already in the attribute
- * (pthread_attr_init supplies the default), because musl's setstack rejects a
- * zero size.
+ * Deprecated glibc pair and the standard attribute accessors are bridged
+ * in src/lib/pthread_object.c, where the glibc pthread_attr_t layout is
+ * interpreted for glibc-classified callers.
  */
-G2M_EXPORT int pthread_attr_getstackaddr(const pthread_attr_t *attr,
-					void **stackaddr)
-{
-	size_t size;
-	int r;
-
-	if (!attr || !stackaddr) return EINVAL;
-	r = pthread_attr_getstack(attr, stackaddr, &size);
-	/*
-	 * musl reports EINVAL while no stack address is stored; glibc's
-	 * deprecated getter simply returns a null address in that case.
-	 */
-	if (r == EINVAL && pthread_attr_getstacksize(attr, &size) == 0) {
-		*stackaddr = NULL;
-		return 0;
-	}
-	return r;
-}
-
-G2M_EXPORT int pthread_attr_setstackaddr(pthread_attr_t *attr,
-					void *stackaddr)
-{
-	size_t size;
-	int r;
-
-	if (!attr) return EINVAL;
-	/*
-	 * musl's getstack fails with EINVAL until a stack address is set, so
-	 * read the size through getstacksize, which works on a fresh attr.
-	 */
-	r = pthread_attr_getstacksize(attr, &size);
-	if (r) return r;
-	return pthread_attr_setstack(attr, stackaddr, size);
-}
 
 /*
  * glibc's kind names are aliases of the type names (same function, same

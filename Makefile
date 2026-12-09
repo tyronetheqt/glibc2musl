@@ -55,8 +55,8 @@ THIRD_PARTY_NOTICES := $(wildcard NOTICE NOTICE.md NOTICE.txt \
 	THIRD_PARTY_NOTICES THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES.txt)
 
 .PHONY: all clean check check-arch check-native check-shim check-shimlibs \
-	check-shim-appimage check-runtime check-install check-clean check-mvec \
-	check-release check-sanitize dist install help validate-build \
+	check-shim-appimage check-runtime check-userland check-install check-clean \
+	check-mvec check-release check-sanitize dist install help validate-build \
 	validate-toolchain
 
 all: $(LOADER) $(SHIM) $(EXTRA_LIBS) $(LIBM)
@@ -152,6 +152,21 @@ check-runtime:
 	case $$status in \
 		0) ;; \
 		77) echo "make check-runtime: skipped (glibc runtime or bwrap unavailable)";; \
+		*) exit $$status;; \
+	esac
+
+check-userland:
+	@status=0; \
+	BUILD="$(abspath $(BUILD))" \
+	G2M_ROOTFS="$(G2M_ROOTFS)" \
+	G2M_APP_LIBS="$(G2M_APP_LIBS)" \
+	G2M_GLIBC_RUNTIME="$(G2M_GLIBC_RUNTIME)" \
+	G2M_MUSL_LOADER="$(MUSL_LOADER)" \
+	G2M_KEEP="$(G2M_KEEP)" \
+		sh tests/userland-session.sh || status=$$?; \
+	case $$status in \
+		0) ;; \
+		77) echo "make check-userland: skipped (userland fixtures, bwrap or musl unavailable)";; \
 		*) exit $$status;; \
 	esac
 
@@ -279,6 +294,7 @@ help:
 		'  check-mvec      run glibc-linked libmvec consumption tests (needs G2M_GLIBC_SYSROOT)' \
 		'  check-shimlibs  test the companion shims (selinux, utempter, sigsegv)' \
 		'  check-runtime   run runtime launcher integration tests (needs bwrap + runtime)' \
+		'  check-userland  run a whole-userland session in bwrap (needs G2M_ROOTFS, G2M_APP_LIBS, G2M_GLIBC_RUNTIME)' \
 		'  check-shim-appimage  run opt-in shim AppImage fixture tests' \
 		'  check-release   verify a clean copy of the working tree as a release candidate' \
 		'  check-sanitize  run shim tests under the available sanitizers' \

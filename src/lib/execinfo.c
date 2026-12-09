@@ -340,6 +340,8 @@ G2M_EXPORT void backtrace_symbols_fd(void *const *array, int size, int fd)
 {
 	int cnt;
 
+	if (array == NULL)
+		return;
 	for (cnt = 0; cnt < size; cnt++) {
 		struct iovec iov[9];
 		Dl_info info;
@@ -348,7 +350,7 @@ G2M_EXPORT void backtrace_symbols_fd(void *const *array, int size, int fd)
 		unsigned long addr = (unsigned long)array[cnt];
 		int n = 0;
 
-		if (array != NULL && dladdr(array[cnt], &info)
+		if (dladdr(array[cnt], &info)
 		    && info.dli_fname != NULL && info.dli_fname[0] != '\0') {
 			iov[n].iov_base = (void *)info.dli_fname;
 			iov[n++].iov_len = strlen(info.dli_fname);

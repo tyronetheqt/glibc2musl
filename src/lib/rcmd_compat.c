@@ -23,8 +23,8 @@
  *
  * musl has none of these symbols.  ruserok/iruserok live in
  * netgroup.c and __rcmd_errstr in misc_internal2.c; the reserved-port
- * helper (glibc's rresvport) is private to this file because rcmd is
- * its only user here.
+ * helper (glibc's rresvport) is private to this file because rcmd and
+ * rexec are its only users here.
  */
 #include "g2m.h"
 
@@ -714,8 +714,9 @@ G2M_EXPORT int rexec_af(char **ahost, int rport, const char *name,
 		port = 0;
 	} else {
 		socklen_t len;
+		int lport = IPPORT_RESERVED - 1;
 
-		s2 = socket(ai->ai_family, ai->ai_socktype, 0);
+		s2 = g2m_rresvport(&lport, ai->ai_family);
 		if (s2 < 0)
 			goto bad;
 		if (listen(s2, 1) < 0) {

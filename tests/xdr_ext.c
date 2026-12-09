@@ -1479,6 +1479,35 @@ static void test_rpcsvc_xdr(void)
 		CHECK(res2 == 999);
 	}
 
+	/* A failed decode after xdr_reference allocated the port must
+	 * free it and leave the caller's pointer null. */
+	{
+		struct rmtcallres r, r2, r3;
+		u_long port = 4321;
+		int res = 999;
+
+		memset(&r, 0, sizeof r);
+		r.port_ptr = &port;
+		r.results_ptr = (caddr_t)&res;
+		r.xdr_results = (xdrproc_t)p_xdr_int;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(p_xdr_rmtcallres(&x, &r));
+
+		/* Port and resultslen decode; the results int is truncated. */
+		memset(&r2, 0, sizeof r2);
+		r2.results_ptr = (caddr_t)&res;
+		r2.xdr_results = (xdrproc_t)p_xdr_int;
+		mem_create(&x, buf, (u_int)(used(&x, buf) - 1), XDR_DECODE);
+		CHECK(!p_xdr_rmtcallres(&x, &r2));
+		CHECK(r2.port_ptr == NULL);
+
+		/* resultslen itself is truncated. */
+		memset(&r3, 0, sizeof r3);
+		mem_create(&x, buf, 5, XDR_DECODE);
+		CHECK(!p_xdr_rmtcallres(&x, &r3));
+		CHECK(r3.port_ptr == NULL);
+	}
+
 	/* Truncated decodes must fail rather than read past the buffer. */
 	{
 		struct pmap p = { 1, 2, 3, 4 }, q;

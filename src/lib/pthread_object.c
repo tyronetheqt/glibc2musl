@@ -40,6 +40,7 @@
 #include <limits.h>
 #include <link.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -518,9 +519,27 @@ struct g2m_real_pthread {
 		      void *(*)(void *), void *);
 	int (*thread_attr_init)(pthread_attr_t *);
 	int (*thread_attr_destroy)(pthread_attr_t *);
+	int (*thread_attr_getdetachstate)(const pthread_attr_t *, int *);
+	int (*thread_attr_setdetachstate)(pthread_attr_t *, int);
+	int (*thread_attr_getguardsize)(const pthread_attr_t *, size_t *);
+	int (*thread_attr_setguardsize)(pthread_attr_t *, size_t);
+	int (*thread_attr_getschedparam)(const pthread_attr_t *,
+					struct sched_param *);
+	int (*thread_attr_setschedparam)(pthread_attr_t *,
+					 const struct sched_param *);
+	int (*thread_attr_getschedpolicy)(const pthread_attr_t *, int *);
+	int (*thread_attr_setschedpolicy)(pthread_attr_t *, int);
+	int (*thread_attr_getinheritsched)(const pthread_attr_t *, int *);
+	int (*thread_attr_setinheritsched)(pthread_attr_t *, int);
+	int (*thread_attr_getscope)(const pthread_attr_t *, int *);
+	int (*thread_attr_setscope)(pthread_attr_t *, int);
 	int (*thread_attr_getstack)(const pthread_attr_t *, void **, size_t *);
+	int (*thread_attr_setstack)(pthread_attr_t *, void *, size_t);
 	int (*thread_attr_getstacksize)(const pthread_attr_t *, size_t *);
 	int (*thread_attr_setstacksize)(pthread_attr_t *, size_t);
+	int (*getattr_np)(pthread_t, pthread_attr_t *);
+	int (*getattr_default_np)(pthread_attr_t *);
+	int (*setattr_default_np)(const pthread_attr_t *);
 };
 
 static struct g2m_real_pthread g2m_real_fns;
@@ -576,11 +595,37 @@ static struct g2m_real_pthread *g2m_real(void)
 		G2M_RESOLVE(create, "pthread_create");
 		G2M_RESOLVE(thread_attr_init, "pthread_attr_init");
 		G2M_RESOLVE(thread_attr_destroy, "pthread_attr_destroy");
+		G2M_RESOLVE(thread_attr_getdetachstate,
+			    "pthread_attr_getdetachstate");
+		G2M_RESOLVE(thread_attr_setdetachstate,
+			    "pthread_attr_setdetachstate");
+		G2M_RESOLVE(thread_attr_getguardsize,
+			    "pthread_attr_getguardsize");
+		G2M_RESOLVE(thread_attr_setguardsize,
+			    "pthread_attr_setguardsize");
+		G2M_RESOLVE(thread_attr_getschedparam,
+			    "pthread_attr_getschedparam");
+		G2M_RESOLVE(thread_attr_setschedparam,
+			    "pthread_attr_setschedparam");
+		G2M_RESOLVE(thread_attr_getschedpolicy,
+			    "pthread_attr_getschedpolicy");
+		G2M_RESOLVE(thread_attr_setschedpolicy,
+			    "pthread_attr_setschedpolicy");
+		G2M_RESOLVE(thread_attr_getinheritsched,
+			    "pthread_attr_getinheritsched");
+		G2M_RESOLVE(thread_attr_setinheritsched,
+			    "pthread_attr_setinheritsched");
+		G2M_RESOLVE(thread_attr_getscope, "pthread_attr_getscope");
+		G2M_RESOLVE(thread_attr_setscope, "pthread_attr_setscope");
 		G2M_RESOLVE(thread_attr_getstack, "pthread_attr_getstack");
+		G2M_RESOLVE(thread_attr_setstack, "pthread_attr_setstack");
 		G2M_RESOLVE(thread_attr_getstacksize,
 			    "pthread_attr_getstacksize");
 		G2M_RESOLVE(thread_attr_setstacksize,
 			    "pthread_attr_setstacksize");
+		G2M_RESOLVE(getattr_np, "pthread_getattr_np");
+		G2M_RESOLVE(getattr_default_np, "pthread_getattr_default_np");
+		G2M_RESOLVE(setattr_default_np, "pthread_setattr_default_np");
 #undef G2M_RESOLVE
 		__atomic_store_n(&g2m_real_state, 2, __ATOMIC_RELEASE);
 		return &g2m_real_fns;
@@ -1903,7 +1948,7 @@ G2M_EXPORT int __pthread_rwlock_unlock(pthread_rwlock_t *rw)
 	return g2m_rwlock_op_impl(rw, G2M_CALLER_IS_GLIBC(), G2M_RW_UNLOCK);
 }
 
-/* ---- thread creation and stack defaults ----------------------------- */
+/* ---- thread attributes ---------------------------------------------- */
 
 /*
  * glibc sizes a default thread stack from RLIMIT_STACK (pthread_early_init:
@@ -1914,15 +1959,8 @@ G2M_EXPORT int __pthread_rwlock_unlock(pthread_rwlock_t *rw)
  * overflows on its first deep thread.
  *
  * Only glibc-classified callers are changed; musl callers keep musl's
- * default.  An explicit stack size is left alone, and so is an explicit
- * stack address, which pthread_attr_setstack always pairs with a size.
- * Sizes are applied to a copy of the attribute through musl's own
+ * default.  Sizes are applied to a copy of the attribute through musl's own
  * pthread_attr_setstacksize, never by writing musl's attribute fields.
- *
- * Limitation: through the public attribute API, a caller that sets exactly
- * musl's current default size is indistinguishable from one that never
- * touched the attribute, and is therefore treated as the default.  Any
- * other explicit size, in particular every smaller one, is honored.
  */
 #define G2M_GLIBC_STACK_MIN (128 * 1024)
 #define G2M_GLIBC_STACK_MAX (32 * 1024 * 1024)
@@ -1945,16 +1983,583 @@ static size_t g2m_glibc_stacksize(void)
 	return size;
 }
 
-static size_t g2m_musl_default_stacksize(struct g2m_real_pthread *r)
-{
-	pthread_attr_t a;
-	size_t size = 0;
+/*
+ * glibc's x86-64 struct pthread_attr (sysdeps/nptl/internaltypes.h), as
+ * stored in the public 56-byte pthread_attr_t:
+ *
+ *    0  struct sched_param schedparam   (int sched_priority)
+ *    4  int schedpolicy
+ *    8  int flags
+ *   16  size_t guardsize
+ *   24  void *stackaddr                 (top of the stack, grows down)
+ *   32  size_t stacksize
+ *   40  struct pthread_attr_extension *extension
+ *   48  void *unused
+ *
+ * The affinity map, its size and the signal mask live in the heap
+ * extension.  This shim never allocates one and refuses those requests
+ * (ENOTSUP), so a non-NULL extension is neither trusted nor freed.
+ *
+ * musl's pthread_attr_t is seven words with unrelated meanings, so for a
+ * glibc-classified caller the object stays in glibc layout and is
+ * translated to musl only inside pthread_create/pthread_getattr_np.
+ * musl-classified callers are forwarded to musl unchanged.
+ */
+struct g2m_glibc_attr {
+	int sched_priority;	/* 0 */
+	int schedpolicy;	/* 4 */
+	int flags;		/* 8 */
+	int pad;		/* 12 */
+	size_t guardsize;	/* 16 */
+	void *stackaddr;	/* 24 */
+	size_t stacksize;	/* 32 */
+	void *extension;	/* 40 */
+	void *unused;		/* 48 */
+};
 
-	if (r->thread_attr_init(&a) != 0)
+_Static_assert(sizeof(struct g2m_glibc_attr) == 56,
+	       "glibc x86-64 pthread_attr_t is 56 bytes");
+_Static_assert(sizeof(pthread_attr_t) == 56,
+	       "musl x86-64 pthread_attr_t is 56 bytes");
+_Static_assert(offsetof(struct g2m_glibc_attr, guardsize) == 16,
+	       "glibc pthread_attr guardsize offset");
+_Static_assert(offsetof(struct g2m_glibc_attr, stackaddr) == 24,
+	       "glibc pthread_attr stackaddr offset");
+_Static_assert(offsetof(struct g2m_glibc_attr, stacksize) == 32,
+	       "glibc pthread_attr stacksize offset");
+_Static_assert(offsetof(struct g2m_glibc_attr, extension) == 40,
+	       "glibc pthread_attr extension offset");
+
+/* ATTR_FLAG_* from glibc's sysdeps/nptl/internaltypes.h. */
+#define G2M_GA_DETACHSTATE 0x0001
+#define G2M_GA_NOTINHERITSCHED 0x0002
+#define G2M_GA_SCOPEPROCESS 0x0004
+#define G2M_GA_STACKADDR 0x0008
+#define G2M_GA_OLDATTR 0x0010
+#define G2M_GA_SCHED_SET 0x0020
+#define G2M_GA_POLICY_SET 0x0040
+#define G2M_GA_DO_RSEQ 0x0080
+
+/* glibc's PTHREAD_STACK_MIN on x86-64. */
+#define G2M_GLIBC_PTHREAD_STACK_MIN 16384
+
+static void g2m_ga_get(struct g2m_glibc_attr *g, const pthread_attr_t *a)
+{
+	memcpy(g, a, sizeof *g);
+}
+
+static void g2m_ga_put(pthread_attr_t *a, const struct g2m_glibc_attr *g)
+{
+	memcpy(a, g, sizeof *g);
+}
+
+static size_t g2m_attr_page_size(void)
+{
+	long p = sysconf(_SC_PAGESIZE);
+
+	return p > 0 ? (size_t)p : 4096;
+}
+
+G2M_EXPORT int pthread_attr_init(pthread_attr_t *a)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_init(a);
+	memset(&g, 0, sizeof g);
+	g.guardsize = g2m_attr_page_size();
+	g2m_ga_put(a, &g);
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_destroy(pthread_attr_t *a)
+{
+	struct g2m_real_pthread *r = g2m_real();
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_destroy(a);
+	/* No extension is ever allocated here; like glibc, leave the rest of
+	 * the object alone. */
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_getdetachstate(const pthread_attr_t *a, int *state)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_getdetachstate(a, state);
+	g2m_ga_get(&g, a);
+	*state = (g.flags & G2M_GA_DETACHSTATE) ? PTHREAD_CREATE_DETACHED
+					       : PTHREAD_CREATE_JOINABLE;
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_setdetachstate(pthread_attr_t *a, int state)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_setdetachstate(a, state);
+	if (state != PTHREAD_CREATE_DETACHED && state != PTHREAD_CREATE_JOINABLE)
+		return EINVAL;
+	g2m_ga_get(&g, a);
+	if (state == PTHREAD_CREATE_DETACHED)
+		g.flags |= G2M_GA_DETACHSTATE;
+	else
+		g.flags &= ~G2M_GA_DETACHSTATE;
+	g2m_ga_put(a, &g);
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_getguardsize(const pthread_attr_t *a, size_t *size)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_getguardsize(a, size);
+	g2m_ga_get(&g, a);
+	*size = g.guardsize;
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_setguardsize(pthread_attr_t *a, size_t size)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_setguardsize(a, size);
+	/* glibc stores the value unrounded and unvalidated; musl rejects an
+	 * unrepresentable guard when the attribute is consumed. */
+	g2m_ga_get(&g, a);
+	g.guardsize = size;
+	g2m_ga_put(a, &g);
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_getschedparam(const pthread_attr_t *a,
+					 struct sched_param *param)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_getschedparam(a, param);
+	g2m_ga_get(&g, a);
+	/* glibc's struct sched_param is a 4-byte int; musl's is larger and
+	 * 8-byte aligned.  Never dereference the caller's object as musl's. */
+	memcpy(param, &g.sched_priority, sizeof g.sched_priority);
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_setschedparam(pthread_attr_t *a,
+					 const struct sched_param *param)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+	int priority;
+	int lo, hi;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_setschedparam(a, param);
+	memcpy(&priority, param, sizeof priority);
+	g2m_ga_get(&g, a);
+	lo = sched_get_priority_min(g.schedpolicy);
+	hi = sched_get_priority_max(g.schedpolicy);
+	if (lo < 0 || hi < 0 || priority < lo || priority > hi)
+		return EINVAL;
+	g.sched_priority = priority;
+	g.flags |= G2M_GA_SCHED_SET;
+	g2m_ga_put(a, &g);
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_getschedpolicy(const pthread_attr_t *a, int *policy)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_getschedpolicy(a, policy);
+	g2m_ga_get(&g, a);
+	*policy = g.schedpolicy;
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_setschedpolicy(pthread_attr_t *a, int policy)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_setschedpolicy(a, policy);
+	if (policy != SCHED_OTHER && policy != SCHED_FIFO && policy != SCHED_RR)
+		return EINVAL;
+	g2m_ga_get(&g, a);
+	g.schedpolicy = policy;
+	g.flags |= G2M_GA_POLICY_SET;
+	g2m_ga_put(a, &g);
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_getinheritsched(const pthread_attr_t *a,
+					   int *inherit)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_getinheritsched(a, inherit);
+	g2m_ga_get(&g, a);
+	*inherit = (g.flags & G2M_GA_NOTINHERITSCHED) ? PTHREAD_EXPLICIT_SCHED
+						      : PTHREAD_INHERIT_SCHED;
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_setinheritsched(pthread_attr_t *a, int inherit)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_setinheritsched(a, inherit);
+	if (inherit != PTHREAD_INHERIT_SCHED && inherit != PTHREAD_EXPLICIT_SCHED)
+		return EINVAL;
+	g2m_ga_get(&g, a);
+	if (inherit == PTHREAD_EXPLICIT_SCHED)
+		g.flags |= G2M_GA_NOTINHERITSCHED;
+	else
+		g.flags &= ~G2M_GA_NOTINHERITSCHED;
+	g2m_ga_put(a, &g);
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_getscope(const pthread_attr_t *a, int *scope)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_getscope(a, scope);
+	g2m_ga_get(&g, a);
+	*scope = (g.flags & G2M_GA_SCOPEPROCESS) ? PTHREAD_SCOPE_PROCESS
+						: PTHREAD_SCOPE_SYSTEM;
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_setscope(pthread_attr_t *a, int scope)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_setscope(a, scope);
+	switch (scope) {
+	case PTHREAD_SCOPE_SYSTEM:
+		g2m_ga_get(&g, a);
+		g.flags &= ~G2M_GA_SCOPEPROCESS;
+		g2m_ga_put(a, &g);
 		return 0;
-	r->thread_attr_getstacksize(&a, &size);
-	r->thread_attr_destroy(&a);
-	return size;
+	case PTHREAD_SCOPE_PROCESS:
+		return ENOTSUP; /* as glibc itself on Linux */
+	default:
+		return EINVAL;
+	}
+}
+
+G2M_EXPORT int pthread_attr_getstacksize(const pthread_attr_t *a, size_t *size)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_getstacksize(a, size);
+	g2m_ga_get(&g, a);
+	*size = g.stacksize ? g.stacksize : g2m_glibc_stacksize();
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_setstacksize(pthread_attr_t *a, size_t size)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_setstacksize(a, size);
+	if (size < G2M_GLIBC_PTHREAD_STACK_MIN)
+		return EINVAL;
+	g2m_ga_get(&g, a);
+	g.stacksize = size;
+	g2m_ga_put(a, &g);
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_getstack(const pthread_attr_t *a, void **addr,
+				    size_t *size)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_getstack(a, addr, size);
+	g2m_ga_get(&g, a);
+	*addr = (void *)((uintptr_t)g.stackaddr - g.stacksize);
+	*size = g.stacksize;
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_setstack(pthread_attr_t *a, void *addr,
+				    size_t size)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->thread_attr_setstack(a, addr, size);
+	if (size < G2M_GLIBC_PTHREAD_STACK_MIN)
+		return EINVAL;
+	g2m_ga_get(&g, a);
+	g.stacksize = size;
+	g.stackaddr = (char *)addr + size;
+	g.flags |= G2M_GA_STACKADDR;
+	g2m_ga_put(a, &g);
+	return 0;
+}
+
+/*
+ * Deprecated pair.  glibc stores the stack top in stackaddr, but its
+ * documented interface talks about the stack base; this bridge stores
+ * top = base + stacksize and reports base again, so it round-trips with
+ * pthread_attr_getstack instead of handing back a pointer above the stack.
+ */
+G2M_EXPORT int pthread_attr_getstackaddr(const pthread_attr_t *a, void **addr)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC()) {
+		size_t size;
+		int e = r->thread_attr_getstack(a, addr, &size);
+
+		if (e == EINVAL && r->thread_attr_getstacksize(a, &size) == 0) {
+			*addr = NULL;
+			return 0;
+		}
+		return e;
+	}
+	g2m_ga_get(&g, a);
+	*addr = g.stackaddr ? (char *)g.stackaddr - g.stacksize : NULL;
+	return 0;
+}
+
+G2M_EXPORT int pthread_attr_setstackaddr(pthread_attr_t *a, void *addr)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+
+	if (!G2M_CALLER_IS_GLIBC()) {
+		size_t size;
+		int e = r->thread_attr_getstacksize(a, &size);
+
+		if (e)
+			return e;
+		return r->thread_attr_setstack(a, addr, size);
+	}
+	g2m_ga_get(&g, a);
+	g.stackaddr = addr ? (char *)addr + g.stacksize : NULL;
+	g.flags |= G2M_GA_STACKADDR;
+	g2m_ga_put(a, &g);
+	return 0;
+}
+
+/*
+ * Translate a musl attribute into glibc layout.  THREAD_OUTPUT mirrors
+ * pthread_getattr_np, which always marks the result as carrying a stack
+ * address; the default-attribute getter has no stack address.
+ */
+static void g2m_musl_attr_to_glibc(const pthread_attr_t *m, pthread_attr_t *a,
+				  int thread_output)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+	struct sched_param sp;
+	void *addr = NULL;
+	size_t size = 0;
+	int v;
+
+	memset(&g, 0, sizeof g);
+	if (r->thread_attr_getguardsize(m, &g.guardsize) != 0)
+		g.guardsize = 0;
+	if (r->thread_attr_getstack(m, &addr, &size) == 0) {
+		g.stackaddr = (char *)addr + size;
+		g.stacksize = size;
+		if (thread_output)
+			g.flags |= G2M_GA_STACKADDR;
+	} else {
+		r->thread_attr_getstacksize(m, &g.stacksize);
+		if (thread_output)
+			g.flags |= G2M_GA_STACKADDR;
+	}
+	if (r->thread_attr_getdetachstate(m, &v) == 0 && v)
+		g.flags |= G2M_GA_DETACHSTATE;
+	if (r->thread_attr_getinheritsched(m, &v) == 0 && v)
+		g.flags |= G2M_GA_NOTINHERITSCHED;
+	if (r->thread_attr_getschedpolicy(m, &g.schedpolicy) != 0)
+		g.schedpolicy = 0;
+	sp.sched_priority = 0;
+	if (r->thread_attr_getschedparam(m, &sp) == 0)
+		g.sched_priority = sp.sched_priority;
+	if (r->thread_attr_getscope(m, &v) == 0 && v == PTHREAD_SCOPE_PROCESS)
+		g.flags |= G2M_GA_SCOPEPROCESS;
+	g2m_ga_put(a, &g);
+}
+
+G2M_EXPORT int pthread_getattr_np(pthread_t t, pthread_attr_t *a)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	pthread_attr_t tmp;
+	int e;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->getattr_np(t, a);
+	e = r->thread_attr_init(&tmp);
+	if (e)
+		return e;
+	e = r->getattr_np(t, &tmp);
+	if (!e) {
+		g2m_musl_attr_to_glibc(&tmp, a, 1);
+		/* musl keeps no scheduling policy in the attribute; ask the
+		 * thread itself so glibc-layout readers see the truth. */
+		{
+			struct g2m_glibc_attr g;
+			struct sched_param sp;
+			int policy;
+
+			if (pthread_getschedparam(t, &policy, &sp) == 0) {
+				g2m_ga_get(&g, a);
+				g.schedpolicy = policy;
+				g.sched_priority = sp.sched_priority;
+				g2m_ga_put(a, &g);
+			}
+		}
+	}
+	r->thread_attr_destroy(&tmp);
+	return e;
+}
+
+G2M_EXPORT int pthread_getattr_default_np(pthread_attr_t *a)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	pthread_attr_t tmp;
+	int e;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->getattr_default_np(a);
+	e = r->thread_attr_init(&tmp);
+	if (e)
+		return e;
+	e = r->getattr_default_np(&tmp);
+	if (!e) {
+		struct g2m_glibc_attr g;
+
+		g2m_musl_attr_to_glibc(&tmp, a, 0);
+		/* Report the size pthread_create(NULL attr) will use. */
+		g2m_ga_get(&g, a);
+		g.stacksize = g2m_glibc_stacksize();
+		g2m_ga_put(a, &g);
+	}
+	r->thread_attr_destroy(&tmp);
+	return e;
+}
+
+G2M_EXPORT int pthread_setattr_default_np(const pthread_attr_t *a)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+	pthread_attr_t tmp;
+	int e;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->setattr_default_np(a);
+	g2m_ga_get(&g, a);
+	if (g.extension || (g.flags & (G2M_GA_STACKADDR | G2M_GA_NOTINHERITSCHED
+				      | G2M_GA_SCOPEPROCESS))
+	    || g.schedpolicy != SCHED_OTHER || g.sched_priority != 0)
+		return ENOTSUP;
+	e = r->thread_attr_init(&tmp);
+	if (e)
+		return e;
+	if (g.stacksize)
+		e = r->thread_attr_setstacksize(&tmp, g.stacksize);
+	if (!e)
+		e = r->thread_attr_setguardsize(&tmp, g.guardsize);
+	if (!e)
+		e = r->setattr_default_np(&tmp);
+	r->thread_attr_destroy(&tmp);
+	return e;
+}
+
+/* Build a musl attribute from a glibc-layout one for pthread_create. */
+static int g2m_glibc_attr_to_musl(const pthread_attr_t *a, pthread_attr_t *m)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	struct g2m_glibc_attr g;
+	struct sched_param sp;
+	size_t size;
+	int e;
+
+	g2m_ga_get(&g, a);
+	e = r->thread_attr_init(m);
+	if (e)
+		return e;
+	if (g.extension) {
+		/* CPU-set or signal-mask data we cannot apply. */
+		e = ENOTSUP;
+		goto fail;
+	}
+	if (g.flags & G2M_GA_STACKADDR) {
+		size = g.stacksize ? g.stacksize : g2m_glibc_stacksize();
+		if (!g.stackaddr) {
+			e = EINVAL;
+			goto fail;
+		}
+		e = r->thread_attr_setstack(m, (char *)g.stackaddr - size, size);
+		if (e)
+			goto fail;
+	} else {
+		e = r->thread_attr_setguardsize(m, g.guardsize);
+		if (e)
+			goto fail;
+		e = r->thread_attr_setstacksize(m, g.stacksize
+					       ? g.stacksize
+					       : g2m_glibc_stacksize());
+		if (e)
+			goto fail;
+	}
+	e = r->thread_attr_setdetachstate(m,
+		(g.flags & G2M_GA_DETACHSTATE) ? PTHREAD_CREATE_DETACHED
+					      : PTHREAD_CREATE_JOINABLE);
+	if (e)
+		goto fail;
+	if (g.flags & G2M_GA_NOTINHERITSCHED) {
+		sp.sched_priority = g.sched_priority;
+		e = r->thread_attr_setinheritsched(m, PTHREAD_EXPLICIT_SCHED);
+		if (!e)
+			e = r->thread_attr_setschedpolicy(m, g.schedpolicy);
+		if (!e)
+			e = r->thread_attr_setschedparam(m, &sp);
+		if (e)
+			goto fail;
+	}
+	return 0;
+fail:
+	r->thread_attr_destroy(m);
+	return e;
 }
 
 static int g2m_create_impl(pthread_t *t, const pthread_attr_t *attr,
@@ -1963,30 +2568,24 @@ static int g2m_create_impl(pthread_t *t, const pthread_attr_t *attr,
 {
 	struct g2m_real_pthread *r = g2m_real();
 	pthread_attr_t local;
-	size_t size = 0;
-	void *stackaddr = NULL;
 	int e;
 
 	if (!caller_glibc)
 		return r->create(t, attr, entry, arg);
 	if (attr) {
-		if (r->thread_attr_getstack(attr, &stackaddr, &size) == 0
-		    && stackaddr)
-			return r->create(t, attr, entry, arg);
-		if (r->thread_attr_getstacksize(attr, &size) != 0
-		    || size != g2m_musl_default_stacksize(r))
-			return r->create(t, attr, entry, arg);
-		local = *attr;
-	} else {
-		e = r->thread_attr_init(&local);
+		e = g2m_glibc_attr_to_musl(attr, &local);
 		if (e)
 			return e;
+		e = r->create(t, &local, entry, arg);
+		r->thread_attr_destroy(&local);
+		return e;
 	}
-	e = r->thread_attr_setstacksize(&local, g2m_glibc_stacksize());
+	e = r->thread_attr_init(&local);
+	if (!e)
+		e = r->thread_attr_setstacksize(&local, g2m_glibc_stacksize());
 	if (!e)
 		e = r->create(t, &local, entry, arg);
-	if (!attr)
-		r->thread_attr_destroy(&local);
+	r->thread_attr_destroy(&local);
 	return e;
 }
 

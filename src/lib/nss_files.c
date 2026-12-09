@@ -1019,8 +1019,12 @@ fgetsgent(FILE *stream)
 			errno = save;
 		}
 		buffer = new_buf;
-		if (fsetpos(stream, &pos) != 0)
+		if (fsetpos(stream, &pos) != 0) {
+			save = errno;
+			free(buffer);
 			buffer = NULL;
+			errno = save;
+		}
 	}
 	if (buffer == NULL)
 		result = NULL;

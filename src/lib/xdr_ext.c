@@ -2074,12 +2074,20 @@ G2M_EXPORT bool_t xdr_rmtcall_args(XDR *xdrs, struct rmtcallargs *cap)
 G2M_EXPORT bool_t xdr_rmtcallres(XDR *xdrs, struct rmtcallres *crp)
 {
 	caddr_t port_ptr = (caddr_t)crp->port_ptr;
+	bool_t allocated = (port_ptr == NULL && xdrs->x_op == XDR_DECODE);
+	bool_t ok;
 
-	if (xdr_reference(xdrs, &port_ptr, (u_int)sizeof(u_long),
-			  (xdrproc_t)xdr_u_long)
-	    && xdr_u_long(xdrs, &crp->resultslen)) {
+	ok = xdr_reference(xdrs, &port_ptr, (u_int)sizeof(u_long),
+			   (xdrproc_t)xdr_u_long);
+	if (ok) {
 		crp->port_ptr = (u_long *)port_ptr;
-		return (*crp->xdr_results)(xdrs, crp->results_ptr);
+		ok = xdr_u_long(xdrs, &crp->resultslen);
 	}
-	return FALSE;
+	if (ok)
+		ok = (*crp->xdr_results)(xdrs, crp->results_ptr);
+	if (!ok && allocated) {
+		free(port_ptr);
+		crp->port_ptr = NULL;
+	}
+	return ok;
 }

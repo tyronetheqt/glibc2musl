@@ -166,15 +166,13 @@ static int g2m_ng_triple(const char *p, char **field, char **endp)
 {
 	char *buf = strdup(p);
 	char *q, *start;
-	int i;
+	int i = 0, j;
 
 	if (!buf)
 		return 0;
 	q = buf;
-	if (*q != '(') {
-		free(buf);
-		return 0;
-	}
+	if (*q != '(')
+		goto fail;
 	q++;
 	for (i = 0; i < 3; i++) {
 		char *e;
@@ -182,34 +180,30 @@ static int g2m_ng_triple(const char *p, char **field, char **endp)
 		start = q;
 		while (*q && *q != ',' && *q != ')')
 			q++;
-		if (!*q) {
-			free(buf);
-			return 0;
-		}
+		if (!*q)
+			goto fail;
 		e = q;
 		if (i < 2) {
-			if (*q != ',') {
-				free(buf);
-				return 0;
-			}
+			if (*q != ',')
+				goto fail;
 		} else if (*q != ')') {
-			free(buf);
-			return 0;
+			goto fail;
 		}
 		*q++ = '\0';
 		field[i] = strdup(g2m_ng_trim(start, e));
-		if (!field[i]) {
-			int j;
-
-			for (j = 0; j < i; j++)
-				free(field[j]);
-			free(buf);
-			return 0;
-		}
+		if (!field[i])
+			goto fail;
 	}
 	*endp = (char *)p + (q - buf);
 	free(buf);
 	return 1;
+fail:
+	for (j = 0; j < i; j++) {
+		free(field[j]);
+		field[j] = NULL;
+	}
+	free(buf);
+	return 0;
 }
 
 static int g2m_ng_add(struct __netgrent *out, char *const field[3])

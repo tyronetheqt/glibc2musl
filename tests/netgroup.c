@@ -216,6 +216,42 @@ static void test_depth(const char *path)
 	endnetgrent();
 }
 
+static void test_malformed(const char *path)
+{
+	char *h = NULL, *u = NULL, *d = NULL;
+	char group[8];
+	int i, count;
+
+	/* Each line exercises a different failure point in the triple
+	 * parser: wrong separator, missing ')', truncation after a field. */
+	check_int("write malformed", write_file(path,
+		"m0 (h1 u1,d1)\n"
+		"m1 (h2,u2,d2\n"
+		"m2 (h3,u3 d3)\n"
+		"m3 (h4,\n"
+		"m4 (h5,u5,\n"
+		"m5 (\n"
+		"m6 (h6,,d6) (ok,ok,ok)\n"), 0);
+	setenv("G2M_NETGROUP_FILE", path, 1);
+
+	for (i = 0; i < 6; i++) {
+		snprintf(group, sizeof(group), "m%d", i);
+		count = 0;
+		check_int("setnetgrent malformed", setnetgrent(group), 1);
+		while (getnetgrent(&h, &u, &d))
+			count++;
+		check_int("malformed line yields no triples", count, 0);
+		endnetgrent();
+	}
+
+	count = 0;
+	check_int("setnetgrent after malformed", setnetgrent("m6"), 1);
+	while (getnetgrent(&h, &u, &d))
+		count++;
+	check_int("valid triples after malformed", count, 2);
+	endnetgrent();
+}
+
 static void test_netnames(void)
 {
 	host2netname_fn host2netname =
@@ -337,6 +373,7 @@ int main(void)
 	test_iteration(path);
 	test_cycle(path);
 	test_depth(path);
+	test_malformed(path);
 	unlink(path);
 
 	test_netnames();

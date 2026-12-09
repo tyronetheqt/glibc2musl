@@ -482,7 +482,13 @@ G2M_EXPORT int __cxa_thread_atexit_impl(void (*dtor)(void *), void *obj,
 	d->fn = dtor;
 	d->obj = obj;
 	d->next = pthread_getspecific(g2m_tls_key);
-	pthread_setspecific(g2m_tls_key, d);
+	if (pthread_setspecific(g2m_tls_key, d) != 0) {
+		int save = errno;
+
+		free(d);
+		errno = save;
+		return -1;
+	}
 	return 0;
 }
 
