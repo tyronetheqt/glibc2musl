@@ -1,80 +1,32 @@
 # Third-party notices
 
 glibc2musl as a whole is distributed under the GNU General Public License,
-version 3 or later (GPL-3.0-or-later). See [LICENSE](LICENSE) and the README.
-This file records material in the shipped source tree that was incorporated
-from, or adapted from, other projects, together with the notices those
-projects require.
+version 3 or later. See [LICENSE](LICENSE). Keep the original grants and
+notices for material from other projects. This list comes from the source
+headers and the upstream files they name.
 
-It is a provenance record, not a legal opinion.
+## Source notes
 
-> **Status snapshot (2026-12-06):** the files in the summary table carry
-> their upstream notices. Nine source files in the tree carry an SPDX
-> identifier (the six glibc-derived files, `src/loader/loader.c`,
-> `src/libmvec/libmvec.c` and `tests/libmvec/consumer.c`); most project files
-> have no per-file SPDX line and rely on the top-level LICENSE. Re-check the
-> actual headers before release; this file records an audit, not a permanent
-> guarantee.
+| Files | Source and notices |
+|---|---|
+| `include/fts.h`, `src/lib/fts.c` | glibc 2.41 `io/fts.h` and `io/fts.c`. LGPL-2.1-or-later and the Regents' BSD terms. |
+| `include/argp.h`, `include/obstack.h`, `src/lib/obstack.c`, `src/lib/ucontext.c` | glibc 2.41 argp, obstack and x86-64 `makecontext` material. LGPL-2.1-or-later. |
+| `src/lib/legacy_rng.c`, `src/lib/libc_alloc.c`, `src/lib/nss_internal.c` | Adaptations from glibc 2.41. The source headers name the original files. LGPL-2.1-or-later. |
+| `src/lib/nss_files.c` | Adapted glibc 2.41 database parsers and iterators. LGPL-2.1-or-later in the header, which also credits the Regents. Upstream `misc/getttyent.c` carries the Regents' BSD terms. |
+| `src/lib/nss_backend.c`, `src/lib/dns_nss.c`, `src/lib/obsolete_compat.c` | Marked LGPL-2.1-or-later in their source headers. |
+| `src/lib/resolv.c` | Adapted glibc DNS name helpers. See the ISC notice in the source. Glibc's `res-name-checking.c`, `dn_*` helpers and query comparison files also carry LGPL and Regents' notices. |
+| `src/lib/iconv_compat.c` | Reproduces declarations from glibc 2.41 `iconv/gconv.h`, which carries an LGPL-2.1-or-later notice, copyright (C) 1997-2025 Free Software Foundation, Inc. |
+| `src/lib/xdr_ext.c` | Derived from glibc Sun RPC. LGPL-2.1-or-later and the Oracle BSD notice below. |
+| `src/loader/loader.c` | Project code with a dual GPL-3.0-or-later or MIT grant. |
 
-## Summary
+The original [December 6 provenance notes](https://github.com/tyronetheqt/glibc2musl/blob/d740c5a/THIRD_PARTY_NOTICES.md)
+record an older comparison against the local glibc, musl and gcompat
+trees. It didn't cover everything in the current tree.
 
-| Path | Upstream | Upstream license | Notice in file? |
-|---|---|---|---|
-| `include/fts.h` | glibc 2.41 `io/fts.h`, itself BSD-derived | LGPL-2.1-or-later AND BSD-3-Clause | Present |
-| `src/lib/fts.c` | glibc 2.41 `io/fts.c`, itself BSD-derived | LGPL-2.1-or-later AND BSD-3-Clause | Present |
-| `include/argp.h` | glibc 2.41 `argp/argp.h` | LGPL-2.1-or-later | Present |
-| `include/obstack.h` | glibc 2.41 `malloc/obstack.h` | LGPL-2.1-or-later | Present |
-| `src/lib/obstack.c` | glibc 2.41 `malloc/obstack.c` | LGPL-2.1-or-later | Present |
-| `src/lib/ucontext.c` | glibc 2.41 x86-64 `makecontext.c` | LGPL-2.1-or-later | Present |
-| `src/loader/loader.c` | Project-developed code | GPL-3.0-or-later OR MIT | Present (dual grant, full MIT text) |
-| All other shipped source files | glibc2musl | GPL-3.0-or-later | Project license applies |
+## Regents' BSD notice
 
-The glibc-derived files may be distributed under GPL-3.0-or-later: the LGPL
-permits relicensing under the ordinary GPL, and the BSD notice is
-GPL-compatible. The upstream notices still have to be preserved. The BSD
-notice is reproduced in full below; the LGPL text is in the appendix.
-
-## Audit method
-
-The shipped sources were compared against the copies of glibc 2.41, musl
-1.2.6 and gcompat 1.1.0 in the working tree's `vendor/` directory (the
-`vendor/` tree is not part of a release). Comments and preprocessor lines were
-stripped, identifier/punctuation token sequences were compared, and candidate
-files were ranked before manual review.
-
-Results that led to the table above:
-
-- `include/argp.h`: about 94% token-sequence overlap with glibc `argp.h`,
-  including identical structure fields, constants and declarations. Its
-  header now identifies it as adapted from glibc rather than from-scratch.
-- `include/fts.h`: about 75% overlap with glibc `io/fts.h`, with the same
-  structure layout, comments and constants.
-- `src/lib/fts.c`: the same function decomposition, data flow and algorithm
-  as the BSD-derived glibc `io/fts.c` (about 32% of the project file's tokens
-  match in sequence; the overlap is much higher when formatting differences
-  are ignored). This is a derivative of that code, not an independent
-  implementation.
-- `include/obstack.h` and `src/lib/obstack.c`: the glibc obstack structure,
-  macros and allocation algorithm, reorganized and rewritten. `obstack.c`
-  has about 33% sequence overlap with glibc's version.
-- `src/lib/ucontext.c`: the same stack setup, `idx_uc_link` scheme, register
-  assignment and argument loop as glibc's x86-64 `makecontext.c`.
-- `src/lib/argp.c`, `src/lib/execinfo.c`, `src/lib/ucontext_x86_64.S` and the
-  remaining shim files were checked against the same trees. No substantial
-  copied sequence was identified; they implement documented glibc APIs and
-  ABI facts. This does not rule out similarity in API-shaped code.
-
-Audit limitations: only the vendored glibc, musl and gcompat trees were
-available for comparison. Other possible upstreams (for example
-argp-standalone or gnulib) were not present, so the audit cannot prove that a
-file is independent of every external source. Token similarity also cannot
-detect copied ideas that were completely rewritten. The findings above are
-evidence for the listed files, not a legal clearance.
-
-## BSD license text (FTS)
-
-The following notice is the one carried by glibc's `io/fts.h` and
-`io/fts.c`. It must be preserved with `include/fts.h` and `src/lib/fts.c`.
+The following is the notice carried by glibc's FTS sources and
+`misc/getttyent.c`. The copyright lines for other adaptations follow it.
 
 ```text
 Copyright (c) 1989, 1993
@@ -105,16 +57,69 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 ```
 
-`src/lib/fts.c` additionally carries the earlier copyright line
-"Copyright (c) 1990, 1993, 1994 The Regents of the University of California."
-The glibc versions of these files also carry Free Software Foundation
-copyrights and are distributed under LGPL-2.1-or-later.
+`src/lib/fts.c` also carries Copyright (c) 1990, 1993, 1994 The Regents of
+the University of California. `src/lib/nss_files.c` credits Copyright (c)
+1980, 1989, 1993 The Regents of the University of California.
+The glibc `dn_*` and `res-name-checking.c` sources carry Copyright (c) 1985,
+1993 The Regents of the University of California. The glibc query
+comparison sources carry Copyright (c) 1985, 1989, 1993 The Regents of the
+University of California.
+
+## ISC notice (DNS name helpers)
+
+```text
+Copyright (c) 2004 by Internet Systems Consortium, Inc. ("ISC")
+Copyright (c) 1996,1999 by Internet Software Consortium.
+
+Permission to use, copy, modify, and distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND ISC DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS.  IN NO EVENT SHALL ISC BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
+OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+## Oracle BSD notice (Sun RPC/XDR)
+
+```text
+Copyright (c) 2010, Oracle America, Inc.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials
+      provided with the distribution.
+    * Neither the name of the "Oracle America, Inc." nor the names of its
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+  FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+  COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+  INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+  GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+  INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+  NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## MIT notice (loader)
 
-`src/loader/loader.c` is dual-licensed under GPL-3.0-or-later or MIT. Its
-header reproduces the MIT text, and the MIT grant is preserved here for
-completeness:
+`src/loader/loader.c` is available under GPL-3.0-or-later or MIT:
 
 ```text
 MIT License
@@ -140,14 +145,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Other vendored material
+## Build and runtime dependencies
 
-The `vendor/` directory used during development is excluded from releases. It
-contains, among other things, musl 1.2.6 (MIT), gcompat (MIT-style), glibc
-(LGPL-2.1-or-later), the AppImage type 2 runtime (MIT), Debian packages and
-corpus binaries. Their licenses apply to those copies, not to the glibc2musl
-source release. Runtime libraries installed by `glibc2musl-run --setup` remain
-glibc components under their own licenses.
+The source archive doesn't include the `vendor/` fixtures. The packages
+downloaded by setup keep their own licenses. The built loader stub links
+musl statically; include the notices for the musl build you use if you
+distribute that binary.
 
 ## Appendix: GNU Lesser General Public License 2.1
 

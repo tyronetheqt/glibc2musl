@@ -69,7 +69,7 @@ jobs:
           docker run --rm -i -v "$PWD:/src" -w /src debian:bookworm-slim sh -eu <<'EOF'
           status=0
           docs="README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md THIRD_PARTY_NOTICES.md"
-          for f in docs/*.md; do
+          for f in docs/*.md src/loader/irelative/README.md; do
             docs="$docs $f"
           done
 
@@ -105,8 +105,7 @@ jobs:
           fi
           rm -f "$broken"
 
-          # No machine-specific paths in published documents.  Audit reports
-          # are excluded because they quote host paths as findings.
+          # Check public-facing docs for local checkout and scratch paths.
           path_docs="README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md THIRD_PARTY_NOTICES.md docs/DESIGN.md docs/RELEASE.md docs/RESEARCH-SYMBOLS.md"
           if grep -nE '/home/[A-Za-z0-9._-]+|/Users/|/run/host|/tmp/opencode' $path_docs; then
             echo "machine-specific path in documentation"

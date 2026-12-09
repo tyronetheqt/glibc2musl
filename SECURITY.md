@@ -1,80 +1,38 @@
-# Security policy
+# Security
 
-## Supported versions
+This is mostly AI-generated hobby code. I haven't audited it. No version
+has a security support commitment, and fixes are best effort.
 
-glibc2musl is pre-1.0. Only the latest 0.2.x release line is supported.
+## Report a problem
 
-| Version | Supported |
-|---|---|
-| 0.2.x | Yes (current) |
-| 0.1.x | No |
+Use GitHub's [private vulnerability report
+form](https://github.com/tyronetheqt/glibc2musl/security/advisories/new) if
+it's enabled on the repo. If it isn't available, contact me through GitHub
+to arrange a private channel. Please keep vulnerability details out of
+public issues.
 
-## Reporting a vulnerability
+Include the commit or version, the launch mode or component involved, and
+what can go wrong. A short reproduction is useful if you can share it
+privately. There is no promised response or fix time.
 
-Please report security issues privately through GitHub's vulnerability
-reporting for this repository:
+## What the launcher trusts
 
-<https://github.com/tyronetheqt/glibc2musl/security/advisories/new>
+Bubblewrap is used for mounts. The launcher uses a writable bind of the
+host root and rebinds `/dev`; the program still has the user's access to
+host files and devices. A read-only `--bind` changes one mount.
 
-Do not open a public issue for a suspected vulnerability. A personal email
-address is not listed as a contact; use the advisory form or contact a
-repository maintainer through GitHub.
+An AppImage is executable code. Extraction may run its embedded runtime,
+and the launcher then runs `AppRun`. The shim's SquashFS checks are
+format checks. The launcher doesn't verify AppImage signatures. A custom
+glibc runtime also supplies executable code and is used as given. Setup
+uses APT and the Debian archive keyring for its downloads.
 
-Include as much as you can:
+The shim loader stub exits if it receives `AT_SECURE`. That check only
+applies when the kernel starts the stub in secure mode. Don't run the tools
+with elevated privileges or use them for setuid, setgid or file-capability
+launches. The preload and library path settings choose code to load; keep
+them under your control.
 
-- Affected version or commit.
-- The command or mode involved (runtime launcher, `--shim`, AppImage, setup,
-  build or install).
-- A minimal reproducer, if one is safe to share.
-- Impact and any known mitigations.
-
-Reports are handled on a best-effort basis. Please allow time for a fix and
-coordinate disclosure before publishing details.
-
-## Trust model
-
-- **AppImages are untrusted inputs.** Running one extracts and executes its
-  payload with your user privileges. The launcher validates Type 2 structure,
-  the ELF runtime and payload offset (and SquashFS names when host
-  `unsquashfs` extracts), but it does not verify signatures or decide whether
-  the payload is trustworthy. Only run AppImages you trust.
-- **Runtime directories are executable code.** A glibc runtime supplies the
-  loader and libraries that the application executes. `glibc2musl-setup`
-  obtains Debian packages through `apt-get`, whose archive signatures are
-  checked by the Debian keyring, but a runtime passed with `--runtime` or
-  `G2M_RUNTIME` is trusted as-is. Do not point the launcher at a directory
-  you do not trust.
-- **The launcher is not a sandbox.** Bubblewrap is used to build a mount
-  namespace that places the glibc runtime where the program expects it. It
-  does not restrict filesystem, network, device or process access. The
-  application keeps the invoking user's access to host files and devices.
-- **The shim is not an isolation boundary.** It preloads a compatibility
-  library and an interpreter into the process. It does not enforce glibc's
-  versioned-symbol ABI, and mixing glibc and musl shared objects in one
-  process is unsupported. Environment variables such as `LD_PRELOAD`,
-  `LD_LIBRARY_PATH` and the `G2M_*` settings are code-execution controls;
-  treat them as such.
-- **Secure execution is refused.** The loader stub deliberately exits when
-  `AT_SECURE` is set. Do not install the launcher, loader or shim setuid or
-  setgid; that configuration is unsupported.
-
-## Scope
-
-In scope:
-
-- `scripts/glibc2musl-run`, `scripts/glibc2musl-setup` and the build/install
-  helpers.
-- The loader stub, `libglibc2musl.so.1`, `libmvec.so.1` and companion shims.
-- Unsafe extraction, path traversal, symlink races, temporary-file handling,
-  command injection and library-path hijacking.
-- Crashes or memory corruption while parsing an AppImage, runtime or other
-  untrusted input.
-
-Out of scope:
-
-- Bugs in a glibc runtime, musl, Bubblewrap, the kernel, or an AppImage's own
-  application and bundled libraries.
-- The expected fact that running a malicious AppImage or pointing at a
-  malicious runtime executes code.
-- The documented absence of sandboxing, and host or kernel misconfiguration.
-- Anything that requires an unsupported setuid/setgid installation.
+Use this process for security bugs in the launcher, extraction, setup,
+build/install code or shim. For a bug confined to an upstream dependency
+or to the app itself, use that project's reporting channel.

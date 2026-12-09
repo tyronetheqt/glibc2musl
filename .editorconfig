@@ -1,4 +1,3 @@
-# Editor defaults for glibc2musl.  See https://editorconfig.org.
 root = true
 
 [*]
@@ -7,13 +6,11 @@ end_of_line = lf
 insert_final_newline = true
 trim_trailing_whitespace = true
 
-# C and assembly sources use 8-column tabs.
 [*.{c,h,S}]
 indent_style = tab
 indent_size = 8
 tab_width = 8
 
-# POSIX shell scripts and tests use tabs for indentation.
 [*.sh]
 indent_style = tab
 indent_size = 8
@@ -22,7 +19,7 @@ tab_width = 8
 [Makefile]
 indent_style = tab
 
-# Markdown is hard-wrapped prose; trailing spaces can be significant.
+# Two trailing spaces can mean a line break in Markdown.
 [*.{md,markdown}]
 indent_style = space
 indent_size = 2

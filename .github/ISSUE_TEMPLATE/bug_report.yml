@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a build error, crash, or wrong result.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security bugs, follow the [security policy](https://github.com/tyronetheqt/glibc2musl/blob/main/SECURITY.md).
+        Leave private data out of public reports.
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Where did it fail?
+      options:
+        - Shim (--shim)
+        - Real-glibc launcher (default)
+        - Runtime setup (--setup)
+        - Build, install or tests
+        - Other or unsure
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Command and result
+      description: Include the exact command, the relevant output, and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include the commit or version and host distro. If relevant, include your musl version, where the program came from, and any extra library paths.
+    validations:
+      required: true

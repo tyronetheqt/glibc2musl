@@ -1,0 +1,1 @@
+Experimental x86-64 glibc shim for musl. Vibecoded (mostly AI, unaudited); may be buggy, insecure, or break your system. Not for production, sensitive machines, or important work. No ABI or compatibility guarantees.

@@ -10,62 +10,48 @@ die() {
 
 usage() {
 	cat <<'EOF'
-Usage: glibc2musl-run [--runtime LIBDIR] [--appimage] [--bind SRC[:DEST]] [--] PROGRAM [ARG ...]
-       glibc2musl-run --shim [--lib-path DIR] [--native] [--check [--check-strict]] [--bind SRC[:DEST]] [--] PROGRAM [ARG ...]
+Usage: glibc2musl-run [OPTIONS] [--] PROGRAM [ARG ...]
        glibc2musl-run --setup [--desktop] [--runtime LIBDIR]
        glibc2musl-run --version
 
 PROGRAM can be a path, a command on PATH, or an AppImage in the current
-directory. Type 2 AppImages are extracted and run without FUSE.
---appimage explicitly selects that mode.
+directory. Options go before PROGRAM.
 
-The launcher uses --runtime, then G2M_RUNTIME, then the checkout's
-build/default-runtime, then the per-user runtime, then build/runtime-libs.
---setup installs the per-user runtime with Debian APT; --desktop adds common
-GUI libraries. --shim uses the musl-backed compatibility library instead.
+  --runtime LIBDIR     use this glibc runtime directory
+  --shim               use musl with the compatibility library preloaded
+  --native             with --shim, mount musl at the GNU interpreter path
+  --lib-path DIR       add application library paths in shim mode
+  --bind SRC[:DEST]    add a read-only mount with Bubblewrap
+  --check              run the shim dependency preflight from a checkout
+  --check-strict       stop on RISK; requires --check
+  --appimage           require a Type 2 AppImage
+  -h, --help           show this help
 
-With --shim, a Type 2 AppImage is extracted without a glibc runtime. A
-statically linked embedded runtime extracts it when possible; otherwise
-unsquashfs is used. When AppRun (or a glibc ELF child it execs) requests GNU's
-ld-linux-x86-64.so.2, Bubblewrap points that path at musl and preloads the
-shim; without Bubblewrap child execs may use the system interpreter. Scripts,
-static executables, native musl binaries, and other interpreters run with
-their own loader. The payload must be compatible with the shim.
+The default mode mounts real glibc with Bubblewrap. It checks --runtime,
+then G2M_RUNTIME, build/default-runtime, the per-user runtime, and
+build/runtime-libs. Missing libraries may fall through to incompatible
+host libraries. Bubblewrap is used for mounts; the launcher is not a
+sandbox. Run --setup --help for the Debian runtime setup options.
 
---lib-path DIR (repeatable, colon-separated allowed) adds glibc-built
-application library directories to the target process's musl loader path
-only; G2M_APP_LIBS is its environment fallback. It requires --shim. The
-launcher shell's LD_LIBRARY_PATH is left unchanged.
+Type 2 AppImages are detected from their headers and extracted without
+FUSE. In shim mode extraction uses a suitable static embedded runtime or
+unsquashfs. --appimage passes all arguments after PROGRAM to AppRun.
 
---bind SRC[:DEST] (repeatable) read-only bind mounts SRC at DEST inside the
-Bubblewrap sandbox; DEST defaults to SRC. It requires a mode that uses
-Bubblewrap: runtime mode, --shim with a program when bwrap is available, or
---shim with an AppImage whose AppRun is a glibc program. A missing DEST is
-created only inside the sandbox, never on the host.
+--native requires Bubblewrap. It keeps /proc/self/exe pointing at the
+program when musl serves as its interpreter. For an AppImage, it opts
+into the preload environment even if AppRun is a script.
 
---check runs glibc2musl-check as a preflight for --shim launches, with the
-same shim directory and application library path. Its report is printed.
-FAIL (checker exit 2) stops the launch with status 2. RISK (exit 1) prints a
-warning and continues, unless --check-strict is also given, which exits 1.
-For a Type 2 AppImage, AppRun is checked after extraction when it is an
-ELF; if AppRun is not an ELF only the outer AppImage runtime is checked,
-because the AppDir's own library layout is application-defined.
---check-strict requires --check.
+--lib-path accepts repeated options or a colon-separated list and
+overrides G2M_APP_LIBS. The extra paths are not passed to the AppImage
+payload by the fallback path without Bubblewrap.
 
---native (with --shim) runs the program or the AppImage AppRun under
-Bubblewrap with musl as its real ELF interpreter and the shim preloaded.
-For a program this keeps /proc/self/exe pointing at the program and lets
-child execs stay on musl plus the shim. For a Type 2 AppImage it is an
-explicit opt-in: AppRun always runs this way, script or ELF, which may
-preload the shim into musl-native helper scripts. It requires bwrap.
-Electron/Chromium's namespace sandbox cannot initialize on musl: the zygote
-calls clone(CLONE_SETTLS), which musl's clone() wrapper rejects with EINVAL
-regardless of bwrap options or capabilities. Pass --no-sandbox to the
-application (after the AppImage path) as the explicit fallback; the
-launcher never disables the sandbox itself.
+--bind can be repeated. DEST defaults to SRC and must be absolute.
+For shim AppImages it requires a payload that runs through Bubblewrap.
 
-Libraries the runtime does not provide may fall back to host libraries.
-A musl host library is not compatible with a glibc program.
+--check requires glibc2musl-check next to the launcher. FAIL stops with
+status 2. RISK prints a warning and continues unless --check-strict is
+set, in which case it stops with status 1. OK is not a compatibility
+guarantee. See glibc2musl-run(1) for details.
 EOF
 }
 

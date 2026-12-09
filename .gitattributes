@@ -1,6 +1,5 @@
-# Normalize text files to LF in the repository and working tree.
+# Use LF for text, including shell scripts.
 * text=auto eol=lf
 
-# Patch files are unified diffs: context lines legitimately contain
-# space-before-tab indentation and blank lines with trailing spaces.
+# Keep the whitespace in unified-diff context lines.
 *.patch -whitespace
