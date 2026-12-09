@@ -201,6 +201,38 @@ int main(void)
 		regfree((regex_t *)&buf);
 	}
 
+	/*
+	 * RE_NO_POSIX_BACKTRACKING is accepted and ignored, like glibc's engine
+	 * which never reads it: the match stays leftmost-longest.
+	 */
+	{
+		reg_syntax_t saved;
+
+		memset(&buf, 0, sizeof buf);
+		memset(&regs, 0, sizeof regs);
+		saved = re_set_syntax(RE_SYNTAX_POSIX_EXTENDED |
+				      RE_NO_POSIX_BACKTRACKING);
+		err = re_compile_pattern("(a|ab)", strlen("(a|ab)"), &buf);
+		check_true("compile no_posix_backtracking", err == NULL);
+		if (err == NULL) {
+			pos = re_match(&buf, "ab", 2, 0, &regs);
+			check_int("no_posix_backtracking longest match",
+				  (int)pos, 2);
+			check_true("no_posix_backtracking regs allocated",
+				   regs.start != NULL && regs.end != NULL);
+			if (regs.start && regs.end) {
+				check_match("no_posix_backtracking regs[0]",
+					    regs.start[0], regs.end[0], 0, 2);
+				check_match("no_posix_backtracking regs[1]",
+					    regs.start[1], regs.end[1], 0, 2);
+			}
+			free(regs.start);
+			free(regs.end);
+			regfree((regex_t *)&buf);
+		}
+		re_set_syntax(saved);
+	}
+
 	/* RE_NO_SUB suppresses register reporting but not matching.  */
 	memset(&buf, 0, sizeof buf);
 	memset(&regs, 0, sizeof regs);

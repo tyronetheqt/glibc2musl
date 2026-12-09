@@ -87,10 +87,16 @@ and devices. It does not sandbox the app.
   Some numeric `_l` calls ignore the locale, and `__gconv_open` reports no
   conversion.
 - **Other stand-ins:** `mallinfo` and `mallinfo2` return zeros. The SELinux
-  companion always reports SELinux disabled. `libresolv.so.2` and
-  `libtirpc.so.3` are name shims; the preload supplies selected functions.
+  companion reports SELinux disabled; it provides no policy, labels, AVC
+  or netlink support. `libresolv.so.2` and `libtirpc.so.3` are name shims;
+  the preload supplies selected functions.
   `libmvec.so.1` has ten baseline SSE functions, and `_Float128` math
   generally goes through x86 `long double` at lower precision.
+- **Pattern matching and diagnostics:** `glob` bridges the GNU flags but
+  returns `GLOB_NOSYS` for `GLOB_ALTDIRFUNC`. `backtrace` is best effort
+  when the program has no unwinder; the frame-pointer fallback returns only
+  frames it can verify. `basename` chooses glibc or POSIX semantics from a
+  caller heuristic, so it is no longer async-signal-safe.
 - **Execution:** the stub refuses `AT_SECURE` with exit 127. In plain shim
   mode the kernel's `/proc/self/exe` points to musl's loader; the shim has
   workarounds for some libc calls. Child execs can still hit the host

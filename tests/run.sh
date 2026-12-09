@@ -44,7 +44,9 @@ mkdir -p "$OUT"
 
 pass=0
 fail=0
+skip=0
 failed=
+skipped=
 
 run_one() {
 	name=$1
@@ -54,10 +56,7 @@ run_one() {
 	set --
 	case $name in
 		fortify) extra="-D_FORTIFY_SOURCE=2" ;;
-		backtrace)
-			extra="-fno-omit-frame-pointer"
-			set -- -rdynamic
-			;;
+		backtrace) set -- -rdynamic ;;
 	esac
 	if ! G2M_GLIBC_SYSROOT="$SYS" G2M_TEST_INTERP="$INTERP" \
 		CFLAGS="$CFLAGS $extra" \
@@ -74,10 +73,24 @@ run_one() {
 		pass=$((pass + 1))
 	else
 		status=$?
-		echo "FAIL $name (exit $status)"
-		sed -n '1,20p' "$OUT/$name.out" "$OUT/$name.err"
-		fail=$((fail + 1))
-		failed="$failed $name"
+		if [ "$status" -eq 77 ]; then
+			if [ "$REQUIRE" = 1 ]; then
+				echo "FAIL $name (skip not allowed: G2M_REQUIRE_FIXTURE=1)"
+				sed -n '1,20p' "$OUT/$name.out" "$OUT/$name.err"
+				fail=$((fail + 1))
+				failed="$failed $name"
+			else
+				echo "SKIP $name"
+				sed -n '1,5p' "$OUT/$name.out"
+				skip=$((skip + 1))
+				skipped="$skipped $name"
+			fi
+		else
+			echo "FAIL $name (exit $status)"
+			sed -n '1,20p' "$OUT/$name.out" "$OUT/$name.err"
+			fail=$((fail + 1))
+			failed="$failed $name"
+		fi
 	fi
 }
 
@@ -113,8 +126,11 @@ for name in $names; do
 done
 
 echo
-echo "$pass passed, $fail failed"
+echo "$pass passed, $fail failed, $skip skipped"
 if [ -n "$failed" ]; then
 	echo "failed:$failed"
+fi
+if [ -n "$skipped" ]; then
+	echo "skipped:$skipped"
 fi
 [ "$fail" -eq 0 ]

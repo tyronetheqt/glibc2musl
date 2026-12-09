@@ -22,3 +22,14 @@
 - `pidfd_spawn` and `pidfd_spawnp` get the pidfd at child creation.
 - `iconvctl` reports unsupported controls. `res_nmkquery` uses the caller’s
   options, accepts 16-bit class/type values and handles NOTIFY.
+- Added GNU `glob()` flag bridging (`GLOB_BRACE`, `GLOB_NOMAGIC`,
+  `GLOB_ONLYDIR`, `GLOB_MARK`, `GLOB_DOOFFS`/`GLOB_APPEND` and
+  `GLOB_MAGCHAR`), with `GLOB_ALTDIRFUNC` returning `GLOB_NOSYS` and an
+  interposed `globfree()` for glibc-shaped results; `glob64` routes through
+  it.
+- Exported GNU `basename`, with glibc, musl and unknown callers classified
+  heuristically. `backtrace()` loads `libgcc_s.so.1` on demand and falls
+  back to a best-effort frame-pointer walk without an unwinder.
+- The GNU regex wrapper accepts and ignores `RE_NO_POSIX_BACKTRACKING`.
+  The SELinux companion covers more `libselinux` imports while still
+  reporting SELinux disabled.

@@ -1,7 +1,7 @@
 /*
- * GNU utility extensions that musl does not provide: rawmemchr, rpmatch,
- * strerrorname_np, group_member, the argz/envz string-vector API and
- * __strdup.
+ * GNU utility extensions that musl does not provide: rawmemchr, GNU
+ * basename, rpmatch, strerrorname_np, group_member, the argz/envz
+ * string-vector API and __strdup.
  *
  * Fresh implementation written from the public interface semantics; no
  * GNU C Library source was copied.  The errno name table mirrors glibc's
@@ -9,7 +9,9 @@
  * equivalent aliases.
  */
 #include "g2m.h"
+#include "caller_class.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <langinfo.h>
 #include <regex.h>
@@ -29,6 +31,90 @@ G2M_EXPORT void *rawmemchr(const void *s, int c)
 	while (*p != uc)
 		p++;
 	return (void *)p;
+}
+
+/* ---- basename -------------------------------------------------------- */
+
+/*
+ * Two basename(3) contracts share one symbol on a musl host:
+ *
+ *   - glibc's <string.h> GNU basename takes a const path, never writes to
+ *     it, does not trim trailing slashes, and maps "/usr/lib/", "/" and ""
+ *     to "".  glibc-compiled code imports it as basename@GLIBC_2.2.5.
+ *   - musl's <libgen.h> POSIX basename takes a mutable path, strips
+ *     trailing slashes in place, and maps "" to ".".
+ *
+ * The preload sits in front of musl's basename, so it must restore the GNU
+ * contract for glibc callers (writing a literal argument would fault) and
+ * leave the POSIX contract alone for musl callers.  The caller is
+ * classified by the ELF object holding the return address through the
+ * public g2m_caller_is_glibc() (/proc/self/maps based: no loader lock and
+ * no dl_iterate_phdr).
+ *
+ * UNKNOWN (no /proc, or an unmapped/anonymous return address) is treated
+ * as glibc.  The GNU variant only reads its argument, so that choice can
+ * never fault on a literal, whereas assuming POSIX could.  The cost is
+ * POSIX semantics for an unclassifiable musl caller, which is the
+ * conservative direction for memory safety.
+ */
+char *basename(const char *);
+extern char *__xpg_basename(char *);
+
+/*
+ * musl's POSIX basename, resolved once on first use.  States: 0 unresolved,
+ * 1 resolution in progress, 2 resolved, 3 unavailable.  A concurrent or
+ * recursive caller (dlsym itself calling basename) takes the fallback
+ * rather than waiting, so resolution can neither deadlock nor recurse.
+ */
+typedef char *g2m_basename_fn(char *);
+
+static g2m_basename_fn *g2m_posix_basename;
+static int g2m_posix_basename_state;
+
+static char *g2m_posix_basename_fallback(char *path)
+{
+	return __xpg_basename(path);
+}
+
+static g2m_basename_fn *g2m_posix_basename_get(void)
+{
+	int state = __atomic_load_n(&g2m_posix_basename_state, __ATOMIC_ACQUIRE);
+	g2m_basename_fn *fn;
+
+	if (state == 2)
+		return __atomic_load_n(&g2m_posix_basename, __ATOMIC_RELAXED);
+	if (state != 0)
+		return g2m_posix_basename_fallback;
+	if (!__atomic_compare_exchange_n(&g2m_posix_basename_state, &state, 1,
+					0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		return g2m_posix_basename_fallback;
+	fn = (g2m_basename_fn *)dlsym(RTLD_NEXT, "basename");
+	/*
+	 * RTLD_NEXT is supposed to skip this shim.  If a duplicate preload
+	 * or a loader quirk hands back this very function, calling it would
+	 * classify the caller again and could loop; keep the POSIX
+	 * fallback instead.
+	 */
+	if (!fn || (void *)fn == (void *)basename) {
+		__atomic_store_n(&g2m_posix_basename_state, 3, __ATOMIC_RELEASE);
+		return g2m_posix_basename_fallback;
+	}
+	__atomic_store_n(&g2m_posix_basename, fn, __ATOMIC_RELAXED);
+	__atomic_store_n(&g2m_posix_basename_state, 2, __ATOMIC_RELEASE);
+	return fn;
+}
+
+G2M_EXPORT char *basename(const char *filename)
+{
+	const char *slash;
+
+	/* Only the mutating POSIX variant may write, and only for a caller
+	 * that brought a mutable buffer: musl-native code. */
+	if (g2m_caller_is_glibc(__builtin_return_address(0)) == G2M_CALLER_MUSL)
+		return g2m_posix_basename_get()((char *)filename);
+
+	slash = strrchr(filename, '/');
+	return (char *)(slash ? slash + 1 : filename);
 }
 
 /* ---- rpmatch --------------------------------------------------------- */

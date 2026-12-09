@@ -97,6 +97,27 @@ environment even for scripts.
   to musl's engine; [GNU `re_*`](../src/lib/regex_gnu.c) is partial.
   `REG_STARTEND` ranges crossing a NUL are rejected. `re_match_2` and
   `re_search_2` truncate at `stop`, which can change anchor matching.
+  `RE_NO_POSIX_BACKTRACKING` is accepted and ignored because glibc
+  defines but never reads it; ambiguous capture choices can still differ
+  from glibc.
+- [glob](../src/lib/glob_compat.c) bridges GNU glob flags around musl's
+  matcher: `GLOB_BRACE` (nested and escaped, with bounded expansion),
+  `GLOB_NOMAGIC`, `GLOB_ONLYDIR`, `GLOB_MARK`, `GLOB_DOOFFS`/`GLOB_APPEND`
+  and the `GLOB_MAGCHAR` output flag. `GLOB_ALTDIRFUNC` returns
+  `GLOB_NOSYS`. It also interposes `globfree` because its result storage is
+  glibc-`globfree`-shaped; `glob64` routes through it. Differences from
+  glibc: `GLOB_ONLYDIR` filters literal patterns too, sorting is musl's
+  `strcmp` order per alternative rather than `strcoll`, `GLOB_MAGCHAR` is
+  approximated from the pattern, and `GLOB_TILDE` gets musl's handling.
+- [GNU basename](../src/lib/gnu_util.c) is exported. Glibc-classified
+  callers get glibc's read-only semantics, musl-classified callers forward
+  to musl's POSIX `basename`, and unknown callers get the GNU form. The
+  caller classifier is a heuristic, and `basename` is no longer
+  async-signal-safe.
+- [execinfo](../src/lib/execinfo.c) provides `backtrace` and the symbol
+  formatters. `backtrace` lazily loads `libgcc_s.so.1` when the program
+  did not link the unwinder; without one the frame-pointer fallback is
+  best effort and returns only verifiable frames.
 - [Vector math](../src/libmvec/libmvec.c) covers ten baseline unmasked SSE
   entries for `exp`, `log`, `sin`, `cos` and `pow`, using scalar math in
   each lane. AVX, masked and `_finite` variants are absent.
@@ -105,8 +126,11 @@ environment even for scripts.
 
 `libresolv.so.2` and `libtirpc.so.3` are companion names that depend on the
 preload. `libcrypt.so.1` tries a host `libcrypt.so.2` or `libxcrypt.so.2`;
-it needs a compatible implementation. The SELinux companion reports
-disabled regardless of host state. The preload reports glibc `2.36` unless
+it needs a compatible implementation. The
+[SELinux companion](../src/shims/selinux.c) reports disabled regardless of
+host state; it covers the `libselinux` imports found in the local corpus
+with honest failures and values, but provides no policy, labels, AVC or
+netlink support. The preload reports glibc `2.36` unless
 `G2M_GLIBC_VERSION` overrides it. That string doesn't select an ABI.
 
 Tests check individual calls and a few loader paths.

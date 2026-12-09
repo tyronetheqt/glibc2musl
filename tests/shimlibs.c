@@ -117,6 +117,45 @@ static const char *(*selinux_binary_policy_path_fn)(void);
 static const char *(*selinux_file_context_path_fn)(void);
 static const char *(*selinux_usersconf_path_fn)(void);
 static const char *(*selinux_netfilter_context_path_fn)(void);
+static void *(*context_new_fn)(const char *);
+static const char *(*context_str_fn)(void *);
+static void (*context_free_fn)(void *);
+static const char *(*context_type_get_fn)(void *);
+static int (*context_type_set_fn)(void *, const char *);
+static unsigned int (*mode_to_security_class_fn)(mode_t);
+static void *(*selabel_open_fn)(unsigned int, const void *, unsigned int);
+static int (*selabel_lookup_raw_fn)(void *, char **, const char *, int);
+static void (*selabel_close_fn)(void *);
+static int (*selinux_status_open_fn)(int);
+static void (*selinux_status_close_fn)(void);
+static int (*selinux_status_updated_fn)(void);
+static int (*selinux_status_getenforce_fn)(void);
+static int (*selinux_status_policyload_fn)(void);
+static int (*security_compute_create_raw_fn)(const char *, const char *,
+					     unsigned int, char **);
+
+union selinux_callback {
+	int (*func_log)(int, const char *, ...);
+	int (*func_audit)(void *);
+	int (*func_validate)(const char *);
+	int (*func_setenforce)(int);
+	int (*func_policyload)(unsigned int);
+};
+
+static const char *(*context_user_get_fn)(void *);
+static const char *(*context_role_get_fn)(void *);
+static const char *(*context_range_get_fn)(void *);
+static int (*context_user_set_fn)(void *, const char *);
+static int (*context_role_set_fn)(void *, const char *);
+static int (*context_range_set_fn)(void *, const char *);
+static int (*avc_open_fn)(void *, unsigned int);
+static int (*selinux_init_load_policy_fn)(int *);
+static void (*selinux_set_callback_fn)(int, union selinux_callback);
+static union selinux_callback (*selinux_get_callback_fn)(int);
+static int (*security_compute_create_fn)(const char *, const char *,
+					 unsigned int, char **);
+static int (*security_compute_member_fn)(const char *, const char *,
+					unsigned int, char **);
 
 static int (*utempter_add_record_fn)(int, const char *);
 static int (*utempter_remove_record_fn)(int);
@@ -418,6 +457,253 @@ static void test_selinux(void)
 	printf("selinux: disabled, label queries fail with ENODATA, setters ENOTSUP\n");
 }
 
+/* Guard an output pointer so a shim writing past it is visible. */
+struct ptr_guard {
+	unsigned char before[16];
+	char *value;
+	unsigned char after[16];
+};
+
+static void guard_init(struct ptr_guard *guard)
+{
+	memset(guard, 0xA5, sizeof(*guard));
+	guard->value = (char *)0x1;
+}
+
+static int guard_intact(const struct ptr_guard *guard)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(guard->before); i++)
+		if (guard->before[i] != 0xA5)
+			return 0;
+	for (i = 0; i < sizeof(guard->after); i++)
+		if (guard->after[i] != 0xA5)
+			return 0;
+	return 1;
+}
+
+/*
+ * The context parser is real (it round-trips and edits a context string),
+ * while everything that needs a policy or a label database must fail
+ * honestly: no fabricated handle, label or class.
+ */
+static int test_callback_validate(const char *context)
+{
+	(void)context;
+	return 0;
+}
+
+static void test_selinux_context(void)
+{
+	struct ptr_guard guard;
+	void *ctx;
+	const char *str;
+
+	if (!context_new_fn || !context_str_fn || !context_free_fn ||
+	    !context_type_get_fn || !context_type_set_fn ||
+	    !mode_to_security_class_fn || !selabel_open_fn ||
+	    !selabel_lookup_raw_fn || !selabel_close_fn ||
+	    !selinux_status_open_fn || !selinux_status_close_fn ||
+	    !selinux_status_updated_fn || !selinux_status_getenforce_fn ||
+	    !selinux_status_policyload_fn || !security_compute_create_raw_fn ||
+	    !context_user_get_fn || !context_role_get_fn ||
+	    !context_range_get_fn || !context_user_set_fn ||
+	    !context_role_set_fn || !context_range_set_fn || !avc_open_fn ||
+	    !selinux_init_load_policy_fn || !selinux_set_callback_fn ||
+	    !selinux_get_callback_fn || !security_compute_create_fn ||
+	    !security_compute_member_fn)
+		return;
+
+	ctx = context_new_fn("system_u:object_r:tmp_t");
+	CHECK(ctx != NULL);
+	if (ctx) {
+		str = context_str_fn(ctx);
+		CHECK(str != NULL &&
+		      strcmp(str, "system_u:object_r:tmp_t") == 0);
+		CHECK(context_type_get_fn(ctx) != NULL &&
+		      strcmp(context_type_get_fn(ctx), "tmp_t") == 0);
+		CHECK(context_type_set_fn(ctx, "var_t") == 0);
+		CHECK(context_type_get_fn(ctx) != NULL &&
+		      strcmp(context_type_get_fn(ctx), "var_t") == 0);
+		str = context_str_fn(ctx);
+		CHECK(str != NULL &&
+		      strcmp(str, "system_u:object_r:var_t") == 0);
+		errno = 0;
+		CHECK(context_type_set_fn(ctx, "bad:type") == -1);
+		CHECK(errno == EINVAL);
+		CHECK(context_type_get_fn(ctx) != NULL &&
+		      strcmp(context_type_get_fn(ctx), "var_t") == 0);
+		context_free_fn(ctx);
+	}
+	context_free_fn(NULL);
+
+	/* An MLS range keeps its own colons in the last field. */
+	ctx = context_new_fn("u:r:t:s0:c0.c1023");
+	CHECK(ctx != NULL);
+	if (ctx) {
+		str = context_str_fn(ctx);
+		CHECK(str != NULL && strcmp(str, "u:r:t:s0:c0.c1023") == 0);
+		context_free_fn(ctx);
+	}
+
+	/* Malformed contexts are rejected, never returned half-built. */
+	errno = 0;
+	CHECK(context_new_fn(NULL) == NULL);
+	CHECK(errno == EINVAL);
+	errno = 0;
+	CHECK(context_new_fn("") == NULL);
+	CHECK(errno == EINVAL);
+	errno = 0;
+	CHECK(context_new_fn("u:r") == NULL);	/* needs two colons */
+	CHECK(errno == EINVAL);
+	errno = 0;
+	CHECK(context_new_fn("u:r:t:a:b:c:d") == NULL);	/* six colons */
+	CHECK(errno == EINVAL);
+
+	/* No label database handle is fabricated. */
+	errno = 0;
+	CHECK(selabel_open_fn(0, NULL, 0) == NULL);
+	CHECK(errno == ENOTSUP);
+
+	guard_init(&guard);
+	errno = 0;
+	CHECK(selabel_lookup_raw_fn(NULL, &guard.value, "/tmp", 0) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(guard.value == NULL);
+	CHECK(guard_intact(&guard));
+
+	/* close accepts NULL and a foreign pointer without freeing either. */
+	selabel_close_fn(NULL);
+	guard_init(&guard);
+	selabel_close_fn(&guard);
+	CHECK(guard.value == (char *)0x1);
+	CHECK(guard_intact(&guard));
+
+	/*
+	 * No status page exists: open fails honestly, getenforce still
+	 * reports the disabled state, and no policy load or change is
+	 * fabricated.  close is safe even though nothing was opened.
+	 */
+	errno = 0;
+	CHECK(selinux_status_open_fn(1) == -1);
+	CHECK(errno == ENOENT);
+	CHECK(selinux_status_getenforce_fn() == 0);
+	errno = 0;
+	CHECK(selinux_status_policyload_fn() == -1);
+	CHECK(errno == ENOTSUP);
+	errno = 0;
+	CHECK(selinux_status_updated_fn() == -1);
+	CHECK(errno == ENOTSUP);
+	selinux_status_close_fn();
+	selinux_status_close_fn();
+
+	/*
+	 * Field accessors must not interpret an opaque context owned by
+	 * someone else: getters report no data, setters validate but never
+	 * write through the handle.
+	 */
+	guard_init(&guard);
+	errno = 0;
+	CHECK(context_user_get_fn(&guard) == NULL);
+	CHECK(errno == ENODATA);
+	CHECK(guard.value == (char *)0x1 && guard_intact(&guard));
+	errno = 0;
+	CHECK(context_role_get_fn(&guard) == NULL);
+	CHECK(errno == ENODATA);
+	CHECK(guard.value == (char *)0x1 && guard_intact(&guard));
+	errno = 0;
+	CHECK(context_range_get_fn(&guard) == NULL);
+	CHECK(errno == ENODATA);
+	CHECK(guard.value == (char *)0x1 && guard_intact(&guard));
+
+	errno = 0;
+	CHECK(context_user_set_fn(&guard, "user_u") == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(guard.value == (char *)0x1 && guard_intact(&guard));
+	errno = 0;
+	CHECK(context_role_set_fn(&guard, "role_r") == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(guard.value == (char *)0x1 && guard_intact(&guard));
+	errno = 0;
+	CHECK(context_range_set_fn(&guard, "s0:c0.c1023") == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(guard.value == (char *)0x1 && guard_intact(&guard));
+	errno = 0;
+	CHECK(context_user_set_fn(&guard, "bad:user") == -1);
+	CHECK(errno == EINVAL);
+	CHECK(guard_intact(&guard));
+
+	/* No AVC netlink socket is started. */
+	errno = 0;
+	CHECK(avc_open_fn(NULL, 0) == -1);
+	CHECK(errno == ENOTSUP);
+
+	/*
+	 * Callbacks are process-local storage: set/get round-trips, and an
+	 * unset slot stays NULL instead of inventing a handler.
+	 */
+	{
+		union selinux_callback cb;
+		union selinux_callback got;
+
+		cb.func_validate = test_callback_validate;
+		errno = 0;
+		selinux_set_callback_fn(0, cb);
+		got = selinux_get_callback_fn(0);
+		CHECK(got.func_validate == test_callback_validate);
+		errno = 0;
+		got = selinux_get_callback_fn(99);
+		CHECK(got.func_validate == NULL);
+		CHECK(errno == EINVAL);
+		cb.func_validate = NULL;
+		selinux_set_callback_fn(0, cb);
+		CHECK(selinux_get_callback_fn(0).func_validate == NULL);
+	}
+
+	/* Policy loading fails cleanly and reports the disabled state. */
+	{
+		int enforce = 123;
+
+		errno = 0;
+		CHECK(selinux_init_load_policy_fn(&enforce) == -1);
+		CHECK(errno == ENOTSUP);
+		CHECK(enforce == 0);
+		errno = 0;
+		CHECK(selinux_init_load_policy_fn(NULL) == -1);
+		CHECK(errno == ENOTSUP);
+	}
+
+	guard_init(&guard);
+	errno = 0;
+	CHECK(security_compute_create_raw_fn("scon", "tcon", 0,
+					     &guard.value) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(guard.value == NULL);
+	CHECK(guard_intact(&guard));
+
+	guard_init(&guard);
+	errno = 0;
+	CHECK(security_compute_create_fn("scon", "tcon", 0, &guard.value) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(guard.value == NULL);
+	CHECK(guard_intact(&guard));
+
+	guard_init(&guard);
+	errno = 0;
+	CHECK(security_compute_member_fn("scon", "tcon", 0, &guard.value) == -1);
+	CHECK(errno == ENOTSUP);
+	CHECK(guard.value == NULL);
+	CHECK(guard_intact(&guard));
+
+	/* Without a policy there is no class for any file type. */
+	CHECK(mode_to_security_class_fn(S_IFREG | 0644) == 0);
+	CHECK(mode_to_security_class_fn(S_IFDIR | 0755) == 0);
+	CHECK(mode_to_security_class_fn(S_IFLNK | 0777) == 0);
+
+	printf("selinux: context parser round-trips, policy/label queries fail honestly\n");
+}
+
 /* A pty gives utempter a real tty name; /dev/null is the fallback. */
 static int open_test_tty(int *master)
 {
@@ -597,6 +883,41 @@ int main(void)
 		     selinux_usersconf_path_fn);
 		LOAD(selinux, "selinux_netfilter_context_path",
 		     selinux_netfilter_context_path_fn);
+		LOAD(selinux, "context_new", context_new_fn);
+		LOAD(selinux, "context_str", context_str_fn);
+		LOAD(selinux, "context_free", context_free_fn);
+		LOAD(selinux, "context_type_get", context_type_get_fn);
+		LOAD(selinux, "context_type_set", context_type_set_fn);
+		LOAD(selinux, "mode_to_security_class",
+		     mode_to_security_class_fn);
+		LOAD(selinux, "selabel_open", selabel_open_fn);
+		LOAD(selinux, "selabel_lookup_raw", selabel_lookup_raw_fn);
+		LOAD(selinux, "selabel_close", selabel_close_fn);
+		LOAD(selinux, "selinux_status_open", selinux_status_open_fn);
+		LOAD(selinux, "selinux_status_close", selinux_status_close_fn);
+		LOAD(selinux, "selinux_status_updated",
+		     selinux_status_updated_fn);
+		LOAD(selinux, "selinux_status_getenforce",
+		     selinux_status_getenforce_fn);
+		LOAD(selinux, "selinux_status_policyload",
+		     selinux_status_policyload_fn);
+		LOAD(selinux, "security_compute_create_raw",
+		     security_compute_create_raw_fn);
+		LOAD(selinux, "context_user_get", context_user_get_fn);
+		LOAD(selinux, "context_role_get", context_role_get_fn);
+		LOAD(selinux, "context_range_get", context_range_get_fn);
+		LOAD(selinux, "context_user_set", context_user_set_fn);
+		LOAD(selinux, "context_role_set", context_role_set_fn);
+		LOAD(selinux, "context_range_set", context_range_set_fn);
+		LOAD(selinux, "avc_open", avc_open_fn);
+		LOAD(selinux, "selinux_init_load_policy",
+		     selinux_init_load_policy_fn);
+		LOAD(selinux, "selinux_set_callback", selinux_set_callback_fn);
+		LOAD(selinux, "selinux_get_callback", selinux_get_callback_fn);
+		LOAD(selinux, "security_compute_create",
+		     security_compute_create_fn);
+		LOAD(selinux, "security_compute_member",
+		     security_compute_member_fn);
 		LOAD(selinux, "getprevcon", getprevcon_fn);
 		LOAD(selinux, "getprevcon_raw", getprevcon_raw_fn);
 		LOAD(selinux, "getpidcon", getpidcon_fn);
@@ -622,6 +943,7 @@ int main(void)
 		LOAD(selinux, "set_matchpathcon_flags",
 		     set_matchpathcon_flags_fn);
 		test_selinux();
+		test_selinux_context();
 	}
 	if (utempter) {
 		LOAD(utempter, "utempter_add_record", utempter_add_record_fn);

@@ -506,10 +506,12 @@ static int g2m_map_syntax(unsigned long syntax, const char *pattern,
 	}
 	g2m_scan_pattern(pattern, length, ere, syntax, &f);
 
-	if (syntax & G2M_RE_NO_POSIX_BACKTRACKING) {
-		*error = "RE_NO_POSIX_BACKTRACKING is not supported";
-		return -1;
-	}
+	/*
+	 * RE_NO_POSIX_BACKTRACKING is accepted and ignored.  glibc defines the
+	 * bit but its engine never reads it: re_search is always leftmost-longest,
+	 * so there is no different behaviour to reproduce.  Do not map it to
+	 * REG_NOSUB or rewrite the pattern.
+	 */
 	if (syntax & G2M_RE_CARET_ANCHORS_HERE) {
 		*error = "RE_CARET_ANCHORS_HERE is not supported";
 		return -1;
