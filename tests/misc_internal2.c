@@ -63,6 +63,25 @@ static void check_str(const char *what, const char *got, const char *want)
 	}
 }
 
+/*
+ * strerror interposer.  musl returns distinct static strings, so a bug
+ * that reuses the first result across a second strerror call would stay
+ * invisible.  While fake_strerror is set, return one reused buffer like
+ * libcs that format into a shared static buffer.
+ */
+static char *(*real_strerror)(int);
+static int fake_strerror;
+
+char *strerror(int errnum)
+{
+	static char buf[64];
+
+	if (!fake_strerror && real_strerror != NULL)
+		return real_strerror(errnum);
+	snprintf(buf, sizeof buf, "shared error %d", errnum);
+	return buf;
+}
+
 
 static int int_cmp(const void *a, const void *b)
 {
@@ -233,15 +252,31 @@ static void test_strerror_r(void)
 	strerror_r_gnu_fn volatile p = (strerror_r_gnu_fn)sym("__strerror_r");
 	char buf[128];
 	char small[8];
+	char want[64];
 	char *r;
 
 	if (p == NULL)
 		return;
+	real_strerror = (char *(*)(int))dlsym(RTLD_NEXT, "strerror");
 
 	memset(buf, 'Q', sizeof buf);
 	r = p(ENOENT, buf, sizeof buf);
 	check_true("__strerror_r known", r != NULL &&
 		   strstr(r, "No such file") != NULL);
+
+	memset(buf, 'Q', sizeof buf);
+	r = p(0, buf, sizeof buf);
+	check_str("__strerror_r zero", r, strerror(0));
+	check_true("__strerror_r zero leaves buf", buf[0] == 'Q');
+
+	memset(buf, 'Q', sizeof buf);
+	r = p(-1, buf, sizeof buf);
+	check_true("__strerror_r negative", r == buf &&
+		   strstr(buf, "Unknown error -1") != NULL);
+
+	memset(buf, 'Q', sizeof buf);
+	r = p(12345, buf, 0);
+	check_true("__strerror_r zero length", r == buf && buf[0] == 'Q');
 
 	memset(buf, 'Q', sizeof buf);
 	r = p(12345, buf, sizeof buf);
@@ -256,6 +291,18 @@ static void test_strerror_r(void)
 	check_true("__strerror_r truncates", r == small);
 	check_true("__strerror_r truncation NUL",
 		   memchr(small, '\0', sizeof small) != NULL);
+
+	/* Force strerror to reuse one buffer: the known/unknown decision
+	 * must be made from a copy of the first message. */
+	snprintf(want, sizeof want, "shared error %d", ENOENT);
+	memset(buf, 'Q', sizeof buf);
+	fake_strerror = 1;
+	r = p(ENOENT, buf, sizeof buf);
+	fake_strerror = 0;
+	check_true("__strerror_r shared buffer known",
+		   r != NULL && strstr(r, want) != NULL);
+	check_true("__strerror_r shared buffer not unknown",
+		   r != NULL && strstr(r, "Unknown error") == NULL);
 }
 
 static void test_fcntl(void)

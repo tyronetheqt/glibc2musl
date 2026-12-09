@@ -990,9 +990,13 @@ G2M_EXPORT AUTH *authunix_create(char *machname, unsigned int uid,
 	return auth;
 
 fail:
-	free(au);
-	free(auth);
-	errno = EINVAL;
+	{
+		int saved = errno;
+
+		free(au);
+		free(auth);
+		errno = saved != 0 ? saved : EINVAL;
+	}
 	return NULL;
 }
 

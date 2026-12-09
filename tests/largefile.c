@@ -271,7 +271,7 @@ static int check_lfs_extras(const char *path)
 	ssize_t n;
 	FILE *f;
 	DIR *d;
-	int fd, tfd, i, nent, got;
+	int fd, tfd, i, nent, got, dirfd;
 	struct dirent64 **list;
 
 	/* creat64 + write/close */
@@ -355,6 +355,18 @@ static int check_lfs_extras(const char *path)
 	if (strcmp(list[0]->d_name, "a") || strcmp(list[1]->d_name, "b") ||
 	    strcmp(list[2]->d_name, "c"))
 		return fail("scandir64 order", 129);
+	for (i = 0; i < nent; i++) free(list[i]);
+	free(list);
+
+	/* scandirat64 through a dirfd takes the openat/fdopendir branch. */
+	dirfd = open(dir, O_RDONLY | O_DIRECTORY);
+	if (dirfd < 0) return fail("open scandirat dir", 141);
+	nent = scandirat64(dirfd, ".", &list, NULL, alphasort64);
+	close(dirfd);
+	if (nent != 3) return fail("scandirat64 count", 142);
+	if (strcmp(list[0]->d_name, "a") || strcmp(list[1]->d_name, "b") ||
+	    strcmp(list[2]->d_name, "c"))
+		return fail("scandirat64 order", 143);
 	for (i = 0; i < nent; i++) free(list[i]);
 	free(list);
 	for (i = 0; i < 3; i++) {

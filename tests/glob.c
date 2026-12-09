@@ -133,6 +133,39 @@ static void check_magchar(void)
 	globfree(&g);
 }
 
+/*
+ * A brace expansion that would generate over 10 GiB of pattern copies must
+ * stop at the byte cap and report GLOB_NOSPACE, not keep allocating.
+ */
+static void check_brace_limit(void)
+{
+	size_t groups = 17, tail = 100000;
+	size_t i, n = groups * 5 + tail + 1;
+	char *pattern = malloc(n);
+	glob_t g;
+	int rc;
+
+	if (!pattern) {
+		report("brace-limit", "17x{a,b}+tail", "out of memory");
+		return;
+	}
+	for (i = 0; i < groups; i++)
+		memcpy(pattern + i * 5, "{a,b}", 5);
+	memset(pattern + groups * 5, 'q', tail);
+	pattern[n - 1] = '\0';
+
+	memset(&g, 0, sizeof(g));
+	rc = glob(pattern, GLOB_BRACE, NULL, &g);
+	if (rc != GLOB_NOSPACE) {
+		char buf[64];
+
+		snprintf(buf, sizeof buf, "expected GLOB_NOSPACE, got %d", rc);
+		report("brace-limit", "17x{a,b}+tail", buf);
+	}
+	globfree(&g);
+	free(pattern);
+}
+
 static void check_append(void)
 {
 	static const char *const all[] = { "a1", "a2", "b1", "b2" };
@@ -225,6 +258,9 @@ int main(void)
 	};
 	static const char *const escaped_brace[] = { "{a,b}1" };
 	static const char *const escaped_comma[] = { "z,z1" };
+	static const char *const nested_escaped[] = {
+		"a1", "b1", "c1", "z,z1"
+	};
 	static const char *const no_check[] = { "no-such*" };
 	static const char *const no_check_brace[] = { "{x,y}zzz" };
 	static const char *const no_magic[] = { "no-such" };
@@ -263,6 +299,12 @@ int main(void)
 	/* Escaped braces are literal; escaped comma does not split. */
 	check("\\{a,b\\}1", GLOB_BRACE, escaped_brace, 1);
 	check("{z\\,z,q}1", GLOB_BRACE, escaped_comma, 1);
+
+	/* Nested alternatives mixed with an escaped comma. */
+	check("{a,{b,c},z\\,z}1", GLOB_BRACE, nested_escaped, 4);
+
+	/* Brace expansion is capped by total expanded bytes. */
+	check_brace_limit();
 
 	/* With GLOB_NOESCAPE the backslashes no longer quote braces. */
 	check_error("\\{a,b\\}1", GLOB_BRACE | GLOB_NOESCAPE, GLOB_NOMATCH);

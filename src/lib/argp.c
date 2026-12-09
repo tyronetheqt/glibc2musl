@@ -1166,7 +1166,7 @@ static int entry_cmp(const void *av, const void *bv)
 		return c;
 	f1 = entry_first(a);
 	f2 = entry_first(b);
-	c = tolower(f1) - tolower(f2);
+	c = tolower((unsigned char)f1) - tolower((unsigned char)f2);
 	if (c)
 		return c;
 	c = f2 - f1;
@@ -1692,9 +1692,10 @@ static int print_docs(FILE *stream, const struct argp *argp,
 		size_t limit = (!post && vt) ? (size_t)(vt - doc) : 0;
 		int allocated;
 		const char *text;
+		char *copy = NULL;
 
 		if (limit && argp->help_filter) {
-			char *copy = malloc(limit + 1);
+			copy = malloc(limit + 1);
 			if (copy) {
 				memcpy(copy, in, limit);
 				copy[limit] = '\0';
@@ -1703,8 +1704,6 @@ static int print_docs(FILE *stream, const struct argp *argp,
 						  ? ARGP_KEY_HELP_POST_DOC
 						  : ARGP_KEY_HELP_PRE_DOC,
 						  copy, &allocated);
-				if (allocated)
-					free(copy);
 			} else {
 				text = NULL;
 			}
@@ -1725,8 +1724,11 @@ static int print_docs(FILE *stream, const struct argp *argp,
 			fputc('\n', stream);
 			anything = 1;
 		}
-		if (text && allocated)
+		/* The filter may hand back COPY itself; free each owned
+		   buffer exactly once. */
+		if (text && allocated && text != copy)
 			free((char *)text);
+		free(copy);
 	}
 
 	if (post && argp->help_filter) {

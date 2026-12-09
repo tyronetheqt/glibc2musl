@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -385,6 +386,40 @@ static void child_closefrom_zero(void)
 		close(fd);
 }
 
+/*
+ * Exhaust the descriptor table so opendir("/proc/self/fd") fails with
+ * EMFILE and closefrom has to free descriptors one at a time.  The retry
+ * must not rescan from lowfd; this at least drives that path to completion
+ * and checks that it leaves a usable descriptor table behind.
+ */
+static void child_closefrom_exhausted(void)
+{
+	struct rlimit rl;
+	int fd;
+
+	if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+		CHECK(0);
+		return;
+	}
+	rl.rlim_cur = 64;
+	if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < 64)
+		rl.rlim_cur = rl.rlim_max;
+	if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+		CHECK(0);
+		return;
+	}
+	while ((fd = open("/dev/null", O_RDONLY)) >= 0)
+		;
+	CHECK(errno == EMFILE || errno == ENFILE);
+	CHECK(fcntl(3, F_GETFD) >= 0); /* the retry has something to close */
+
+	closefrom(3);
+	fd = open("/dev/null", O_RDONLY);
+	CHECK(fd == 3);
+	if (fd >= 0)
+		close(fd);
+}
+
 
 /* The child runs with preadv2/pwritev2/close_range returning ENOSYS:
  * preadv/pwritev must fall back as glibc does, close_range must report the
@@ -520,6 +555,7 @@ int main(void)
 	run_child("close_range", child_close_range);
 	run_child("closefrom_basic", child_closefrom_basic);
 	run_child("closefrom_zero", child_closefrom_zero);
+	run_child_filtered("closefrom_exhausted", child_closefrom_exhausted);
 	run_child_filtered("enosys_fallbacks", child_enosys_fallbacks);
 
 	if (failures) {

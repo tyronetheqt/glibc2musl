@@ -608,7 +608,13 @@ G2M_EXPORT int scandirat64(int dirfd, const char *path, void ***namelist,
 	int fd = openat(dirfd, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (fd < 0) return -1;
 	d = fdopendir(fd);
-	if (!d) { close(fd); return -1; }
+	if (!d) {
+		int saved = errno;
+
+		close(fd);
+		errno = saved;
+		return -1;
+	}
 	r = g2m_scandir_dir(d, namelist, filter, compar);
 	closedir(d);
 	return r;

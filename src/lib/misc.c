@@ -138,9 +138,32 @@ G2M_EXPORT int g2m_xpg_strerror_r(int errnum, char *buf, size_t buflen)
 {
 	const char *msg;
 	size_t len;
+	int known;
 
-	if (!buf || !buflen) return EINVAL;
-	msg = strerror(errnum);
+	/*
+	 * musl's strerror indexes its table by code, so negative values
+	 * must not reach it.  It also returns the same catch-all text for
+	 * every unknown code as for 0; glibc's __strerror_r formats those
+	 * into buf and reports EINVAL.
+	 */
+	if (errnum == 0) {
+		msg = strerror(0);
+		known = 1;
+	} else if (errnum > 0) {
+		msg = strerror(errnum);
+		known = strcmp(msg, strerror(0)) != 0;
+	} else {
+		msg = NULL;
+		known = 0;
+	}
+	if (!known) {
+		if (buf != NULL && buflen > 0)
+			snprintf(buf, buflen, "Unknown error %d", errnum);
+		return EINVAL;
+	}
+	/* glibc returns ERANGE for a known code with no room at all. */
+	if (buf == NULL || buflen == 0)
+		return ERANGE;
 	len = strlen(msg);
 	if (len >= buflen) {
 		memcpy(buf, msg, buflen - 1);

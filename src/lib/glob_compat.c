@@ -69,10 +69,11 @@
  *     each appended region with strcoll.  Brace alternatives therefore
  *     remain grouped in expansion order, as they do in glibc.
  *
- * Brace expansion is capped (G2M_BRACE_MAX_DEPTH nesting, and
- * G2M_BRACE_MAX_EXPANSIONS generated patterns) so hostile input cannot
- * exhaust the stack or memory without bound; exceeding a cap reports
- * GLOB_NOSPACE (depth overflow falls back to a literal pattern).
+ * Brace expansion is capped (G2M_BRACE_MAX_DEPTH nesting,
+ * G2M_BRACE_MAX_EXPANSIONS generated patterns, and
+ * G2M_BRACE_MAX_BYTES total expanded pattern bytes) so hostile input
+ * cannot exhaust the stack or memory without bound; exceeding a cap
+ * reports GLOB_NOSPACE (depth overflow falls back to a literal pattern).
  */
 #include "g2m.h"
 
@@ -274,6 +275,8 @@ static int g2m_pattern_type(const char *pattern, int quote)
 
 #define G2M_BRACE_MAX_DEPTH	256
 #define G2M_BRACE_MAX_EXPANSIONS	(1u << 17)
+/* Expanded patterns are full copies; cap their total size as well. */
+#define G2M_BRACE_MAX_BYTES	(4u << 20)
 
 /* First '{' not quoted by a backslash (unless GLOB_NOESCAPE). */
 static const char *g2m_brace_open(const char *p, int noescape)
@@ -328,36 +331,49 @@ static char *g2m_join(const char *prefix, size_t plen,
 	return s;
 }
 
-static int g2m_push_literal(const char *pattern, struct g2m_strvec *out)
+static int g2m_push_literal(const char *pattern, struct g2m_strvec *out,
+			   size_t *bytes)
 {
-	char *copy = strdup(pattern);
+	size_t len = strlen(pattern) + 1;
+	char *copy;
 
+	/*
+	 * Cap accumulated expansion output.  The first pattern is the
+	 * caller's own input (already in memory), so it is always allowed;
+	 * everything after it is growth.
+	 */
+	if (out->n > 0 && (*bytes > G2M_BRACE_MAX_BYTES
+			  || len > G2M_BRACE_MAX_BYTES - *bytes))
+		return GLOB_NOSPACE;
+	copy = strdup(pattern);
 	if (!copy)
 		return GLOB_NOSPACE;
 	if (g2m_vec_push(out, copy) != 0) {
 		free(copy);
 		return GLOB_NOSPACE;
 	}
+	*bytes += len;
 	return 0;
 }
 
 static int g2m_brace_expand(const char *pattern, int noescape,
-			   struct g2m_strvec *out, unsigned depth, int *had)
+			   struct g2m_strvec *out, size_t *bytes,
+			   unsigned depth, int *had)
 {
 	const char *open, *close, *alt, *end;
 	size_t plen;
 	int rc;
 
 	if (depth > G2M_BRACE_MAX_DEPTH)
-		return g2m_push_literal(pattern, out);
+		return g2m_push_literal(pattern, out, bytes);
 
 	open = g2m_brace_open(pattern, noescape);
 	if (!open)
-		return g2m_push_literal(pattern, out);
+		return g2m_push_literal(pattern, out, bytes);
 	close = g2m_brace_close(open + 1, noescape);
 	if (!close)
 		/* An unmatched '{' is literal, as in glibc. */
-		return g2m_push_literal(pattern, out);
+		return g2m_push_literal(pattern, out, bytes);
 
 	*had = 1;
 	plen = (size_t)(open - pattern);
@@ -388,7 +404,8 @@ static int g2m_brace_expand(const char *pattern, int noescape,
 			       close + 1);
 		if (!sub)
 			return GLOB_NOSPACE;
-		rc = g2m_brace_expand(sub, noescape, out, depth + 1, had);
+		rc = g2m_brace_expand(sub, noescape, out, bytes, depth + 1,
+				      had);
 		free(sub);
 		if (rc)
 			return rc;
@@ -467,6 +484,7 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 	struct g2m_strvec matches = { NULL, 0, 0 };
 	char **old_pathv = NULL;
 	size_t old_pathc = 0, offs, i, total;
+	size_t pattern_bytes = 0;
 	int had_brace = 0, magic = 0, rc;
 
 	if (pattern == NULL || pglob == NULL
@@ -500,7 +518,8 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 	rc = 0;
 	if (flags & G2M_GLOB_BRACE) {
 		rc = g2m_brace_expand(pattern, !!(flags & GLOB_NOESCAPE),
-				      &patterns, 0, &had_brace);
+				      &patterns, &pattern_bytes, 0,
+				      &had_brace);
 		if (rc)
 			goto fail;
 	} else {

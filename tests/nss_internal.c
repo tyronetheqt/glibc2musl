@@ -340,6 +340,32 @@ test_next(void)
 
 
 static void
+test_null_action_list(void)
+{
+	nss_action_list nil = NULL;
+	nss_action_list *ni = &nil;
+	void *fct = (void *)1;
+
+	/* A NULL action list is the documented failure, not a crash. */
+	check_int("lookup null list rc",
+		  __nss_lookup(ni, "getpwnam_r", NULL, &fct), -1);
+	check_int("lookup null list function", fct == NULL, 1);
+
+	fct = (void *)1;
+	check_int("next2 null list rc",
+		  __nss_next2(ni, "getpwnam_r", NULL, &fct,
+			      NSS_STATUS_NOTFOUND, 0), -1);
+	check_int("next2 null list function", fct == NULL, 1);
+
+	fct = (void *)1;
+	check_int("next2 null list all rc",
+		  __nss_next2(ni, "getpwnam_r", NULL, &fct,
+			      NSS_STATUS_NOTFOUND, 1), -1);
+	check_int("next2 null list all function", fct == NULL, 1);
+}
+
+
+static void
 test_data_plumbing(void)
 {
 	struct nss_files_per_file_data *data = NULL;
@@ -513,6 +539,7 @@ main(void)
 	test_digits_dots();
 	test_database();
 	test_next();
+	test_null_action_list();
 	test_data_plumbing();
 	test_readline();
 	test_netgroup_parse();

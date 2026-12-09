@@ -35,6 +35,8 @@
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -372,26 +374,26 @@ static void g2m_probe_amd_legacy(unsigned int maxext)
 
 /* ---- /sys fallback -------------------------------------------------- */
 
+/*
+ * Test hook: G2M_SYSFS_CACHE_DIR overrides cpu0's cache directory and
+ * forces the /sys probe, so the glibc-linked test can drive the reader
+ * without depending on the host CPU's CPUID leaves.
+ */
+static const char *g2m_sysfs_root(void)
+{
+	const char *root = getenv("G2M_SYSFS_CACHE_DIR");
+
+	return root != NULL && *root != '\0' ? root :
+		"/sys/devices/system/cpu/cpu0/cache";
+}
+
 static int g2m_sysfs_open(unsigned int index, const char *file)
 {
-	static const char prefix[] =
-		"/sys/devices/system/cpu/cpu0/cache/index";
-	char path[sizeof prefix + 8 + 32];
-	char digits[4];
-	size_t n = sizeof prefix - 1;
-	int nd = 0;
+	char path[1024];
 
-	memcpy(path, prefix, n);
-	do {
-		digits[nd++] = (char)('0' + index % 10);
-		index /= 10;
-	} while (index);
-	while (nd)
-		path[n++] = digits[--nd];
-	path[n++] = '/';
-	while (*file && n < sizeof path - 1)
-		path[n++] = *file++;
-	path[n] = 0;
+	if (snprintf(path, sizeof path, "%s/index%u/%s",
+		     g2m_sysfs_root(), index, file) >= (int)sizeof path)
+		return -1;
 	return open(path, O_RDONLY | O_CLOEXEC);
 }
 
@@ -399,14 +401,26 @@ static int g2m_sysfs_read(unsigned int index, const char *file,
 			 char *buf, size_t cap)
 {
 	ssize_t n;
-	int fd = g2m_sysfs_open(index, file);
+	int fd, saved;
 
+	if (cap == 0)
+		return -1;
+	fd = g2m_sysfs_open(index, file);
 	if (fd < 0)
 		return -1;
-	n = read(fd, buf, cap - 1);
+	do
+		n = read(fd, buf, cap - 1);
+	while (n < 0 && errno == EINTR);
+	saved = errno;
 	close(fd);
-	if (n <= 0)
+	errno = saved;
+	if (n < 0)
 		return -1;
+	if (n == 0) {
+		/* Empty file: an empty value; callers fall back on 0. */
+		buf[0] = 0;
+		return 0;
+	}
 	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
 			 buf[n - 1] == ' ' || buf[n - 1] == '\t'))
 		n--;
@@ -501,6 +515,13 @@ static void g2m_probe(void)
 	char vendor[13];
 	unsigned int maxbasic, maxext;
 	int got = 0;
+	const char *sysfs = getenv("G2M_SYSFS_CACHE_DIR");
+
+	/* Test hook: the overridden tree is the only source. */
+	if (sysfs != NULL && *sysfs != '\0') {
+		g2m_probe_sysfs();
+		return;
+	}
 
 	g2m_cpuid(0, 0, &r);
 	maxbasic = r.a;

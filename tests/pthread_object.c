@@ -1051,6 +1051,83 @@ static void test_robust(void)
 	CHECK(pthread_mutex_destroy(&m) == 0);
 }
 
+/*
+ * A fork child inherits the parent's TLS, tid cache included, but has its own
+ * kernel tid.  The atfork child handler must clear the cache, or the owner
+ * mirror would report the parent's tid in the child.  A second thread keeps
+ * creating and destroying shadowed mutexes so the fork also exercises the
+ * registry lock and its child-side reset.
+ */
+static void *fork_registry_worker(void *arg)
+{
+	int i;
+
+	(void)arg;
+	for (i = 0; i < 2000; i++) {
+		pthread_mutex_t m = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+
+		pthread_mutex_lock(&m);
+		pthread_mutex_unlock(&m);
+		pthread_mutex_destroy(&m);
+	}
+	return NULL;
+}
+
+static void test_fork_tid(void)
+{
+	pthread_mutex_t m = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+	pthread_t t;
+	int i, bad = 0;
+
+	note("test_fork_tid");
+	/* Prime this thread's tid cache. */
+	CHECK(pthread_mutex_lock(&m) == 0);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_create(&t, NULL, fork_registry_worker, NULL) == 0);
+	for (i = 0; i < 25; i++) {
+		pid_t pid = fork();
+		int status = 0;
+
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			int tid = (int)syscall(SYS_gettid);
+			int owner = -1, j, rc = 0;
+
+			for (j = 0; j < 50 && !rc; j++) {
+				if (pthread_mutex_lock(&m)) {
+					rc = 1;
+				} else {
+					memcpy(&owner, (char *)&m + 8,
+					       sizeof owner);
+					if (owner != tid)
+						rc = 2;
+					if (pthread_mutex_unlock(&m))
+						rc = 3;
+				}
+			}
+			_exit(rc);
+		}
+		if (pid < 0)
+			break;
+		CHECK(waitpid(pid, &status, 0) == pid);
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+			bad++;
+	}
+	CHECK(bad == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	/* The parent's cache must still name the parent. */
+	CHECK(pthread_mutex_lock(&m) == 0);
+	{
+		int tid = (int)syscall(SYS_gettid);
+		int owner = -1;
+
+		memcpy(&owner, (char *)&m + 8, sizeof owner);
+		CHECK(owner == tid);
+	}
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m) == 0);
+}
+
 
 static void test_many_objects(void)
 {
@@ -1391,6 +1468,7 @@ int main(void)
 	test_destroy();
 	test_pshared_rejected();
 	test_robust();
+	test_fork_tid();
 	test_many_objects();
 	test_internal_mutex();
 	test_internal_rwlock();

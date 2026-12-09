@@ -227,6 +227,25 @@ static void g2m_map_from_object(struct g2m_object *o)
 }
 
 /*
+ * RTLD_NEXT skips this shim, so this is the loader's own dlinfo.  Pointer
+ * stores are idempotent and a resolved slot is never cleared, so concurrent
+ * first calls are safe.
+ */
+static void *g2m_dlinfo_sym;
+
+static void *g2m_next_sym(void *volatile *slot, const char *name)
+{
+	void *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+
+	if (!p) {
+		p = dlsym(RTLD_NEXT, name);
+		if (p)
+			__atomic_store_n(slot, p, __ATOMIC_RELEASE);
+	}
+	return p;
+}
+
+/*
  * Turn a dlinfo handle into a link_map snapshot.  Real dlopen handles are
  * first passed to the loader's own dlinfo(RTLD_DI_LINKMAP) (found through
  * RTLD_NEXT), which also validates them.  RTLD_DEFAULT and RTLD_NEXT have
@@ -262,7 +281,8 @@ static int g2m_map_for_handle(void *handle, void *caller,
 		return 0;
 	}
 
-	real = (int (*)(void *, int, void *))dlsym(RTLD_NEXT, "dlinfo");
+	real = (int (*)(void *, int, void *))
+		g2m_next_sym(&g2m_dlinfo_sym, "dlinfo");
 	if (real && real != dlinfo) {
 		struct g2m_link_map *map = NULL;
 		if (real(handle, RTLD_DI_LINKMAP, &map) == 0 && map) {

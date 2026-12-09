@@ -8,7 +8,9 @@
 #define _GNU_SOURCE
 #include <fnmatch.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -20,6 +22,36 @@ static void check(const char *pat, const char *str, int flags, int want)
 		fprintf(stderr,
 			"FAIL: fnmatch(\"%s\", \"%s\", 0x%x) = %d, want %d\n",
 			pat, str, flags, got, want);
+		failures++;
+	}
+}
+
+static void check_hostile(void)
+{
+	size_t len = 256 * 1024;
+	char *subject = malloc(len + 1);
+	int rc;
+
+	if (!subject) {
+		fprintf(stderr, "FAIL: hostile fnmatch: out of memory\n");
+		failures++;
+		return;
+	}
+	memset(subject, 'b', len);
+	subject[len] = '\0';
+	/*
+	 * The nested extglob loops used to run for minutes on this input.
+	 * alarm() bounds the check without asserting on wall-clock time:
+	 * after the step-budget fix this returns immediately with NOMATCH.
+	 */
+	alarm(5);
+	rc = fnmatch("@()z*@()*", subject, FNM_EXTMATCH);
+	alarm(0);
+	free(subject);
+	if (rc != FNM_NOMATCH) {
+		fprintf(stderr,
+			"FAIL: hostile fnmatch returned %d, want FNM_NOMATCH\n",
+			rc);
 		failures++;
 	}
 }
@@ -234,6 +266,8 @@ int main(void)
 	check("a@(b)c", "abc", 0, 0);
 	check("?(a)b", "ab", 0, 0);
 	check("?(a)b", "b", 0, 0);
+
+	check_hostile();
 
 	if (failures) {
 		fprintf(stderr, "%d fnmatch check(s) failed\n", failures);

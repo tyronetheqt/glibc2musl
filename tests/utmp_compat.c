@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <utmp.h>
 #include <utmpx.h>
@@ -171,6 +172,47 @@ int main(void)
 		check(got[2].ut_pid == 300, "pututline left last record");
 	}
 	endutent();
+
+	/* A non-seekable database must fail cleanly instead of writing at
+	 * offset zero.  The alarmed child keeps a regression from wedging
+	 * the suite. */
+	{
+		char fifo_path[] = "/tmp/utmp_compat_fifo_XXXXXX";
+		int ffd = mkstemp(fifo_path);
+
+		check(ffd >= 0, "mkstemp fifo name");
+		if (ffd >= 0) {
+			pid_t pid;
+			int status = 0;
+
+			close(ffd);
+			unlink(fifo_path);
+			check(mkfifo(fifo_path, 0600) == 0, "mkfifo");
+			pid = fork();
+			check(pid >= 0, "fork fifo child");
+			if (pid == 0) {
+				struct utmp m = mod, *r;
+				int rc = 1;
+
+				alarm(2);
+				if (utmpname(fifo_path) == 0) {
+					errno = 0;
+					r = pututline(&m);
+					if (r == NULL && errno == ESPIPE)
+						rc = 0;
+				}
+				_exit(rc);
+			}
+			if (pid > 0) {
+				check(waitpid(pid, &status, 0) == pid,
+				      "wait fifo child");
+				check(WIFEXITED(status) &&
+				      WEXITSTATUS(status) == 0,
+				      "pututline seek failure NULL/ESPIPE");
+			}
+			unlink(fifo_path);
+		}
+	}
 
 	memset(&x, 0, sizeof x);
 	x.ut_type = USER_PROCESS;

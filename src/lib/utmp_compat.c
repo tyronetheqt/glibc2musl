@@ -310,7 +310,8 @@ G2M_EXPORT struct g2m_utmp *pututline(const struct g2m_utmp *utmp)
 		goto out;
 	}
 
-	fseeko(g2m_utmp_stream, 0, SEEK_SET);
+	if (fseeko(g2m_utmp_stream, 0, SEEK_SET) != 0)
+		goto out;
 	clearerr(g2m_utmp_stream);
 	while (fread(&tmp, sizeof tmp, 1, g2m_utmp_stream) == 1) {
 		if (g2m_utmp_id_match(&tmp, &key)) {
@@ -320,10 +321,13 @@ G2M_EXPORT struct g2m_utmp *pututline(const struct g2m_utmp *utmp)
 		pos += (off_t)sizeof tmp;
 	}
 
-	if (found)
-		fseeko(g2m_utmp_stream, pos, SEEK_SET);
-	else
-		fseeko(g2m_utmp_stream, 0, SEEK_END);
+	if (found) {
+		if (fseeko(g2m_utmp_stream, pos, SEEK_SET) != 0)
+			goto out;
+	} else {
+		if (fseeko(g2m_utmp_stream, 0, SEEK_END) != 0)
+			goto out;
+	}
 
 	if (fwrite(&entry, sizeof entry, 1, g2m_utmp_stream) == 1 &&
 	    fflush(g2m_utmp_stream) == 0) {
@@ -331,7 +335,12 @@ G2M_EXPORT struct g2m_utmp *pututline(const struct g2m_utmp *utmp)
 		ret = &g2m_utmp_buf;
 	}
 out:
-	pthread_mutex_unlock(&g2m_utmp_lock);
+	{
+		int saved = errno;
+
+		pthread_mutex_unlock(&g2m_utmp_lock);
+		errno = saved;
+	}
 	return ret;
 }
 

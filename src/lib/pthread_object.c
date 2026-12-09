@@ -818,18 +818,24 @@ static int g2m_mutex_adoptable(const pthread_mutex_t *m)
  * object is a plain normal non-robust mutex, *FORWARDP is set: glibc and
  * musl use identical all-zero initializers for those, and forwarding keeps
  * musl condvars/rwlocks (which operate on the original object) working.
+ *
+ * The kind check comes before the registry probe.  A live normal non-robust
+ * mutex can never have a shadow: shadows are only inserted for non-normal or
+ * robust objects, an object's kind only changes through init/destroy, and
+ * both of those drop any old shadow first (destroy tombstones it, init
+ * destroys it or fails EBUSY).  Address reuse after a missing destroy could
+ * leave a stale slot behind, but that is already an API violation; the
+ * probe-first order would then silently reuse the stale shadow instead.
  */
 static struct g2m_mutex_slot *g2m_slot_for(pthread_mutex_t *m, int *errp,
 					   int *forwardp)
 {
 	uintptr_t address = (uintptr_t)m;
-	struct g2m_mutex_slot *slot = g2m_slot_find(address);
+	struct g2m_mutex_slot *slot;
 	int kind, robust, e;
 
 	*errp = 0;
 	*forwardp = 0;
-	if (slot)
-		return slot;
 	e = g2m_glibc_mutex_kind(m, &kind, &robust);
 	if (e) {
 		*errp = e;
@@ -839,6 +845,9 @@ static struct g2m_mutex_slot *g2m_slot_for(pthread_mutex_t *m, int *errp,
 		*forwardp = 1;
 		return NULL;
 	}
+	slot = g2m_slot_find(address);
+	if (slot)
+		return slot;
 	if (!g2m_mutex_adoptable(m)) {
 		*errp = EINVAL;
 		return NULL;
@@ -897,6 +906,32 @@ static int g2m_kernel_gettid(void)
 }
 
 /*
+ * Cached kernel tid for the owner mirror.  The raw syscall above costs about
+ * a hundred nanoseconds per mutex operation, so it is made once per thread.
+ * The cache is keyed by the current stack page in addition to being
+ * thread-local: a raw clone child (Chromium's zygote) can share the parent's
+ * TLS through CLONE_SETTLS, and then a plain __thread cache would both read
+ * the parent's tid and overwrite it in the shared TLS block.  Live threads
+ * never share a stack page, so a page mismatch means "recompute".  The
+ * atfork child handler also clears the cache for the ordinary fork case.
+ */
+static __thread int g2m_tid_cache;
+static __thread uintptr_t g2m_tid_cache_page;
+
+static int g2m_thread_gettid(void)
+{
+	uintptr_t page = (uintptr_t)__builtin_frame_address(0) >> 12;
+	int tid = g2m_tid_cache;
+
+	if (tid && page == g2m_tid_cache_page)
+		return tid;
+	tid = g2m_kernel_gettid();
+	g2m_tid_cache = tid;
+	g2m_tid_cache_page = page;
+	return tid;
+}
+
+/*
  * Raw syscalls for the classification path and the registry lock.  In a
  * raw-clone child with a foreign thread pointer, musl's syscall wrappers
  * may write errno through that foreign TP; these helpers touch no TLS.
@@ -951,7 +986,7 @@ static long g2m_raw_futex(void *addr, int op, int val)
 
 static void g2m_mirror_owner(pthread_mutex_t *m, int owned)
 {
-	int tid = owned ? g2m_kernel_gettid() : 0;
+	int tid = owned ? g2m_thread_gettid() : 0;
 
 	memcpy((char *)m + 8, &tid, sizeof tid);
 }
@@ -2747,6 +2782,8 @@ static void g2m_atfork_parent(void)
 static void g2m_atfork_child(void)
 {
 	__atomic_store_n(&g2m_registry_lock_word, 0, __ATOMIC_RELEASE);
+	g2m_tid_cache = 0;
+	g2m_tid_cache_page = 0;
 }
 
 __attribute__((constructor))

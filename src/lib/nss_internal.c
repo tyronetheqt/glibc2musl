@@ -1733,6 +1733,11 @@ G2M_EXPORT int
 __nss_lookup(struct nss_action **ni, const char *fct_name,
 	     const char *fct2_name, void **fctp)
 {
+	if (ni == NULL || *ni == NULL) {
+		if (fctp != NULL)
+			*fctp = NULL;
+		return -1;
+	}
 	*fctp = __nss_lookup_function(*ni, fct_name);
 	if (*fctp == NULL && fct2_name != NULL)
 		*fctp = __nss_lookup_function(*ni, fct2_name);
@@ -1753,6 +1758,11 @@ G2M_EXPORT int
 __nss_next2(struct nss_action **ni, const char *fct_name,
 	     const char *fct2_name, void **fctp, int status, int all_values)
 {
+	if (ni == NULL || *ni == NULL) {
+		if (fctp != NULL)
+			*fctp = NULL;
+		return -1;
+	}
 	if (all_values) {
 		if (g2m_action_get(*ni, NSS_STATUS_TRYAGAIN) == G2M_ACTION_RETURN
 		    && g2m_action_get(*ni, NSS_STATUS_UNAVAIL) == G2M_ACTION_RETURN

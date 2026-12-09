@@ -35,6 +35,7 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -120,43 +121,86 @@ static int g2m_parse_maps_line(const char *line, struct g2m_maps_entry *e)
 typedef int (*g2m_maps_fn)(const struct g2m_maps_entry *e, void *arg);
 
 /*
- * Stream /proc/self/maps and call FN for every parsed line until FN
- * returns nonzero.  The file is never held in memory: callers that need
- * several facts re-scan it, and each scan is a separate snapshot.
+ * One /proc/self/maps read, held for the whole classification.  A miss
+ * needs the containing mapping, the ELF base, and bounds for the dynamic
+ * section and the string table; re-reading the file for each of those
+ * repeats the kernel's seq_file walk, which dominates the cost.  Read it
+ * once and answer every query from this copy instead.
  */
-static void g2m_maps_scan(g2m_maps_fn fn, void *arg)
+struct g2m_maps_snapshot {
+	char *data;
+	size_t len;
+};
+
+/* Returns 0 only when /proc/self/maps cannot be opened or buffered. */
+static int g2m_maps_snapshot_read(struct g2m_maps_snapshot *s)
 {
 	int fd;
-	char buf[4096];
-	char line[G2M_MAPS_LINE];
-	size_t linelen = 0;
-	ssize_t n;
-	int stop = 0;
+	size_t cap = 8192;
+	char *data;
 
+	s->data = NULL;
+	s->len = 0;
 	fd = open("/proc/self/maps", O_RDONLY);
 	if (fd < 0)
-		return;
-	while (!stop && (n = read(fd, buf, sizeof buf)) > 0) {
-		ssize_t i;
+		return 0;
+	data = malloc(cap);
+	if (!data) {
+		close(fd);
+		return 0;
+	}
+	for (;;) {
+		ssize_t n;
 
-		for (i = 0; i < n; i++) {
-			char c = buf[i];
-			struct g2m_maps_entry e;
+		/* Keep one byte for the terminating NUL. */
+		if (s->len + 1 >= cap) {
+			char *grown;
 
-			if (c != '\n') {
-				if (linelen + 1 < sizeof line)
-					line[linelen++] = c;
-				continue;
-			}
-			line[linelen] = 0;
-			linelen = 0;
-			if (g2m_parse_maps_line(line, &e))
-				stop = fn(&e, arg);
-			if (stop)
+			if (cap > SIZE_MAX / 2)
 				break;
+			grown = realloc(data, cap * 2);
+			if (!grown)
+				break;
+			data = grown;
+			cap *= 2;
 		}
+		n = read(fd, data + s->len, cap - 1 - s->len);
+		if (n <= 0)
+			break;
+		s->len += (size_t)n;
 	}
 	close(fd);
+	data[s->len] = 0;
+	s->data = data;
+	return 1;
+}
+
+/*
+ * Call FN for every parsed line of the snapshot until FN returns nonzero.
+ * The snapshot stays intact: one classification scans it several times.
+ */
+static void g2m_maps_snapshot_scan(const struct g2m_maps_snapshot *s,
+				  g2m_maps_fn fn, void *arg)
+{
+	const char *p = s->data;
+	const char *end = s->data + s->len;
+
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+		struct g2m_maps_entry e;
+		char line[G2M_MAPS_LINE];
+
+		if (len >= sizeof line)
+			len = sizeof line - 1;
+		memcpy(line, p, len);
+		line[len] = 0;
+		if (g2m_parse_maps_line(line, &e) && fn(&e, arg))
+			return;
+		if (!nl)
+			return;
+		p = nl + 1;
+	}
 }
 
 
@@ -206,21 +250,22 @@ static int g2m_mapping_scan(const struct g2m_maps_entry *e, void *arg)
  * header is dereferenced next.  Returns 1 and the readable mapping that
  * contains the base on success.
  */
-static int g2m_mapping_for(uintptr_t address, uintptr_t *base_out,
+static int g2m_mapping_for(const struct g2m_maps_snapshot *snap,
+			   uintptr_t address, uintptr_t *base_out,
 			   uintptr_t *end_out)
 {
 	struct g2m_mapping_query q;
 
 	memset(&q, 0, sizeof q);
 	q.address = address;
-	g2m_maps_scan(g2m_mapping_scan, &q);
+	g2m_maps_snapshot_scan(snap, g2m_mapping_scan, &q);
 	if (!q.have_hit || q.hit.path[0] != '/')
 		return 0;
 	if (q.hit.offset > q.hit.start)
 		return 0;
 	q.fallback = q.hit.start - q.hit.offset;
 	q.pass = 1;
-	g2m_maps_scan(g2m_mapping_scan, &q);
+	g2m_maps_snapshot_scan(snap, g2m_mapping_scan, &q);
 	if (q.have_base && q.base.readable) {
 		*base_out = q.base.start;
 		*end_out = q.base.end;
@@ -258,7 +303,8 @@ static int g2m_range_scan(const struct g2m_maps_entry *e, void *arg)
 }
 
 /* True when [ADDRESS, ADDRESS+LENGTH) is inside one readable mapping. */
-static int g2m_range_readable(uintptr_t address, size_t length,
+static int g2m_range_readable(const struct g2m_maps_snapshot *snap,
+			     uintptr_t address, size_t length,
 			     uintptr_t *end_out)
 {
 	struct g2m_range_query q;
@@ -268,7 +314,7 @@ static int g2m_range_readable(uintptr_t address, size_t length,
 	memset(&q, 0, sizeof q);
 	q.address = address;
 	q.length = length;
-	g2m_maps_scan(g2m_range_scan, &q);
+	g2m_maps_snapshot_scan(snap, g2m_range_scan, &q);
 	if (!q.found)
 		return 0;
 	if (end_out)
@@ -305,7 +351,8 @@ static int g2m_name_is_libc(const char *p, uintptr_t limit)
  * BASE.  Returns G2M_CALLER_GLIBC, G2M_CALLER_MUSL or G2M_CALLER_UNKNOWN
  * when the headers cannot be trusted.
  */
-static int g2m_object_is_glibc(uintptr_t base, uintptr_t base_end)
+static int g2m_object_is_glibc(const struct g2m_maps_snapshot *snap,
+			      uintptr_t base, uintptr_t base_end)
 {
 	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
 	const Elf64_Phdr *ph;
@@ -334,6 +381,7 @@ static int g2m_object_is_glibc(uintptr_t base, uintptr_t base_end)
 	    || !eh->e_phnum || eh->e_phnum > G2M_MAX_PHDR)
 		return G2M_CALLER_UNKNOWN;
 	if (eh->e_phoff > base_end - base
+	    || eh->e_phoff % _Alignof(Elf64_Phdr) != 0
 	    || (uintmax_t)eh->e_phnum * sizeof(Elf64_Phdr)
 	       > base_end - base - eh->e_phoff)
 		return G2M_CALLER_UNKNOWN;
@@ -352,13 +400,16 @@ static int g2m_object_is_glibc(uintptr_t base, uintptr_t base_end)
 	}
 	if (!dyn_addr)
 		return G2M_CALLER_MUSL;	/* static: no DT_NEEDED to inspect */
-	if (!g2m_range_readable(dyn_addr, sizeof(Elf64_Dyn), &dyn_end))
+	if (!g2m_range_readable(snap, dyn_addr, sizeof(Elf64_Dyn), &dyn_end))
+		return G2M_CALLER_UNKNOWN;
+	if (dyn_addr % _Alignof(Elf64_Dyn) != 0)
 		return G2M_CALLER_UNKNOWN;
 	for (n = 0; n < G2M_MAX_DYN; n++) {
 		const Elf64_Dyn *d;
 		uintptr_t at = dyn_addr + (uintptr_t)n * sizeof(Elf64_Dyn);
 
-		if (at < dyn_addr || at + sizeof(Elf64_Dyn) > dyn_end)
+		if (at < dyn_addr || at > dyn_end
+		    || dyn_end - at < sizeof(Elf64_Dyn))
 			return G2M_CALLER_UNKNOWN;
 		d = (const Elf64_Dyn *)at;
 		if (d->d_tag == DT_NULL)
@@ -385,11 +436,11 @@ static int g2m_object_is_glibc(uintptr_t base, uintptr_t base_end)
 	 * it in place and some leave it relative, so accept either form.
 	 */
 	str_base = (uintptr_t)strtab;
-	if (!g2m_range_readable(str_base, 1, &str_end)) {
+	if (!g2m_range_readable(snap, str_base, 1, &str_end)) {
 		if (!bias || str_base > UINTPTR_MAX - bias)
 			return G2M_CALLER_UNKNOWN;
 		str_base += bias;
-		if (!g2m_range_readable(str_base, 1, &str_end))
+		if (!g2m_range_readable(snap, str_base, 1, &str_end))
 			return G2M_CALLER_UNKNOWN;
 	}
 	limit = str_end;
@@ -417,13 +468,17 @@ static int g2m_object_is_glibc(uintptr_t base, uintptr_t base_end)
 
 
 /*
- * Direct-mapped cache with a seqlock per slot and a global generation.
- * A reset only bumps the generation, so it never has to touch (and race
- * with) the slots.  Writers that lose the slot skip caching; readers that
- * see a write in progress retry a bounded number of times and then
- * classify without the cache.
+ * Set-associative cache with a seqlock per entry and a global generation.
+ * Indexing by bits 4.. of the return address alone makes every pair of call
+ * sites in the same 16-byte bucket evict each other, so each index is an
+ * 8-way set instead: the exact address is still the key, only capacity and
+ * replacement changed.  A reset only bumps the generation, so it never has
+ * to touch (and race with) the entries.  Writers that lose an entry skip
+ * caching; readers that see a write in progress retry a bounded number of
+ * times and then move on.
  */
-#define G2M_CALLER_CACHE 256
+#define G2M_CALLER_SETS 128
+#define G2M_CALLER_WAYS 8
 #define G2M_CALLER_RETRIES 4
 
 struct g2m_caller_cache_entry {
@@ -433,42 +488,52 @@ struct g2m_caller_cache_entry {
 	int answer;
 };
 
-static struct g2m_caller_cache_entry g2m_caller_cache[G2M_CALLER_CACHE];
+static struct g2m_caller_cache_entry
+	g2m_caller_cache[G2M_CALLER_SETS][G2M_CALLER_WAYS];
+static unsigned g2m_caller_cache_next[G2M_CALLER_SETS];
 static uint64_t g2m_caller_cache_epoch = 1;
 
-static struct g2m_caller_cache_entry *g2m_caller_cache_slot(uintptr_t address)
+static unsigned g2m_caller_cache_index(uintptr_t address)
 {
-	return &g2m_caller_cache[(address >> 4) & (G2M_CALLER_CACHE - 1)];
+	return (unsigned)((address >> 4) & (G2M_CALLER_SETS - 1));
 }
 
 static int g2m_caller_cache_get(uintptr_t address, int *answer)
 {
-	struct g2m_caller_cache_entry *e = g2m_caller_cache_slot(address);
-	int tries;
+	struct g2m_caller_cache_entry *set =
+		g2m_caller_cache[g2m_caller_cache_index(address)];
+	int way;
 
-	for (tries = 0; tries < G2M_CALLER_RETRIES; tries++) {
-		uintptr_t cached_address;
-		uint64_t epoch;
-		unsigned v1, v2;
-		int cached_answer;
+	for (way = 0; way < G2M_CALLER_WAYS; way++) {
+		struct g2m_caller_cache_entry *e = &set[way];
+		int tries;
 
-		v1 = __atomic_load_n(&e->version, __ATOMIC_RELAXED);
-		if (v1 & 1)
-			continue;
-		epoch = __atomic_load_n(&e->epoch, __ATOMIC_RELAXED);
-		cached_address = __atomic_load_n(&e->address, __ATOMIC_RELAXED);
-		cached_answer = __atomic_load_n(&e->answer, __ATOMIC_RELAXED);
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		v2 = __atomic_load_n(&e->version, __ATOMIC_RELAXED);
-		if (v1 != v2)
-			continue;
-		if (epoch != __atomic_load_n(&g2m_caller_cache_epoch,
-					     __ATOMIC_RELAXED))
-			return 0;
-		if (cached_address != address)
-			return 0;
-		*answer = cached_answer;
-		return 1;
+		for (tries = 0; tries < G2M_CALLER_RETRIES; tries++) {
+			uintptr_t cached_address;
+			uint64_t epoch;
+			unsigned v1, v2;
+			int cached_answer;
+
+			v1 = __atomic_load_n(&e->version, __ATOMIC_RELAXED);
+			if (v1 & 1)
+				continue;
+			epoch = __atomic_load_n(&e->epoch, __ATOMIC_RELAXED);
+			cached_address = __atomic_load_n(&e->address,
+							 __ATOMIC_RELAXED);
+			cached_answer = __atomic_load_n(&e->answer,
+							__ATOMIC_RELAXED);
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			v2 = __atomic_load_n(&e->version, __ATOMIC_RELAXED);
+			if (v1 != v2)
+				continue;
+			if (epoch != __atomic_load_n(&g2m_caller_cache_epoch,
+						     __ATOMIC_RELAXED))
+				break;
+			if (cached_address != address)
+				break;
+			*answer = cached_answer;
+			return 1;
+		}
 	}
 	return 0;
 }
@@ -477,12 +542,42 @@ static int g2m_caller_cache_get(uintptr_t address, int *answer)
  * EPOCH is the generation observed before the caller classified ADDRESS.
  * Storing that value (rather than the current one) keeps an answer that
  * raced with a reset from becoming visible in the new generation.
+ *
+ * Prefer an entry from an older generation or the same address; when the
+ * set is full round-robin replaces one so a working set larger than the
+ * cache degrades to misses instead of permanent ping-pong.
  */
 static void g2m_caller_cache_put(uintptr_t address, int answer, uint64_t epoch)
 {
-	struct g2m_caller_cache_entry *e = g2m_caller_cache_slot(address);
-	unsigned v = __atomic_load_n(&e->version, __ATOMIC_RELAXED);
+	unsigned index = g2m_caller_cache_index(address);
+	struct g2m_caller_cache_entry *set = g2m_caller_cache[index];
+	unsigned hint = __atomic_load_n(&g2m_caller_cache_next[index],
+					__ATOMIC_RELAXED);
+	struct g2m_caller_cache_entry *e;
+	unsigned way, i, v;
+	int victim = -1;
 
+	for (i = 0; i < G2M_CALLER_WAYS; i++) {
+		way = (hint + i) & (G2M_CALLER_WAYS - 1);
+		e = &set[way];
+		v = __atomic_load_n(&e->version, __ATOMIC_RELAXED);
+		if (v & 1)
+			continue;
+		if (__atomic_load_n(&e->epoch, __ATOMIC_RELAXED) != epoch
+		    || __atomic_load_n(&e->address, __ATOMIC_RELAXED)
+		       == address) {
+			victim = (int)way;
+			break;
+		}
+	}
+	if (victim < 0)
+		victim = (int)(hint & (G2M_CALLER_WAYS - 1));
+	__atomic_store_n(&g2m_caller_cache_next[index],
+			 ((unsigned)victim + 1) & (G2M_CALLER_WAYS - 1),
+			 __ATOMIC_RELAXED);
+
+	e = &set[victim];
+	v = __atomic_load_n(&e->version, __ATOMIC_RELAXED);
 	if (v & 1)
 		return;
 	if (!__atomic_compare_exchange_n(&e->version, &v, v + 1, 0,
@@ -498,6 +593,7 @@ static void g2m_caller_cache_put(uintptr_t address, int answer, uint64_t epoch)
 G2M_EXPORT int g2m_caller_is_glibc(const void *return_address)
 {
 	uintptr_t address = (uintptr_t)return_address;
+	struct g2m_maps_snapshot snap;
 	uintptr_t base, end;
 	uint64_t epoch;
 	int answer;
@@ -514,9 +610,14 @@ G2M_EXPORT int g2m_caller_is_glibc(const void *return_address)
 	 * ignore it.
 	 */
 	epoch = __atomic_load_n(&g2m_caller_cache_epoch, __ATOMIC_RELAXED);
-	if (!g2m_mapping_for(address, &base, &end))
+	if (!g2m_maps_snapshot_read(&snap))
 		return G2M_CALLER_UNKNOWN;
-	answer = g2m_object_is_glibc(base, end);
+	if (!g2m_mapping_for(&snap, address, &base, &end)) {
+		free(snap.data);
+		return G2M_CALLER_UNKNOWN;
+	}
+	answer = g2m_object_is_glibc(&snap, base, end);
+	free(snap.data);
 	if (answer != G2M_CALLER_UNKNOWN)
 		g2m_caller_cache_put(address, answer, epoch);
 	return answer;

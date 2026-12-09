@@ -8,12 +8,16 @@
  * against the raw syscall, which always shows kernel truth.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -62,6 +66,205 @@ static void check_forwarded(const char *path)
 	}
 }
 
+/*
+ * Crafted-ELF regressions for the static header reader in
+ * src/lib/exec_path.c, reached through the g2m_test_object_needs_glibc
+ * hook.  Each image is file-backed and mapped between PROT_NONE guard
+ * pages, so an unbounded read faults instead of silently succeeding.
+ */
+#define ELF_IMAGE 4096
+
+typedef int (*needs_glibc_fn)(uintptr_t, uintptr_t);
+
+static needs_glibc_fn needs_glibc;
+
+struct elf_map {
+	void *region;
+	size_t reserve;
+	unsigned char *base;
+	size_t len;
+	char path[64];
+};
+
+static void put16(unsigned char *p, uint16_t v)
+{
+	memcpy(p, &v, sizeof v);
+}
+
+static void put32(unsigned char *p, uint32_t v)
+{
+	memcpy(p, &v, sizeof v);
+}
+
+static void put64(unsigned char *p, uint64_t v)
+{
+	memcpy(p, &v, sizeof v);
+}
+
+static void elf_header(unsigned char *p, uint16_t type, uint64_t phoff,
+		       uint16_t phnum, uint16_t phentsize)
+{
+	memcpy(p, ELFMAG, SELFMAG);
+	p[EI_CLASS] = ELFCLASS64;
+	p[EI_DATA] = ELFDATA2LSB;
+	p[EI_VERSION] = EV_CURRENT;
+	put16(p + 16, type);
+	put16(p + 18, EM_X86_64);
+	put32(p + 20, EV_CURRENT);
+	put64(p + 32, phoff);
+	put16(p + 52, sizeof(Elf64_Ehdr));
+	put16(p + 54, phentsize);
+	put16(p + 56, phnum);
+}
+
+static void elf_phdr(unsigned char *p, uint32_t type, uint64_t vaddr,
+		     uint64_t memsz)
+{
+	put32(p + 0, type);
+	put32(p + 4, PF_R);
+	put64(p + 8, vaddr);	/* p_offset */
+	put64(p + 16, vaddr);	/* p_vaddr */
+	put64(p + 24, vaddr);	/* p_paddr */
+	put64(p + 32, memsz);	/* p_filesz */
+	put64(p + 40, memsz);	/* p_memsz */
+	put64(p + 48, 8);	/* p_align */
+}
+
+static void elf_dyn(unsigned char *p, int64_t tag, uint64_t val)
+{
+	put64(p, (uint64_t)tag);
+	put64(p + 8, val);
+}
+
+static int map_elf(struct elf_map *m, const void *data, size_t size)
+{
+	long page = sysconf(_SC_PAGESIZE);
+	size_t len;
+	int fd;
+
+	m->region = MAP_FAILED;
+	m->base = NULL;
+	m->len = 0;
+	m->path[0] = 0;
+	if (page <= 0 || size == 0)
+		return -1;
+	len = (size + (size_t)page - 1) & ~((size_t)page - 1);
+	if (len == 0)
+		len = (size_t)page;
+	snprintf(m->path, sizeof m->path, "/tmp/g2m-execpath-elf.XXXXXX");
+	fd = mkstemp(m->path);
+	if (fd < 0)
+		return -1;
+	if (ftruncate(fd, (off_t)len) != 0
+	    || pwrite(fd, data, size, 0) != (ssize_t)size) {
+		close(fd);
+		unlink(m->path);
+		return -1;
+	}
+	m->reserve = len + 2 * (size_t)page;
+	m->region = mmap(NULL, m->reserve, PROT_NONE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (m->region == MAP_FAILED) {
+		close(fd);
+		unlink(m->path);
+		return -1;
+	}
+	m->base = (unsigned char *)m->region + page;
+	if (mmap(m->base, len, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0)
+	    == MAP_FAILED) {
+		close(fd);
+		munmap(m->region, m->reserve);
+		unlink(m->path);
+		return -1;
+	}
+	close(fd);
+	m->len = len;
+	return 0;
+}
+
+static void unmap_elf(struct elf_map *m)
+{
+	if (m->region != MAP_FAILED)
+		munmap(m->region, m->reserve);
+	if (m->path[0])
+		unlink(m->path);
+	m->region = MAP_FAILED;
+	m->path[0] = 0;
+}
+
+/* Run the reader over DATA; the answer must be WANT and must not fault. */
+static void check_elf_image(const unsigned char *data, size_t size, int want)
+{
+	struct elf_map m;
+
+	if (map_elf(&m, data, size) != 0) {
+		fprintf(stderr, "FAIL %s:%d: map_elf\n", __FILE__, __LINE__);
+		failures++;
+		return;
+	}
+	CHECK(needs_glibc((uintptr_t)m.base,
+			 (uintptr_t)m.base + m.len) == want);
+	unmap_elf(&m);
+}
+
+static void test_elf_reader(void)
+{
+	unsigned char data[ELF_IMAGE];
+	unsigned i;
+
+	/* Program header table past the end of the mapping. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, ELF_IMAGE, 1, sizeof(Elf64_Phdr));
+	check_elf_image(data, sizeof data, 0);
+
+	/* Absurd e_phnum must be capped, not walked. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 0xffff,
+		   sizeof(Elf64_Phdr));
+	check_elf_image(data, sizeof data, 0);
+
+	/* Odd e_phoff: reject before forming an Elf64_Phdr pointer. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, 1, 1, sizeof(Elf64_Phdr));
+	check_elf_image(data, sizeof data, 0);
+
+	/* Dynamic array with no DT_NULL: the walk stops at the mapping. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 2, sizeof(Elf64_Phdr));
+	elf_phdr(data + sizeof(Elf64_Ehdr), PT_LOAD, 0, ELF_IMAGE);
+	elf_phdr(data + sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+		 PT_DYNAMIC, 0x800, 0x800);
+	for (i = 0; i < 0x800 / sizeof(Elf64_Dyn); i++)
+		elf_dyn(data + 0x800 + i * sizeof(Elf64_Dyn), DT_NEEDED, 0);
+	check_elf_image(data, sizeof data, 0);
+
+	/* DT_STRTAB without DT_STRSZ and without a NUL before the mapping
+	 * end: the name scan must stop at the bound. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 2, sizeof(Elf64_Phdr));
+	elf_phdr(data + sizeof(Elf64_Ehdr), PT_LOAD, 0, ELF_IMAGE);
+	elf_phdr(data + sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+		 PT_DYNAMIC, 0x400, 0x100);
+	elf_dyn(data + 0x400, DT_STRTAB, ELF_IMAGE - 9);
+	elf_dyn(data + 0x410, DT_NEEDED, 0);
+	elf_dyn(data + 0x420, DT_NULL, 0);
+	memcpy(data + ELF_IMAGE - 9, "libc.so.6", 9);
+	check_elf_image(data, sizeof data, 0);
+
+	/* Valid object: the hardened checks must still say yes. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 2, sizeof(Elf64_Phdr));
+	elf_phdr(data + sizeof(Elf64_Ehdr), PT_LOAD, 0, ELF_IMAGE);
+	elf_phdr(data + sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+		 PT_DYNAMIC, 0x400, 0x100);
+	elf_dyn(data + 0x400, DT_STRTAB, 0x100);
+	elf_dyn(data + 0x410, DT_STRSZ, 0x100);
+	elf_dyn(data + 0x420, DT_NEEDED, 0);
+	elf_dyn(data + 0x430, DT_NULL, 0);
+	memcpy(data + 0x100, "libc.so.6", 10);
+	check_elf_image(data, sizeof data, 1);
+}
+
 int main(void)
 {
 	const char *recorded = getenv("G2M_EXEC_PATH");
@@ -77,6 +280,12 @@ int main(void)
 	size_t len;
 	ssize_t n, rn;
 	int pfd;
+
+	needs_glibc = (needs_glibc_fn)dlsym(RTLD_DEFAULT,
+					   "g2m_test_object_needs_glibc");
+	CHECK(needs_glibc != NULL);
+	if (needs_glibc)
+		test_elf_reader();
 
 	/* The loader recorded the program path, and the hook returns it. */
 	CHECK(recorded != NULL);

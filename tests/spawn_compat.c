@@ -9,6 +9,7 @@
  * helper binary exists.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -360,6 +361,132 @@ static void test_closefrom_zero(void)
 	CHECK_EQ(posix_spawn_file_actions_destroy(&fa), 0);
 }
 
+struct kill_spawn_args {
+	const char *fifo;
+	int killed;
+};
+
+/* First direct child of this process, or -1. */
+static pid_t find_child(void)
+{
+	DIR *d = opendir("/proc");
+	struct dirent *de;
+	pid_t found = -1;
+
+	if (!d)
+		return -1;
+	while ((de = readdir(d)) != NULL) {
+		char path[64], buf[512];
+		char *end, *pp;
+		long pid;
+		ssize_t n;
+		int fd;
+
+		if (de->d_name[0] < '0' || de->d_name[0] > '9')
+			continue;
+		pid = strtol(de->d_name, &end, 10);
+		if (*end || pid <= 0 || pid == (long)getpid())
+			continue;
+		snprintf(path, sizeof path, "/proc/%ld/status", pid);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		n = read(fd, buf, sizeof buf - 1);
+		close(fd);
+		if (n <= 0)
+			continue;
+		buf[n] = 0;
+		pp = strstr(buf, "\nPPid:");
+		if (pp && atol(pp + 6) == (long)getpid()) {
+			found = (pid_t)pid;
+			break;
+		}
+	}
+	closedir(d);
+	return found;
+}
+
+static void *kill_spawn_child(void *arg)
+{
+	struct kill_spawn_args *ka = arg;
+	int i;
+
+	for (i = 0; i < 5000; i++) {
+		pid_t c = find_child();
+
+		if (c > 0 && kill(c, SIGKILL) == 0) {
+			ka->killed = 1;
+			return NULL;
+		}
+		usleep(1000);
+	}
+	/* Unblock the child so a failed probe fails the test, not hangs. */
+	{
+		int fd = open(ka->fifo, O_RDWR | O_NONBLOCK);
+
+		if (fd >= 0) {
+			usleep(10000);
+			close(fd);
+		}
+	}
+	return NULL;
+}
+
+/*
+ * A child that dies before exec must not be reported as a successful
+ * spawn.  The closefrom action forces the fork-based executor; the open
+ * action then blocks the child on a FIFO, where a helper thread kills it.
+ * Reading EOF from the exec-error pipe used to mean success, handing the
+ * caller a zombie; the child now writes a handshake byte before exec, so
+ * EOF without it is a failure.
+ */
+static void test_preexec_death(void)
+{
+	char *dir = make_temp_dir();
+	char fifo[PATH_MAX];
+	char *argv[] = { (char *)"/bin/sh", (char *)"-c",
+			 (char *)"exit 127", NULL };
+	posix_spawn_file_actions_t fa;
+	struct kill_spawn_args ka;
+	pthread_t th;
+	pid_t pid = -1;
+	int st, r, code = -1;
+	long maxfd = sysconf(_SC_OPEN_MAX);
+	int high = maxfd > 0 ? (int)maxfd - 1 : 1000000;
+
+	snprintf(fifo, sizeof fifo, "%s/fifo", dir);
+	CHECK_EQ(mkfifo(fifo, 0600), 0);
+	ka.fifo = fifo;
+	ka.killed = 0;
+	CHECK_EQ(posix_spawn_file_actions_init(&fa), 0);
+	CHECK_EQ(posix_spawn_file_actions_addclosefrom_np(&fa, high), 0);
+	CHECK_EQ(posix_spawn_file_actions_addopen(&fa, 31, fifo, O_RDONLY, 0),
+		 0);
+	CHECK_EQ(pthread_create(&th, NULL, kill_spawn_child, &ka), 0);
+	r = posix_spawn(&pid, "/bin/sh", &fa, NULL, argv, environ);
+	pthread_join(th, NULL);
+	CHECK_EQ(ka.killed, 1);
+	CHECK_EQ(r, ECHILD);
+	if (r == 0) {
+		/* Old behavior: the shim returned a zombie as success. */
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+			;
+	}
+	CHECK_EQ(posix_spawn_file_actions_destroy(&fa), 0);
+
+	/* A child that execs and exits 127 is still a successful spawn. */
+	CHECK_EQ(posix_spawn_file_actions_init(&fa), 0);
+	CHECK_EQ(posix_spawn_file_actions_addclosefrom_np(&fa, high), 0);
+	r = run_script("exit 127", &fa, NULL, &code);
+	CHECK_EQ(r, 0);
+	CHECK_EQ(code, 127);
+	CHECK_EQ(posix_spawn_file_actions_destroy(&fa), 0);
+
+	unlink(fifo);
+	rmdir(dir);
+	free(dir);
+}
+
 static void test_spawnp(void)
 {
 	char *dir = make_temp_dir();
@@ -521,6 +648,7 @@ int main(void)
 	test_chdir_fchdir();
 	test_closefrom();
 	test_closefrom_zero();
+	test_preexec_death();
 	test_spawnp();
 	test_attr_pgroup();
 	test_attr_sigmask();

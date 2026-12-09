@@ -109,6 +109,7 @@ static int g2m_parse_fd(const char *name)
 static int g2m_closefrom_proc(int low)
 {
 	int retries = 2;
+	int next = low;
 
 	for (;;) {
 		DIR *dir;
@@ -124,15 +125,16 @@ static int g2m_closefrom_proc(int low)
 			 * closing a descriptor; allocation errors cannot. */
 			if (retries > 0
 			    && (errno == EMFILE || errno == ENFILE)) {
-				int fd;
-
 				retries--;
-				for (fd = low; fd < INT_MAX; fd++) {
-					if (close(fd) == 0)
-						break;
+				/* Never rescan: a descriptor below the
+				 * one just closed may have been reused. */
+				while (next < INT_MAX && close(next) != 0) {
 					if (errno != EBADF && errno != EINTR)
 						return 0;
+					next++;
 				}
+				if (next < INT_MAX)
+					next++;
 				continue;
 			}
 			return 0;

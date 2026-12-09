@@ -10,11 +10,15 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <elf.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "../include/caller_class.h"
 
@@ -103,6 +107,203 @@ static void test_unknown(void)
 }
 
 
+/*
+ * Crafted mapped ELF objects.  Each image is file-backed (the classifier
+ * needs a path in /proc/self/maps) and mapped between PROT_NONE guard
+ * pages, so an out-of-bounds read faults instead of finding neighbour
+ * memory.  The mapping is a full page and the file is that long, so the
+ * remaining file-size-vs-mapping limitation does not apply here.
+ */
+#define ELF_IMAGE 4096
+
+struct elf_map {
+	void *region;
+	size_t reserve;
+	unsigned char *base;
+	size_t len;
+	char path[64];
+};
+
+static void elf_put16(unsigned char *p, uint16_t v)
+{
+	memcpy(p, &v, sizeof v);
+}
+
+static void elf_put32(unsigned char *p, uint32_t v)
+{
+	memcpy(p, &v, sizeof v);
+}
+
+static void elf_put64(unsigned char *p, uint64_t v)
+{
+	memcpy(p, &v, sizeof v);
+}
+
+static void elf_header(unsigned char *p, uint16_t type, uint64_t phoff,
+		       uint16_t phnum, uint16_t phentsize)
+{
+	memcpy(p, ELFMAG, SELFMAG);
+	p[EI_CLASS] = ELFCLASS64;
+	p[EI_DATA] = ELFDATA2LSB;
+	p[EI_VERSION] = EV_CURRENT;
+	elf_put16(p + 16, type);
+	elf_put16(p + 18, EM_X86_64);
+	elf_put32(p + 20, EV_CURRENT);
+	elf_put64(p + 32, phoff);
+	elf_put16(p + 52, sizeof(Elf64_Ehdr));
+	elf_put16(p + 54, phentsize);
+	elf_put16(p + 56, phnum);
+}
+
+static void elf_phdr(unsigned char *p, uint32_t type, uint64_t vaddr,
+		     uint64_t memsz)
+{
+	elf_put32(p + 0, type);
+	elf_put32(p + 4, PF_R);
+	elf_put64(p + 8, vaddr);		/* p_offset */
+	elf_put64(p + 16, vaddr);	/* p_vaddr */
+	elf_put64(p + 24, vaddr);	/* p_paddr */
+	elf_put64(p + 32, memsz);	/* p_filesz */
+	elf_put64(p + 40, memsz);	/* p_memsz */
+	elf_put64(p + 48, 8);		/* p_align */
+}
+
+static void elf_dyn(unsigned char *p, int64_t tag, uint64_t val)
+{
+	elf_put64(p, (uint64_t)tag);
+	elf_put64(p + 8, val);
+}
+
+static int elf_map(struct elf_map *m, const void *data, size_t size)
+{
+	long page = sysconf(_SC_PAGESIZE);
+	size_t len;
+	int fd;
+
+	m->region = MAP_FAILED;
+	m->base = NULL;
+	m->len = 0;
+	m->path[0] = 0;
+	if (page <= 0 || size == 0)
+		return -1;
+	len = (size + (size_t)page - 1) & ~((size_t)page - 1);
+	if (len == 0)
+		len = (size_t)page;
+	snprintf(m->path, sizeof m->path, "/tmp/g2m-caller-elf.XXXXXX");
+	fd = mkstemp(m->path);
+	if (fd < 0)
+		return -1;
+	if (ftruncate(fd, (off_t)len) != 0
+	    || pwrite(fd, data, size, 0) != (ssize_t)size) {
+		close(fd);
+		unlink(m->path);
+		return -1;
+	}
+	m->reserve = len + 2 * (size_t)page;
+	m->region = mmap(NULL, m->reserve, PROT_NONE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (m->region == MAP_FAILED) {
+		close(fd);
+		unlink(m->path);
+		return -1;
+	}
+	m->base = (unsigned char *)m->region + page;
+	if (mmap(m->base, len, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0)
+	    == MAP_FAILED) {
+		close(fd);
+		munmap(m->region, m->reserve);
+		unlink(m->path);
+		return -1;
+	}
+	close(fd);
+	m->len = len;
+	return 0;
+}
+
+static void elf_unmap(struct elf_map *m)
+{
+	if (m->region != MAP_FAILED)
+		munmap(m->region, m->reserve);
+	if (m->path[0])
+		unlink(m->path);
+	m->region = MAP_FAILED;
+	m->path[0] = 0;
+}
+
+/* Classify the start of a crafted image; it must return WANT, not crash. */
+static void check_elf_image(const unsigned char *data, size_t size, int want)
+{
+	struct elf_map m;
+
+	if (elf_map(&m, data, size) != 0) {
+		fprintf(stderr, "FAIL %s:%d: elf_map\n", __FILE__, __LINE__);
+		failures++;
+		return;
+	}
+	reset_cache();
+	CHECK_CLASS("crafted ELF", m.base, want);
+	elf_unmap(&m);
+}
+
+static void test_crafted_elf(void)
+{
+	unsigned char data[ELF_IMAGE];
+	unsigned i;
+
+	/* Program header table past the end of the mapping. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, ELF_IMAGE, 1, sizeof(Elf64_Phdr));
+	check_elf_image(data, sizeof data, G2M_CALLER_UNKNOWN);
+
+	/* Absurd e_phnum must be capped, not walked. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 0xffff,
+		   sizeof(Elf64_Phdr));
+	check_elf_image(data, sizeof data, G2M_CALLER_UNKNOWN);
+
+	/* Odd e_phoff: UBSan used to report a misaligned Elf64_Phdr read. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, 1, 1, sizeof(Elf64_Phdr));
+	check_elf_image(data, sizeof data, G2M_CALLER_UNKNOWN);
+
+	/* Dynamic array with no DT_NULL: the walk stops at the mapping. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 2, sizeof(Elf64_Phdr));
+	elf_phdr(data + sizeof(Elf64_Ehdr), PT_LOAD, 0, ELF_IMAGE);
+	elf_phdr(data + sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+		 PT_DYNAMIC, 0x800, 0x800);
+	for (i = 0; i < 0x800 / sizeof(Elf64_Dyn); i++)
+		elf_dyn(data + 0x800 + i * sizeof(Elf64_Dyn), DT_NEEDED, 0);
+	check_elf_image(data, sizeof data, G2M_CALLER_UNKNOWN);
+
+	/* DT_STRTAB without DT_STRSZ and without a NUL before the mapping
+	 * end: the name scan must stop at the bound and report not-glibc. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 2, sizeof(Elf64_Phdr));
+	elf_phdr(data + sizeof(Elf64_Ehdr), PT_LOAD, 0, ELF_IMAGE);
+	elf_phdr(data + sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+		 PT_DYNAMIC, 0x400, 0x100);
+	elf_dyn(data + 0x400, DT_STRTAB, ELF_IMAGE - 9);
+	elf_dyn(data + 0x410, DT_NEEDED, 0);
+	elf_dyn(data + 0x420, DT_NULL, 0);
+	memcpy(data + ELF_IMAGE - 9, "libc.so.6", 9);
+	check_elf_image(data, sizeof data, G2M_CALLER_MUSL);
+
+	/* Valid object: the hardened checks must still say glibc. */
+	memset(data, 0, sizeof data);
+	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 2, sizeof(Elf64_Phdr));
+	elf_phdr(data + sizeof(Elf64_Ehdr), PT_LOAD, 0, ELF_IMAGE);
+	elf_phdr(data + sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+		 PT_DYNAMIC, 0x400, 0x100);
+	elf_dyn(data + 0x400, DT_STRTAB, 0x100);
+	elf_dyn(data + 0x410, DT_STRSZ, 0x100);
+	elf_dyn(data + 0x420, DT_NEEDED, 0);
+	elf_dyn(data + 0x430, DT_NULL, 0);
+	memcpy(data + 0x100, "libc.so.6", 10);
+	check_elf_image(data, sizeof data, G2M_CALLER_GLIBC);
+}
+
+
 #define WORKERS 8
 #define WORKER_ITERS 400
 #define RESETS 400
@@ -180,6 +381,7 @@ int main(void)
 	test_glibc_caller();
 	test_musl_caller();
 	test_unknown();
+	test_crafted_elf();
 	test_threads();
 
 	if (failures) {

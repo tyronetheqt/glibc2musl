@@ -14,3 +14,8 @@
   along with x86-64 LP64 build guards, staged man pages and `make dist`.
 - `make install` includes `glibc2musl-check`; shim AppImages keep extra
   library paths without Bubblewrap.
+- Fixed the loader stub's TLS setup when it runs as an interpreter, plus
+  spawn error reporting, fortify checks, and a set of errno and fd
+  handling bugs found by static analysis. Bounded fnmatch and glob work on
+  hostile input, and the caller-classification cache no longer collapses
+  under many call sites.

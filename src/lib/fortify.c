@@ -231,49 +231,51 @@ G2M_EXPORT int __vfwprintf_chk(FILE *fp, int flag, const wchar_t *fmt, va_list a
 
 
 /*
- * glibc's __fgets_chk reads at most the object size and only aborts when
- * the line would actually have filled the object without a terminator.  It
- * does not abort just because N is larger than the object: a short line
- * fits.  Clamp the read to the object and report truncation only when the
- * clamped read stopped at the object boundary with more input pending.
+ * glibc's __fgets_chk reads at most MIN (n - 1, size) bytes and aborts only
+ * when that read filled the whole object (count >= size); a short line is
+ * accepted even when it ends exactly at the object boundary.  An error flag
+ * set before the call does not turn the read into a failure.
  */
-static int g2m_fgets_would_overflow(char *s, size_t slen, FILE *fp)
+static char *g2m_fgets_chk(char *buf, size_t size, int n, FILE *fp, int locked)
 {
-	size_t len;
+	size_t count = 0;
+	size_t limit;
+	char *result;
+	int had_error;
+	int c;
 
-	if (!s || slen < 2) return 0;
-	len = strlen(s);
-	if (len != slen - 1) return 0;
-	if (s[len - 1] == '\n') return 0;
-	return !feof(fp) && !ferror(fp);
+	if (!fp) { errno = EINVAL; return NULL; }
+	if (n <= 0) return NULL;
+	limit = (size_t)n - 1;
+	if (limit > size) limit = size;
+	had_error = ferror(fp);
+	if (locked) flockfile(fp);
+	while (count < limit) {
+		c = getc_unlocked(fp);
+		if (c == EOF) break;
+		buf[count++] = (char)c;
+		if (c == '\n') break;
+	}
+	if (count == 0 || (!had_error && ferror(fp) && errno != EAGAIN))
+		result = NULL;
+	else if (count >= size)
+		__chk_fail();
+	else {
+		buf[count] = '\0';
+		result = buf;
+	}
+	if (locked) funlockfile(fp);
+	return result;
 }
 
 G2M_EXPORT char *__fgets_chk(char *s, size_t slen, int n, FILE *fp)
 {
-	char *r;
-
-	if (!fp) { errno = EINVAL; return NULL; }
-	if (n <= 0 || slen == 0) return NULL;
-	if ((size_t)n > slen) {
-		r = fgets(s, (int)slen, fp);
-		if (r && g2m_fgets_would_overflow(s, slen, fp)) __chk_fail();
-		return r;
-	}
-	return fgets(s, n, fp);
+	return g2m_fgets_chk(s, slen, n, fp, 1);
 }
 
 G2M_EXPORT char *__fgets_unlocked_chk(char *s, size_t slen, int n, FILE *fp)
 {
-	char *r;
-
-	if (!fp) { errno = EINVAL; return NULL; }
-	if (n <= 0 || slen == 0) return NULL;
-	if ((size_t)n > slen) {
-		r = fgets_unlocked(s, (int)slen, fp);
-		if (r && g2m_fgets_would_overflow(s, slen, fp)) __chk_fail();
-		return r;
-	}
-	return fgets_unlocked(s, n, fp);
+	return g2m_fgets_chk(s, slen, n, fp, 0);
 }
 
 G2M_EXPORT size_t __fread_chk(void *ptr, size_t ptrlen, size_t size, size_t n, FILE *fp)
@@ -323,11 +325,42 @@ G2M_EXPORT char *__getwd_chk(char *buf, size_t buflen)
 	return r;
 }
 
+/*
+ * glibc's __gets_chk stores the line without its newline and aborts when it
+ * fills the object (count >= size).  A line that merely fits is returned.
+ */
 G2M_EXPORT char *__gets_chk(char *buf, size_t len)
 {
+	size_t count;
+	int had_error;
+	int c;
+
 	if (!buf || !len) __chk_fail();
-	if (!fgets(buf, (int)len, stdin)) return NULL;
-	buf[strcspn(buf, "\n")] = 0;
+	flockfile(stdin);
+	c = getc_unlocked(stdin);
+	if (c == EOF) {
+		funlockfile(stdin);
+		return NULL;
+	}
+	if (c == '\n') {
+		count = 0;
+	} else {
+		had_error = ferror(stdin);
+		buf[0] = (char)c;
+		count = 1;
+		while (count < len) {
+			c = getc_unlocked(stdin);
+			if (c == EOF || c == '\n') break;
+			buf[count++] = (char)c;
+		}
+		if (!had_error && ferror(stdin)) {
+			funlockfile(stdin);
+			return NULL;
+		}
+	}
+	funlockfile(stdin);
+	if (count >= len) __chk_fail();
+	buf[count] = '\0';
 	return buf;
 }
 
@@ -450,25 +483,37 @@ G2M_EXPORT void __vsyslog_chk(int pri, int flag, const char *fmt, va_list ap)
 G2M_EXPORT size_t __mbsrtowcs_chk(wchar_t *dst, const char **src, size_t len,
 				 mbstate_t *ps, size_t dstlen)
 {
-	if (dst && g2m_overflows(len, dstlen)) __chk_fail();
+	if (g2m_overflows(len, dstlen)) __chk_fail();
 	return mbsrtowcs(dst, src, len, ps);
 }
 
 G2M_EXPORT size_t __mbsnrtowcs_chk(wchar_t *dst, const char **src, size_t nmc,
 				  size_t len, mbstate_t *ps, size_t dstlen)
 {
-	if (dst && g2m_overflows(len, dstlen)) __chk_fail();
+	if (g2m_overflows(len, dstlen)) __chk_fail();
 	return mbsnrtowcs(dst, src, nmc, len, ps);
 }
 
 G2M_EXPORT size_t __mbstowcs_chk(wchar_t *dst, const char *src, size_t len, size_t dstlen)
 {
-	if (dst && g2m_overflows(len, dstlen)) __chk_fail();
+	if (g2m_overflows(len, dstlen)) __chk_fail();
 	return mbstowcs(dst, src, len);
 }
 
+/*
+ * glibc converts into a private buffer, aborts only when the converted
+ * sequence does not fit the caller's object, and only then copies it out.
+ * A small object is fine for a character whose encoding is short.
+ */
 G2M_EXPORT size_t __wcrtomb_chk(char *s, wchar_t wc, mbstate_t *ps, size_t buflen)
 {
-	if (buflen < MB_CUR_MAX) __chk_fail();
-	return wcrtomb(s, wc, ps);
+	char buf[MB_LEN_MAX];
+	size_t r = wcrtomb(buf, s ? wc : L'\0', ps);
+
+	if (r == (size_t)-1) return r;
+	if (s) {
+		if (r > buflen) __chk_fail();
+		memcpy(s, buf, r);
+	}
+	return r;
 }

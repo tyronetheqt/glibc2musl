@@ -26,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures;
@@ -223,6 +225,134 @@ static void check_cache(int slot, const char *label, int sc_size,
 	       label, size, assoc, line, s ? " (sysfs)" : "");
 }
 
+static void write_cache_file(const char *root, int index, const char *name,
+			     const char *text)
+{
+	char path[256];
+	FILE *f;
+
+	snprintf(path, sizeof path, "%s/index%d/%s", root, index, name);
+	f = fopen(path, "w");
+	if (!f) {
+		CHECK(0);
+		return;
+	}
+	fputs(text, f);
+	fclose(f);
+}
+
+static void cleanup_fake_sysfs(const char *root)
+{
+	static const char *const files[] = {
+		"index0/level", "index0/type", "index0/size",
+		"index0/coherency_line_size", "index0/ways_of_associativity",
+		"index1/level", "index1/type", "index1/size",
+		"index1/coherency_line_size", "index1/ways_of_associativity",
+		NULL
+	};
+	char path[256];
+	int i;
+
+	for (i = 0; files[i] != NULL; i++) {
+		snprintf(path, sizeof path, "%s/%s", root, files[i]);
+		unlink(path);
+	}
+	snprintf(path, sizeof path, "%s/index2/level", root);
+	rmdir(path);
+	for (i = 0; i < 4; i++) {
+		snprintf(path, sizeof path, "%s/index%d", root, i);
+		rmdir(path);
+	}
+	rmdir(root);
+}
+
+/*
+ * G2M_SYSFS_CACHE_DIR makes the shim read a fake cache tree instead of
+ * CPUID.  Empty and unreadable attributes must fall back to -1 without
+ * disturbing the caller's errno.
+ */
+static void fake_sysfs_child(void)
+{
+	char root[] = "/tmp/g2m-sysconf.XXXXXX";
+	char path[256];
+	int i;
+
+	if (mkdtemp(root) == NULL) {
+		CHECK(0);
+		return;
+	}
+	for (i = 0; i < 4; i++) {
+		snprintf(path, sizeof path, "%s/index%d", root, i);
+		if (mkdir(path, 0700) != 0) {
+			CHECK(0);
+			cleanup_fake_sysfs(root);
+			return;
+		}
+	}
+	write_cache_file(root, 0, "level", "1\n");
+	write_cache_file(root, 0, "type", "Data\n");
+	write_cache_file(root, 0, "size", "32K\n");
+	write_cache_file(root, 0, "coherency_line_size", "64\n");
+	write_cache_file(root, 0, "ways_of_associativity", "8\n");
+
+	/* Empty size: the documented -1 fallback, not a bogus zero cache. */
+	write_cache_file(root, 1, "level", "2\n");
+	write_cache_file(root, 1, "type", "Unified\n");
+	write_cache_file(root, 1, "size", "");
+	write_cache_file(root, 1, "coherency_line_size", "64\n");
+	write_cache_file(root, 1, "ways_of_associativity", "4\n");
+
+	/* A directory opens but cannot be read: the read-error edge. */
+	snprintf(path, sizeof path, "%s/index2/level", root);
+	if (mkdir(path, 0700) != 0)
+		CHECK(0);
+
+	if (setenv("G2M_SYSFS_CACHE_DIR", root, 1) != 0) {
+		CHECK(0);
+		cleanup_fake_sysfs(root);
+		return;
+	}
+	CHECK(sysconf(_SC_LEVEL1_DCACHE_SIZE) == 32768);
+	CHECK(sysconf(_SC_LEVEL1_DCACHE_ASSOC) == 8);
+	CHECK(sysconf(_SC_LEVEL1_DCACHE_LINESIZE) == 64);
+	CHECK(sysconf(_SC_LEVEL1_ICACHE_SIZE) == -1);
+	CHECK(sysconf(_SC_LEVEL2_CACHE_SIZE) == -1);
+	CHECK(sysconf(_SC_LEVEL2_CACHE_ASSOC) == -1);
+	CHECK(sysconf(_SC_LEVEL3_CACHE_SIZE) == -1);
+	errno = EDOM;
+	CHECK(sysconf(_SC_LEVEL2_CACHE_SIZE) == -1);
+	CHECK(errno == EDOM);
+
+	unsetenv("G2M_SYSFS_CACHE_DIR");
+	cleanup_fake_sysfs(root);
+}
+
+static void test_fake_sysfs(void)
+{
+	pid_t pid;
+	int status;
+
+	if (!shim_active()) {
+		printf("SKIP fake sysfs (shim not active)\n");
+		return;
+	}
+	pid = fork();
+	if (pid < 0) {
+		CHECK(0);
+		return;
+	}
+	if (pid == 0) {
+		failures = 0;
+		fake_sysfs_child();
+		_exit(failures ? 1 : 0);
+	}
+	if (waitpid(pid, &status, 0) != pid ||
+	    !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		printf("FAIL fake sysfs child (status 0x%x)\n", status);
+		failures++;
+	}
+}
+
 static void check_forwarding(void)
 {
 	long page = sysconf(_SC_PAGESIZE);
@@ -255,6 +385,7 @@ int main(void)
 	printf("running %s the shim, %d /sys cache entries\n",
 	       shim ? "under" : "against glibc without", nsys);
 
+	test_fake_sysfs();
 	check_forwarding();
 	check_cache(SLOT_L1I, "L1I", _SC_LEVEL1_ICACHE_SIZE,
 		    _SC_LEVEL1_ICACHE_ASSOC, _SC_LEVEL1_ICACHE_LINESIZE,

@@ -151,9 +151,15 @@ G2M_EXPORT char *__strerror_r(int errnum, char *buf, size_t buflen)
 	 * safely indexable by musl's strerror.
 	 */
 	if (errnum > 0) {
+		char known[256];
+
 		msg = strerror(errnum);
-		if (msg != NULL && strcmp(msg, strerror(0)) != 0)
-			return strerror(errnum);
+		if (msg != NULL) {
+			/* strerror may reuse one buffer across calls. */
+			snprintf(known, sizeof known, "%s", msg);
+			if (strcmp(known, strerror(0)) != 0)
+				return strerror(errnum);
+		}
 	}
 	if (buf != NULL && buflen > 0)
 		snprintf(buf, buflen, "Unknown error %d", errnum);

@@ -21,7 +21,10 @@
  * tcsetpgrp have no musl equivalent, so those (and only those) fall back
  * to a fork-based executor: the child applies every action in insertion
  * order with raw syscalls, preserving the exec-error pipe, and the
- * parent reports the exec errno instead of a false success.
+ * parent reports the exec errno instead of a false success.  The child
+ * writes a handshake byte just before exec, so pipe EOF alone is never
+ * taken as success: EOF after the byte means exec, EOF without it means
+ * the child died first.
  *
  * pidfd_spawn/pidfd_spawnp reuse that executor, but create the child with
  * CLONE_PIDFD so the returned descriptor names it atomically; the child
@@ -67,6 +70,17 @@
 #define G2M_FA_BYTES 80
 #define G2M_ACTION_GROW 8
 #define G2M_ACTION_MAX 1000000
+
+/*
+ * Exec handshake.  The child writes this byte immediately before exec;
+ * the pipe is close-on-exec, so a successful exec leaves the byte in the
+ * pipe and closes the write end.  Pipe data outlives the writer, so a
+ * program that exits at once still leaves the byte behind.  A child that
+ * dies before reaching exec leaves neither the byte nor an errno; only a
+ * fatal signal in the few instructions between the write and execve
+ * remains ambiguous, and userspace cannot close that window.
+ */
+#define G2M_SPAWN_EXEC_SENTINEL 0xff
 
 /* Same order as glibc's __spawn_action tags. */
 enum g2m_spawn_tag {
@@ -862,6 +876,20 @@ static void g2m_fork_child(struct g2m_fork_args *a)
 
 	syscall(SYS_fcntl, p, F_SETFD, FD_CLOEXEC);
 
+	/* Last thing before exec: see G2M_SPAWN_EXEC_SENTINEL. */
+	{
+		unsigned char sentinel = G2M_SPAWN_EXEC_SENTINEL;
+		ssize_t wn;
+
+		do {
+			wn = syscall(SYS_write, p, &sentinel, 1);
+		} while (wn < 0 && errno == EINTR);
+		if (wn != 1) {
+			err = errno ? errno : EIO;
+			goto fail;
+		}
+	}
+
 	if (a->use_path)
 		g2m_execvpe_mode(a->path, a->argv, a->envp, a->raw_exec);
 	else
@@ -876,6 +904,44 @@ fail:
 	_exit(127);
 }
 
+/*
+ * Read the child handshake from the exec-error pipe.  Returns 1 when the
+ * child reached exec (EOF right after the sentinel), 0 when it reported
+ * an errno in *ERR, and -1 when it died without completing the protocol.
+ */
+static int g2m_read_exec_status(int fd, int *err)
+{
+	unsigned char buf[1 + sizeof(int)];
+	size_t got = 0;
+	ssize_t n;
+
+	for (;;) {
+		n = read(fd, buf + got, sizeof buf - got);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (n == 0)
+			break;
+		got += (size_t)n;
+		if (got == sizeof buf)
+			break;
+	}
+	if (got == 1 && buf[0] == G2M_SPAWN_EXEC_SENTINEL)
+		return 1;
+	if (got == sizeof buf && buf[0] == G2M_SPAWN_EXEC_SENTINEL) {
+		memcpy(err, buf + 1, sizeof *err);
+		return 0;
+	}
+	/* An action failed before the child reached the sentinel. */
+	if (got == sizeof(int)) {
+		memcpy(err, buf, sizeof *err);
+		return 0;
+	}
+	return -1;
+}
+
 static int g2m_fork_spawn(pid_t *pid, const char *path, const g2m_fa *fa,
 			  const posix_spawnattr_t *attr, char *const argv[],
 			  char *const envp[], int use_path)
@@ -884,7 +950,6 @@ static int g2m_fork_spawn(pid_t *pid, const char *path, const g2m_fa *fa,
 	int p[2];
 	int r, err;
 	pid_t child;
-	ssize_t n;
 
 	if (pipe2(p, O_CLOEXEC) != 0)
 		return errno;
@@ -921,20 +986,26 @@ static int g2m_fork_spawn(pid_t *pid, const char *path, const g2m_fa *fa,
 		return err;
 	}
 	close(p[1]);
-	do {
-		n = read(p[0], &err, sizeof err);
-	} while (n < 0 && errno == EINTR);
+	r = g2m_read_exec_status(p[0], &err);
 	close(p[0]);
-	if (n == (ssize_t)sizeof err) {
+	if (r > 0) {
+		if (pid)
+			*pid = child;
+		return 0;
+	}
+	/*
+	 * The child is ours and did not exec: reap it.  It may have died
+	 * before writing anything (r < 0), in which case there is no errno
+	 * to report; ECHILD is the same "unknown child failure" the child
+	 * itself uses.  On r == 0 the errno came from the child.
+	 */
+	{
 		int status;
 
 		while (waitpid(child, &status, 0) < 0 && errno == EINTR)
 			;
-		return err;
 	}
-	if (pid)
-		*pid = child;
-	return 0;
+	return r < 0 ? ECHILD : err;
 }
 
 static int g2m_validate_attr(const posix_spawnattr_t *attr)
@@ -1018,7 +1089,7 @@ static int g2m_spawn_pidfd(int *pidfd_out, const char *path,
 	int pidfd = -1;
 	int r, err = 0;
 	int oldstate;
-	ssize_t n;
+	int h;
 
 	if (!path || !argv)
 		return EINVAL;
@@ -1108,15 +1179,20 @@ static int g2m_spawn_pidfd(int *pidfd_out, const char *path,
 	}
 	close(p[1]);
 	p[1] = -1;
-	do {
-		n = read(p[0], &err, sizeof err);
-	} while (n < 0 && errno == EINTR);
+	h = g2m_read_exec_status(p[0], &err);
 	close(p[0]);
 	p[0] = -1;
 
-	if (n == (ssize_t)sizeof err) {
+	if (h == 0) {
 		g2m_reap_pidfd(pidfd);
 		r = err;
+		goto out;
+	}
+	if (h < 0) {
+		/* The child died before exec: collect it rather than hand
+		 * the caller a pidfd to a zombie. */
+		g2m_reap_pidfd(pidfd);
+		r = ECHILD;
 		goto out;
 	}
 	if (pidfd < 0) {

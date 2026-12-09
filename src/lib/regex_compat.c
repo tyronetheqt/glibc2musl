@@ -339,15 +339,20 @@ static int g2m_copy_matches(size_t nmatch, const regmatch_t *src,
 	return 0;
 }
 
+/* Match vectors up to this size need no heap allocation. */
+#define G2M_REGMATCH_STACK 8
+
 static int g2m_glibc_regexec(struct g2m_regex_state *state, const char *string,
 			    size_t nmatch, struct g2m_glibc_match *pmatch,
 			    int eflags)
 {
 	regex_t *priv = &state->re;
 	int nosub = state->cflags & REG_NOSUB;
+	regmatch_t stack_matches[G2M_REGMATCH_STACK];
 	regmatch_t *matches = NULL;
 	char *buf = NULL;
 	size_t alloc_nmatch = nosub ? 0 : nmatch;
+	int matches_on_stack = 0;
 	int rc;
 
 	if (eflags & ~(REG_NOTBOL | REG_NOTEOL | REG_STARTEND))
@@ -365,9 +370,14 @@ static int g2m_glibc_regexec(struct g2m_regex_state *state, const char *string,
 	if (alloc_nmatch > SIZE_MAX / sizeof(*matches))
 		return REG_ESPACE;
 	if (alloc_nmatch) {
-		matches = malloc(alloc_nmatch * sizeof(*matches));
-		if (!matches)
-			return REG_ESPACE;
+		if (alloc_nmatch <= G2M_REGMATCH_STACK) {
+			matches = stack_matches;
+			matches_on_stack = 1;
+		} else {
+			matches = malloc(alloc_nmatch * sizeof(*matches));
+			if (!matches)
+				return REG_ESPACE;
+		}
 		/* musl fills unused entries, but do not trust it with
 		 * uninitialised storage if it ever stops doing so. */
 		memset(matches, 0xff, alloc_nmatch * sizeof(*matches));
@@ -474,7 +484,8 @@ static int g2m_glibc_regexec(struct g2m_regex_state *state, const char *string,
 	}
 out:
 	free(buf);
-	free(matches);
+	if (!matches_on_stack)
+		free(matches);
 	return rc;
 }
 

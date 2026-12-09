@@ -26,8 +26,11 @@
  * Parsing and matching are bounded so hostile patterns cannot exhaust
  * the stack or run for unbounded time: G2M_FN_MAX_DEPTH nested groups,
  * capped matching recursion, and a per-call step budget with memoisation
- * of (token, string offset, limit) states.  Exceeding the budget reports
- * FNM_NOMATCH.
+ * of (token, string offset, limit) states.  The budget is charged for
+ * node visits, every delegated musl fnmatch byte span, repetition
+ * closure cells, and the per-state reach table, so nested loops that do
+ * not themselves recurse cannot run quadratically on hostile input.
+ * Exceeding the budget reports FNM_NOMATCH.
  *
  * Known differences from glibc 2.41, all deliberate:
  *   - glibc's extglob parser ignores backslashes while splitting a group
@@ -55,8 +58,15 @@
 #define G2M_FN_MAX_DEPTH	64
 #define G2M_FN_MAX_STEPS	(1u << 20)
 #define G2M_FN_MAX_CALL_DEPTH	4096
-#define G2M_FN_MEMO_INIT	1024
+#define G2M_FN_MEMO_INIT	32
 #define G2M_FN_MEMO_MAX		(1u << 18)
+/* Stack scratch for one literal run / reach table in typical matches. */
+#define G2M_FN_STACK_BUF	512
+/* Only shallow recursion uses stack scratch; deep hostile patterns keep the
+ * pre-existing heap behaviour so the call-depth limit stays affordable. */
+#define G2M_FN_STACK_DEPTH	32
+/* Bounded parse arena for typical patterns; larger ones use the heap. */
+#define G2M_FN_ARENA		4096
 
 #define G2M_FN_NONE	((size_t)-1)
 
@@ -108,10 +118,54 @@ struct g2m_fn_comp {
 	const char *pat;	/* pattern the pair table indexes into */
 	struct g2m_fn_pair *pairs; /* opener/closer offsets, by opener */
 	size_t npairs, cappairs;
+	char *arena;		/* bounded scratch for typical patterns */
+	size_t arena_used, arena_cap;
 	int oom;
 };
 
-static int g2m_fn_grow(void **ptr, size_t *cap, size_t need, size_t size)
+/*
+ * Allocate from the per-call arena while it lasts, then the heap.  The
+ * arena is a fixed stack buffer: allocations from it are never freed
+ * individually and are reclaimed when fnmatch() returns.
+ */
+static void *g2m_fn_alloc(struct g2m_fn_comp *c, size_t size)
+{
+	size_t aligned = (size + 15) & ~(size_t)15;
+
+	if (c->arena && aligned <= c->arena_cap - c->arena_used) {
+		void *p = c->arena + c->arena_used;
+
+		c->arena_used += aligned;
+		return p;
+	}
+	return malloc(size);
+}
+
+static int g2m_fn_in_arena(const struct g2m_fn_comp *c, const void *p)
+{
+	return c->arena && (const char *)p >= c->arena
+	       && (const char *)p < c->arena + c->arena_cap;
+}
+
+static void g2m_fn_release(struct g2m_fn_comp *c, void *p)
+{
+	if (p && !g2m_fn_in_arena(c, p))
+		free(p);
+}
+
+static char *g2m_fn_strndup(struct g2m_fn_comp *c, const char *s, size_t n)
+{
+	char *d = g2m_fn_alloc(c, n + 1);
+
+	if (!d)
+		return NULL;
+	memcpy(d, s, n);
+	d[n] = 0;
+	return d;
+}
+
+/* Heap-only growth, for parser temporaries outside the arena. */
+static int g2m_fn_grow_raw(void **ptr, size_t *cap, size_t need, size_t size)
 {
 	size_t ncap = *cap ? *cap : 8;
 	void *np;
@@ -129,12 +183,39 @@ static int g2m_fn_grow(void **ptr, size_t *cap, size_t need, size_t size)
 	return 0;
 }
 
+/*
+ * Grow a compilation array.  An array that currently lives in the arena is
+ * copied to fresh space (arena or heap) because the arena never relocates
+ * and its old space is simply abandoned until the call returns.
+ */
+static int g2m_fn_grow(struct g2m_fn_comp *c, void **ptr, size_t *cap,
+		       size_t need, size_t size)
+{
+	size_t ncap = *cap ? *cap : 8;
+	void *np;
+
+	if (!*ptr || !g2m_fn_in_arena(c, *ptr))
+		return g2m_fn_grow_raw(ptr, cap, need, size);
+	while (ncap < need) {
+		if (ncap > ((size_t)-1) / 2)
+			return -1;
+		ncap *= 2;
+	}
+	np = g2m_fn_alloc(c, ncap * size);
+	if (!np)
+		return -1;
+	memcpy(np, *ptr, *cap * size);
+	*ptr = np;
+	*cap = ncap;
+	return 0;
+}
+
 static size_t g2m_fn_new_node(struct g2m_fn_comp *c)
 {
 	struct g2m_fn_node *n;
 
 	if (c->nnodes == c->capnodes &&
-	    g2m_fn_grow((void **)&c->nodes, &c->capnodes, c->nnodes + 1,
+	    g2m_fn_grow(c, (void **)&c->nodes, &c->capnodes, c->nnodes + 1,
 			sizeof(*c->nodes)))
 		return G2M_FN_NONE;
 	n = &c->nodes[c->nnodes];
@@ -146,7 +227,7 @@ static size_t g2m_fn_new_node(struct g2m_fn_comp *c)
 static size_t g2m_fn_new_seq(struct g2m_fn_comp *c, size_t first)
 {
 	if (c->nseqs == c->capseqs &&
-	    g2m_fn_grow((void **)&c->seqs, &c->capseqs, c->nseqs + 1,
+	    g2m_fn_grow(c, (void **)&c->seqs, &c->capseqs, c->nseqs + 1,
 			sizeof(*c->seqs)))
 		return G2M_FN_NONE;
 	c->seqs[c->nseqs] = first;
@@ -156,7 +237,7 @@ static size_t g2m_fn_new_seq(struct g2m_fn_comp *c, size_t first)
 static int g2m_fn_add_alt(struct g2m_fn_comp *c, size_t seq)
 {
 	if (c->nalts == c->capalts &&
-	    g2m_fn_grow((void **)&c->alts, &c->capalts, c->nalts + 1,
+	    g2m_fn_grow(c, (void **)&c->alts, &c->capalts, c->nalts + 1,
 			sizeof(*c->alts)))
 		return -1;
 	c->alts[c->nalts++] = seq;
@@ -267,7 +348,7 @@ static int g2m_fn_build_pairs(struct g2m_fn_comp *c, const char *pat,
 		}
 		if (g2m_fn_is_opener(pat + q, pat + len)) {
 			if (nstack == capstack
-			    && g2m_fn_grow((void **)&stack, &capstack,
+			    && g2m_fn_grow_raw((void **)&stack, &capstack,
 					   nstack + 1, sizeof(*stack)))
 				goto out;
 			stack[nstack++] = q;
@@ -278,7 +359,7 @@ static int g2m_fn_build_pairs(struct g2m_fn_comp *c, const char *pat,
 			struct g2m_fn_pair *pr;
 
 			if (c->npairs == c->cappairs
-			    && g2m_fn_grow((void **)&c->pairs, &c->cappairs,
+			    && g2m_fn_grow(c, (void **)&c->pairs, &c->cappairs,
 					   c->npairs + 1, sizeof(*c->pairs)))
 				goto out;
 			pr = &c->pairs[c->npairs++];
@@ -376,7 +457,7 @@ static size_t g2m_fn_parse_group(struct g2m_fn_comp *c, char op,
 			 * between, so keep ours aside until all segments
 			 * have been parsed. */
 			if (nmine == capmine &&
-			    g2m_fn_grow((void **)&mine, &capmine, nmine + 1,
+			    g2m_fn_grow_raw((void **)&mine, &capmine, nmine + 1,
 					sizeof(*mine)))
 				goto oom;
 			mine[nmine++] = seq;
@@ -440,8 +521,8 @@ static size_t g2m_fn_parse_seq(struct g2m_fn_comp *c, const char *p,
 					if (nid == G2M_FN_NONE)
 						goto oom;
 					c->nodes[nid].kind = G2M_FN_LITERAL;
-					c->nodes[nid].lit = strndup(lit,
-						(size_t)(p - lit));
+					c->nodes[nid].lit = g2m_fn_strndup(c, lit,
+								   (size_t)(p - lit));
 					if (!c->nodes[nid].lit)
 						goto oom;
 					c->nodes[nid].leading = depth == 0;
@@ -469,7 +550,7 @@ static size_t g2m_fn_parse_seq(struct g2m_fn_comp *c, const char *p,
 		if (nid == G2M_FN_NONE)
 			goto oom;
 		c->nodes[nid].kind = G2M_FN_LITERAL;
-		c->nodes[nid].lit = strndup(lit, (size_t)(p - lit));
+		c->nodes[nid].lit = g2m_fn_strndup(c, lit, (size_t)(p - lit));
 		if (!c->nodes[nid].lit)
 			goto oom;
 		c->nodes[nid].leading = depth == 0;
@@ -488,11 +569,11 @@ static void g2m_fn_free(struct g2m_fn_comp *c)
 	size_t i;
 
 	for (i = 0; i < c->nnodes; i++)
-		free(c->nodes[i].lit);
-	free(c->nodes);
-	free(c->alts);
-	free(c->seqs);
-	free(c->pairs);
+		g2m_fn_release(c, c->nodes[i].lit);
+	g2m_fn_release(c, c->nodes);
+	g2m_fn_release(c, c->alts);
+	g2m_fn_release(c, c->seqs);
+	g2m_fn_release(c, c->pairs);
 	memset(c, 0, sizeof(*c));
 }
 
@@ -509,6 +590,7 @@ struct g2m_fn_match {
 	int flags;
 	struct g2m_fn_memo *memo;
 	size_t memo_cap, memo_n;
+	int memo_heap;
 	unsigned long steps;
 	unsigned depth;
 	int exhausted;
@@ -583,7 +665,9 @@ static void g2m_fn_memo_grow(struct g2m_fn_match *m)
 	for (i = 0; i < oldcap; i++)
 		if (old[i].used)
 			g2m_fn_memo_insert(m, &old[i]);
-	free(old);
+	if (m->memo_heap)
+		free(old);
+	m->memo_heap = 1;
 }
 
 static void g2m_fn_memo_put(struct g2m_fn_match *m, size_t node, size_t pos,
@@ -609,6 +693,24 @@ static int g2m_fn_tick(struct g2m_fn_match *m)
 		m->exhausted = 1;
 		return 0;
 	}
+	return 1;
+}
+
+/*
+ * Charge COST units of work against the same budget.  Inner loops use
+ * this so their work is bounded even when they do not recurse through
+ * g2m_fn_match_node().
+ */
+static int g2m_fn_charge(struct g2m_fn_match *m, size_t cost)
+{
+	if (m->exhausted)
+		return 0;
+	if (cost > G2M_FN_MAX_STEPS - m->steps) {
+		m->steps = G2M_FN_MAX_STEPS + 1;
+		m->exhausted = 1;
+		return 0;
+	}
+	m->steps += cost;
 	return 1;
 }
 
@@ -657,6 +759,7 @@ static int g2m_fn_match_lit(struct g2m_fn_match *m,
 	char *pat = node->lit;
 	char *buf;
 	size_t k;
+	int pat_heap = 0, buf_heap = 0;
 	int rc = 0;
 
 	if (m->flags & FNM_PERIOD) {
@@ -669,19 +772,31 @@ static int g2m_fn_match_lit(struct g2m_fn_match *m,
 	}
 
 	if (sentinel) {
-		pat = malloc(plen + 2);
-		if (!pat)
-			return 0;
+		if (m->depth < G2M_FN_STACK_DEPTH
+		    && plen + 2 <= G2M_FN_STACK_BUF) {
+			pat = __builtin_alloca(plen + 2);
+		} else {
+			pat = malloc(plen + 2);
+			if (!pat)
+				return 0;
+			pat_heap = 1;
+		}
 		pat[0] = 'x';
 		memcpy(pat + 1, node->lit, plen + 1);
 		off = 1;
 	}
 
-	buf = malloc(span + 1 + off);
-	if (!buf) {
-		if (sentinel)
-			free(pat);
-		return 0;
+	if (m->depth < G2M_FN_STACK_DEPTH
+	    && span + 1 + off <= G2M_FN_STACK_BUF) {
+		buf = __builtin_alloca(span + 1 + off);
+	} else {
+		buf = malloc(span + 1 + off);
+		if (!buf) {
+			if (pat_heap)
+				free(pat);
+			return 0;
+		}
+		buf_heap = 1;
 	}
 	if (off)
 		buf[0] = 'x';
@@ -692,8 +807,15 @@ static int g2m_fn_match_lit(struct g2m_fn_match *m,
 		    && !(node->leading && (m->flags & FNM_LEADING_DIR)
 			 && m->str[pos + k] == '/'))
 			continue;
-		if (!g2m_fn_rest(m, node, pos + k, end))
+		/* The buffer copy above and the delegated call are both
+		 * proportional to the pattern and prefix lengths. */
+		if (!g2m_fn_charge(m, plen + k + 1))
+			break;
+		if (!g2m_fn_rest(m, node, pos + k, end)) {
+			if (m->exhausted)
+				break;
 			continue;
+		}
 		buf[off + k] = '\0';
 		rc = g2m_musl_fnmatch(pat, buf, f) == 0;
 		buf[off + k] = m->str[pos + k];
@@ -701,8 +823,9 @@ static int g2m_fn_match_lit(struct g2m_fn_match *m,
 			break;
 	}
 
-	free(buf);
-	if (sentinel)
+	if (buf_heap)
+		free(buf);
+	if (pat_heap)
 		free(pat);
 	return rc;
 }
@@ -718,13 +841,25 @@ static int g2m_fn_match_repeat(struct g2m_fn_match *m,
 			       size_t end)
 {
 	size_t span = end - pos;
-	unsigned char *reach = calloc(span + 1, 1);
+	unsigned char *reach;
 	size_t r, e, i;
+	int reach_heap = 0;
 	int rc = 0;
 
-	if (!reach) {
-		m->exhausted = 1;
+	/* The reach table is one byte per possible consumed length. */
+	if (!g2m_fn_charge(m, span + 1))
 		return 0;
+	if (m->depth < G2M_FN_STACK_DEPTH
+	    && span + 1 <= G2M_FN_STACK_BUF) {
+		reach = __builtin_alloca(span + 1);
+		memset(reach, 0, span + 1);
+	} else {
+		reach = calloc(span + 1, 1);
+		if (!reach) {
+			m->exhausted = 1;
+			return 0;
+		}
+		reach_heap = 1;
 	}
 	if (node->op == '*') {
 		reach[0] = 1;
@@ -732,9 +867,12 @@ static int g2m_fn_match_repeat(struct g2m_fn_match *m,
 		for (i = 0; i < node->alt_count; i++) {
 			size_t seq = m->comp->alts[node->alt_first + i];
 
-			for (e = 0; e <= span; e++)
+			for (e = 0; e <= span; e++) {
+				if (!g2m_fn_charge(m, 1))
+					break;
 				if (g2m_fn_match_seq(m, seq, pos, pos + e))
 					reach[e] = 1;
+			}
 			if (m->exhausted)
 				break;
 		}
@@ -745,11 +883,14 @@ static int g2m_fn_match_repeat(struct g2m_fn_match *m,
 		for (i = 0; i < node->alt_count; i++) {
 			size_t seq = m->comp->alts[node->alt_first + i];
 
-			for (e = r; e <= span; e++)
+			for (e = r; e <= span; e++) {
+				if (!g2m_fn_charge(m, 1))
+					break;
 				if (!reach[e]
 				    && g2m_fn_match_seq(m, seq, pos + r,
 							pos + e))
 					reach[e] = 1;
+			}
 			if (m->exhausted)
 				break;
 		}
@@ -761,7 +902,8 @@ static int g2m_fn_match_repeat(struct g2m_fn_match *m,
 			rc = 1;
 			break;
 		}
-	free(reach);
+	if (reach_heap)
+		free(reach);
 	return rc;
 }
 
@@ -780,25 +922,35 @@ static int g2m_fn_match_group(struct g2m_fn_match *m,
 		for (i = 0; i < node->alt_count; i++) {
 			size_t seq = m->comp->alts[node->alt_first + i];
 
-			for (k = pos; k <= end; k++)
+			for (k = pos; k <= end; k++) {
+				if (!g2m_fn_charge(m, 1))
+					return 0;
 				if (g2m_fn_match_seq(m, seq, pos, k)
 				    && g2m_fn_rest(m, node, k, end))
 					return 1;
+				if (m->exhausted)
+					return 0;
+			}
 		}
 		return 0;
 	case '!':
 		for (k = pos; k <= end; k++) {
 			int blocked = 0;
 
-			for (i = 0; i < node->alt_count; i++)
+			for (i = 0; i < node->alt_count; i++) {
+				if (!g2m_fn_charge(m, 1))
+					return 0;
 				if (g2m_fn_match_seq(m,
 					m->comp->alts[node->alt_first + i],
 					pos, k)) {
 					blocked = 1;
 					break;
 				}
+			}
 			if (!blocked && g2m_fn_rest(m, node, k, end))
 				return 1;
+			if (m->exhausted)
+				return 0;
 		}
 		return 0;
 	case '*':
@@ -839,6 +991,8 @@ G2M_EXPORT int fnmatch(const char *pattern, const char *string, int flags)
 {
 	struct g2m_fn_comp comp;
 	struct g2m_fn_match match;
+	struct g2m_fn_memo memo_stack[G2M_FN_MEMO_INIT];
+	_Alignas(16) char arena[G2M_FN_ARENA];
 	size_t top;
 	int rc;
 
@@ -849,6 +1003,8 @@ G2M_EXPORT int fnmatch(const char *pattern, const char *string, int flags)
 
 	plen = strlen(pattern);
 	memset(&comp, 0, sizeof(comp));
+	comp.arena = arena;
+	comp.arena_cap = sizeof(arena);
 	if (g2m_fn_build_pairs(&comp, pattern, plen, flags)) {
 		g2m_fn_free(&comp);
 		return FNM_NOMATCH;
@@ -865,13 +1021,17 @@ G2M_EXPORT int fnmatch(const char *pattern, const char *string, int flags)
 	}
 
 	memset(&match, 0, sizeof(match));
+	memset(memo_stack, 0, sizeof(memo_stack));
+	match.memo = memo_stack;
+	match.memo_cap = G2M_FN_MEMO_INIT;
 	match.comp = &comp;
 	match.str = string;
 	match.len = strlen(string);
 	match.flags = flags;
 	rc = g2m_fn_match_seq(&match, top, 0, match.len) ? 0 : FNM_NOMATCH;
 
-	free(match.memo);
+	if (match.memo_heap)
+		free(match.memo);
 	g2m_fn_free(&comp);
 	return rc;
 }

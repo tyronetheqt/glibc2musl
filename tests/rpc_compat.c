@@ -12,6 +12,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -35,6 +36,29 @@ static int failures;
 		failures++;						\
 	}								\
 } while (0)
+
+/*
+ * malloc interposer used to drive the allocation-failure path: when
+ * fail_malloc_size matches, return NULL once.  Everything else goes to
+ * libc's malloc.
+ */
+static void *(*real_malloc)(size_t);
+static size_t fail_malloc_size;
+static int resolving_malloc;
+
+void *malloc(size_t size)
+{
+	if (fail_malloc_size != 0 && size == fail_malloc_size)
+		return NULL;
+	if (real_malloc == NULL) {
+		if (resolving_malloc)
+			return NULL;
+		resolving_malloc = 1;
+		real_malloc = (void *(*)(size_t))dlsym(RTLD_NEXT, "malloc");
+		resolving_malloc = 0;
+	}
+	return real_malloc != NULL ? real_malloc(size) : NULL;
+}
 
 /* glibc-layout RPC types needed to drive the shim's CLIENT vtable.    */
 
@@ -742,6 +766,14 @@ static void test_error_strings(void)
 	clnt_pcreateerror("create");
 }
 
+static size_t authunix_credlen(const char *host, int ngids)
+{
+	size_t mlen = strlen(host);
+
+	return 4 + 4 + ((mlen + 3) & ~(size_t)3) + 4 + 4 + 4 +
+	       (size_t)ngids * 4;
+}
+
 static void test_auth(void)
 {
 	AUTH *a, *u;
@@ -779,6 +811,15 @@ static void test_auth(void)
 	CHECK(get32(&p, end, &glen) == 0 && glen == 2);
 	CHECK(get32(&p, end, &v) == 0 && v == 10);
 	CHECK(get32(&p, end, &v) == 0 && v == 20);
+
+	/* Allocation failure while marshalling the credential must keep
+	 * the ENOMEM set by the allocator, not report EINVAL. */
+	fail_malloc_size = authunix_credlen("oomhost", 2);
+	errno = 0;
+	u = authunix_create("oomhost", 1000, 1000, 2, gids);
+	fail_malloc_size = 0;
+	CHECK(u == NULL);
+	CHECK(errno == ENOMEM);
 }
 
 /*

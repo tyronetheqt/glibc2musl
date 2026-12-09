@@ -1808,7 +1808,8 @@ g2m_tty_skip(char *p)
 			break;
 		}
 	}
-	*--t = '\0';
+	if (t != p)
+		*--t = '\0';
 	return p;
 }
 

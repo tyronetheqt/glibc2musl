@@ -116,7 +116,7 @@ static int g2m_parse_hex(const char **pp, uintptr_t *out)
 /* Parse one /proc/self/maps line: START-END PERMS OFFSET DEV INODE PATH. */
 static int g2m_parse_maps_line(const char *line, uintptr_t *start,
 			      uintptr_t *end, uintptr_t *offset,
-			      char *path, size_t pathsz)
+			      int *readable, char *path, size_t pathsz)
 {
 	const char *p = line;
 	char *out = path;
@@ -125,11 +125,13 @@ static int g2m_parse_maps_line(const char *line, uintptr_t *start,
 	if (!g2m_parse_hex(&p, start) || *p != '-')
 		return 0;
 	p++;
-	if (!g2m_parse_hex(&p, end))
+	if (!g2m_parse_hex(&p, end) || *end <= *start)
 		return 0;
 	/* perms */
 	while (*p == ' ')
 		p++;
+	if (readable)
+		*readable = p[0] == 'r';
 	for (fields = 0; fields < 4; fields++) {
 		if (!*p || *p == '\n')
 			return 0;
@@ -157,18 +159,22 @@ static int g2m_parse_maps_line(const char *line, uintptr_t *start,
 
 /*
  * Find the file mapping containing ADDR and its ELF load base by reading
- * /proc/self/maps.  Returns 0 for anonymous mappings (stacks, JIT, vdso),
- * non-ELF files, or when /proc is unavailable; those callers count as musl.
+ * /proc/self/maps.  On success BASE_OUT is the start of the object's first
+ * mapping and END_OUT the end of the readable mapping that holds BASE_OUT.
+ * Returns 0 for anonymous mappings (stacks, JIT, vdso), non-ELF files, or
+ * when /proc is unavailable; those callers count as musl.
  */
-static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
+static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out,
+			   uintptr_t *end_out)
 {
 	int fd;
 	char buf[4096];
 	char line[G2M_MAPS_LINE];
 	size_t linelen = 0;
 	uintptr_t hit_start = 0, hit_off = 0;
+	uintptr_t fallback = 0, fallback_end = 0;
 	char hit_path[G2M_MAPS_PATH] = "";
-	int have = 0, pass;
+	int have = 0, have_fallback = 0, pass;
 
 	fd = open("/proc/self/maps", O_RDONLY);
 	if (fd < 0)
@@ -184,6 +190,7 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 			for (i = 0; i < n; i++) {
 				char c = buf[i];
 				uintptr_t start, end, off;
+				int readable;
 				char path[G2M_MAPS_PATH];
 
 				if (c != '\n') {
@@ -194,7 +201,7 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 				line[linelen] = 0;
 				linelen = 0;
 				if (!g2m_parse_maps_line(line, &start, &end,
-							&off, path,
+							&off, &readable, path,
 							sizeof path))
 					continue;
 				if (pass == 0) {
@@ -209,89 +216,245 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 						hit_path[plen] = 0;
 						have = 1;
 					}
-				} else if (have && off == 0
+				} else if (have && readable && off == 0
 					   && strcmp(path, hit_path) == 0) {
 					*base_out = start;
+					*end_out = end;
 					close(fd);
 					return 1;
+				} else if (have && fallback
+					   && fallback >= start
+					   && fallback < end) {
+					fallback_end = end;
+					have_fallback = readable;
 				}
 			}
 		}
-		if (pass == 0 && !have)
-			break;
+		if (pass == 0) {
+			if (!have || hit_path[0] != '/')
+				break;
+			/* The header is at start - offset; refuse to
+			 * compute it when the mapping offset is larger. */
+			if (hit_off <= hit_start)
+				fallback = hit_start - hit_off;
+		}
 	}
 	close(fd);
-	if (have && hit_path[0] == '/') {
-		*base_out = hit_start - hit_off;
+	if (have && fallback && have_fallback) {
+		*base_out = fallback;
+		*end_out = fallback_end;
 		return 1;
 	}
 	return 0;
 }
 
-/* Does the ELF object whose header is at BASE list libc.so.6 in DT_NEEDED? */
-static int g2m_object_needs_glibc(uintptr_t base)
+/*
+ * True when [ADDR, ADDR+LEN) lies inside one readable mapping; END_OUT is
+ * the end of that mapping.  Used to bound the ELF reader to memory that is
+ * actually mapped.
+ */
+static int g2m_range_readable(uintptr_t addr, size_t len, uintptr_t *end_out)
+{
+	int fd;
+	char buf[4096];
+	char line[G2M_MAPS_LINE];
+	size_t linelen = 0;
+	int found = 0;
+
+	if (addr + len < addr)
+		return 0;
+	fd = open("/proc/self/maps", O_RDONLY);
+	if (fd < 0)
+		return 0;
+	while (!found) {
+		ssize_t n = read(fd, buf, sizeof buf);
+		ssize_t i;
+
+		if (n <= 0)
+			break;
+		for (i = 0; i < n && !found; i++) {
+			char c = buf[i];
+			uintptr_t start, end, off;
+			int readable;
+			char path[G2M_MAPS_PATH];
+
+			if (c != '\n') {
+				if (linelen + 1 < sizeof line)
+					line[linelen++] = c;
+				continue;
+			}
+			line[linelen] = 0;
+			linelen = 0;
+			if (!g2m_parse_maps_line(line, &start, &end, &off,
+						&readable, path,
+						sizeof path))
+				continue;
+			if (!readable || addr < start || addr >= end)
+				continue;
+			if (addr + len > end)
+				continue;
+			if (end_out)
+				*end_out = end;
+			found = 1;
+		}
+	}
+	close(fd);
+	return found;
+}
+
+#define G2M_MAX_PHDR 128
+#define G2M_MAX_DYN 1024
+#define G2M_MAX_NEEDED 64
+
+/*
+ * Does the NUL-terminated string at P equal "libc.so.6"?  LIMIT is the end
+ * of the readable region holding P, so a malformed string cannot walk past
+ * its mapping.
+ */
+static int g2m_name_is_libc(const char *p, uintptr_t limit)
+{
+	static const char want[] = "libc.so.6";
+	size_t i = 0;
+
+	while (want[i]) {
+		if ((uintptr_t)(p + i) >= limit || p[i] != want[i])
+			return 0;
+		i++;
+	}
+	return (uintptr_t)(p + i) < limit && p[i] == '\0';
+}
+
+/*
+ * Does the ELF object whose header is at BASE list libc.so.6 in DT_NEEDED?
+ * BASE_END is the end of the readable mapping containing BASE; the header,
+ * the program header table and every address derived from them are checked
+ * against mapped memory before being dereferenced.
+ */
+static int g2m_object_needs_glibc(uintptr_t base, uintptr_t base_end)
 {
 	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
 	const Elf64_Phdr *ph;
-	const Elf64_Dyn *dyn = NULL, *d;
 	Elf64_Addr strtab = 0;
 	Elf64_Xword strsz = 0;
+	Elf64_Addr needed[G2M_MAX_NEEDED];
+	unsigned nneeded = 0;
+	int needed_overflow = 0;
 	uintptr_t lo = UINTPTR_MAX, hi = 0;
-	uintptr_t st;
 	uintptr_t bias;
-	int i;
+	uintptr_t dyn_addr = 0;
+	uintptr_t dyn_end;
+	uintptr_t str_base;
+	uintptr_t str_end;
+	uintptr_t limit;
+	unsigned i, n;
 
+	if (base_end < base || base_end - base < sizeof *eh)
+		return 0;
 	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0
 	    || eh->e_ident[EI_CLASS] != ELFCLASS64
-	    || eh->e_phentsize != sizeof(Elf64_Phdr) || !eh->e_phnum
-	    || eh->e_phnum > 128)
+	    || eh->e_ident[EI_DATA] != ELFDATA2LSB)
+		return 0;
+	if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN)
+		return 0;
+	if (eh->e_phentsize != sizeof(Elf64_Phdr)
+	    || !eh->e_phnum || eh->e_phnum > G2M_MAX_PHDR)
+		return 0;
+	if (eh->e_phoff > base_end - base
+	    || eh->e_phoff % _Alignof(Elf64_Phdr) != 0
+	    || (uintmax_t)eh->e_phnum * sizeof(Elf64_Phdr)
+	       > base_end - base - eh->e_phoff)
 		return 0;
 	/* The header address is the load bias only for ET_DYN; ET_EXEC
 	 * segments are already absolute. */
 	bias = eh->e_type == ET_EXEC ? 0 : base;
 	ph = (const Elf64_Phdr *)(base + eh->e_phoff);
 	for (i = 0; i < eh->e_phnum; i++) {
-		if (ph[i].p_type == PT_LOAD) {
-			uintptr_t start = bias + ph[i].p_vaddr;
-			uintptr_t end = start + ph[i].p_memsz;
+		Elf64_Phdr p;
 
+		memcpy(&p, &ph[i], sizeof p);
+		if (p.p_type == PT_LOAD) {
+			uintptr_t start = bias + p.p_vaddr;
+			uintptr_t end = start + p.p_memsz;
+
+			if (start < bias)
+				return 0;
 			if (end < start)
 				end = UINTPTR_MAX;
 			if (start < lo)
 				lo = start;
 			if (end > hi)
 				hi = end;
-		} else if (ph[i].p_type == PT_DYNAMIC) {
-			dyn = (const Elf64_Dyn *)(bias + ph[i].p_vaddr);
+		} else if (p.p_type == PT_DYNAMIC) {
+			if (p.p_memsz < sizeof(Elf64_Dyn))
+				return 0;
+			dyn_addr = bias + p.p_vaddr;
+			if (dyn_addr < bias)
+				return 0;
 		}
 	}
-	if (!dyn)
+	if (!dyn_addr)
 		return 0;
-	for (d = dyn; d->d_tag != DT_NULL; d++) {
-		if (d->d_tag == DT_STRTAB)
-			strtab = d->d_un.d_ptr;
-		else if (d->d_tag == DT_STRSZ)
-			strsz = d->d_un.d_val;
+	if (!g2m_range_readable(dyn_addr, sizeof(Elf64_Dyn), &dyn_end))
+		return 0;
+	for (n = 0; n < G2M_MAX_DYN; n++) {
+		Elf64_Dyn d;
+		uintptr_t at = dyn_addr + (uintptr_t)n * sizeof(Elf64_Dyn);
+
+		if (at < dyn_addr || at > dyn_end
+		    || dyn_end - at < sizeof(Elf64_Dyn))
+			return 0;
+		memcpy(&d, (const void *)at, sizeof d);
+		if (d.d_tag == DT_NULL)
+			break;
+		if (d.d_tag == DT_STRTAB)
+			strtab = d.d_un.d_ptr;
+		else if (d.d_tag == DT_STRSZ)
+			strsz = d.d_un.d_val;
+		else if (d.d_tag == DT_NEEDED) {
+			if (nneeded < G2M_MAX_NEEDED)
+				needed[nneeded++] = d.d_un.d_val;
+			else
+				needed_overflow = 1;
+		}
 	}
+	if (n == G2M_MAX_DYN)
+		return 0;
+	if (!nneeded && !needed_overflow)
+		return 0;
 	if (!strtab)
 		return 0;
-	st = (uintptr_t)strtab;
-	if (st < lo || st >= hi) {
-		if (st > UINTPTR_MAX - bias)
+	/*
+	 * DT_STRTAB is a link-time virtual address.  Some loaders relocate
+	 * it in place and some leave it relative, so accept either form.
+	 */
+	str_base = (uintptr_t)strtab;
+	if (!g2m_range_readable(str_base, 1, &str_end)) {
+		if (!bias || str_base > UINTPTR_MAX - bias)
 			return 0;
-		st += bias;
-		if (st < lo || st >= hi)
+		str_base += bias;
+		if (!g2m_range_readable(str_base, 1, &str_end))
 			return 0;
 	}
-	for (d = dyn; d->d_tag != DT_NULL; d++) {
-		const char *name;
+	if (str_base < lo || str_base >= hi)
+		return 0;
+	limit = str_end;
+	if (strsz) {
+		if (str_base > UINTPTR_MAX - strsz)
+			return 0;
+		if (str_base + strsz < limit)
+			limit = str_base + strsz;
+	}
+	for (i = 0; i < nneeded; i++) {
+		uintptr_t at;
 
-		if (d->d_tag != DT_NEEDED)
+		if (strsz && needed[i] >= strsz)
 			continue;
-		if (strsz && d->d_un.d_val >= strsz)
+		if (needed[i] > UINTPTR_MAX - str_base)
 			continue;
-		name = (const char *)(st + d->d_un.d_val);
-		if (strcmp(name, "libc.so.6") == 0)
+		at = str_base + needed[i];
+		if (at < str_base || at >= limit)
+			continue;
+		if (g2m_name_is_libc((const char *)at, limit))
 			return 1;
 	}
 	return 0;
@@ -299,13 +462,13 @@ static int g2m_object_needs_glibc(uintptr_t base)
 
 static int g2m_caller_is_glibc(uintptr_t address)
 {
-	uintptr_t base;
+	uintptr_t base, end;
 
 	if (!address)
 		return 0;
-	if (!g2m_mapping_for(address, &base))
+	if (!g2m_mapping_for(address, &base, &end))
 		return 0;
-	return g2m_object_needs_glibc(base);
+	return g2m_object_needs_glibc(base, end);
 }
 
 /*
@@ -345,10 +508,16 @@ static int g2m_is_own_exe_path(const char *path)
 	size_t n = 0, i;
 	size_t plen;
 
-	if (!path)
+	/* Every possible match starts with /proc/: skip getpid() for the
+	 * common case of an ordinary path. */
+	if (!path || strncmp(path, "/proc/", 6) != 0)
 		return 0;
 	if (strcmp(path, "/proc/self/exe") == 0)
 		return 1;
+	/* Only /proc/<digits>/exe can match the pid form. */
+	plen = strlen(path);
+	if (plen <= 6 + 4 || strcmp(path + plen - 4, "/exe") != 0)
+		return 0;
 	v = (unsigned long)getpid();
 	do {
 		pid[n++] = (char)('0' + v % 10);
@@ -382,12 +551,14 @@ static int g2m_is_own_exe_path(const char *path)
 static ssize_t g2m_exe_readlink(const char *path, char *buf, size_t bufsiz,
 			       uintptr_t ra)
 {
-	const char *target = getenv("G2M_EXEC_PATH");
+	const char *target;
 	size_t len;
 
-	if (!buf || bufsiz == 0 || !target || target[0] != '/')
+	/* Reject ordinary paths before getenv() and the /proc checks. */
+	if (!buf || bufsiz == 0 || !g2m_is_own_exe_path(path))
 		return -1;
-	if (!g2m_is_own_exe_path(path))
+	target = getenv("G2M_EXEC_PATH");
+	if (!target || target[0] != '/')
 		return -1;
 	if (!g2m_caller_is_glibc_cached(ra))
 		return -1;
@@ -467,11 +638,12 @@ static ssize_t g2m_next_readlink(const char *path, char *buf, size_t bufsiz)
 static const char *g2m_redirect_path(const char *path, uintptr_t ra,
 				     char *buf, size_t bufsz)
 {
-	const char *target = getenv("G2M_EXEC_PATH");
+	const char *target;
 	ssize_t n;
 
 	if (!path || !g2m_is_own_exe_path(path))
 		return path;
+	target = getenv("G2M_EXEC_PATH");
 	if (!g2m_caller_is_glibc_cached(ra))
 		return path;
 	if (target && target[0] == '/')
@@ -596,4 +768,14 @@ G2M_EXPORT int fexecve(int fd, char *const argv[], char *const envp[])
 		return -1;
 	}
 	return real(fd, argv, envp);
+}
+
+/*
+ * Test hook: tests/exec_path.c maps crafted ELF images and calls the
+ * static reader directly, because no interposed entry point can be made
+ * to classify an arbitrary object.
+ */
+G2M_EXPORT int g2m_test_object_needs_glibc(uintptr_t base, uintptr_t end)
+{
+	return g2m_object_needs_glibc(base, end);
 }
