@@ -17,20 +17,50 @@ CAT_ORDER = [
 ]
 
 
+def read_text(path):
+    try:
+        return path.read_text()
+    except OSError as exc:
+        raise SystemExit(f"build_report_fragments: cannot read {path}: {exc}") from exc
+
+
+def read_tsv(path, fields, header=False):
+    rows = []
+    for lineno, line in enumerate(read_text(path).splitlines(), 1):
+        if not line.strip():
+            continue
+        row = line.split("\t")
+        if len(row) != fields:
+            raise SystemExit(
+                f"build_report_fragments: {path}:{lineno}: expected {fields} "
+                f"tab-separated fields, got {len(row)}")
+        rows.append((lineno, row))
+    return rows[1:] if header else rows
+
+
 def load_rows():
     rows = []
-    for line in (SYM / "gap-categories.tsv").read_text().splitlines()[1:]:
-        cat, name, source, n, ver = line.split("\t")
+    path = SYM / "gap-categories.tsv"
+    for lineno, (cat, name, source, n, ver) in read_tsv(path, 5, header=True):
+        try:
+            count = int(n)
+        except ValueError:
+            raise SystemExit(
+                f"build_report_fragments: {path}:{lineno}: invalid count {n!r}") from None
         rows.append({"cat": cat, "name": name, "source": source,
-                     "n": int(n), "ver": ver})
+                     "n": count, "ver": ver})
     return rows
 
 
 def load_counts():
     counts = {}
-    for line in (SYM / "corpus-counts.tsv").read_text().splitlines():
-        base, n, ver = line.split("\t")
-        counts[base] = (int(n), ver)
+    path = SYM / "corpus-counts.tsv"
+    for lineno, (base, n, ver) in read_tsv(path, 3):
+        try:
+            counts[base] = (int(n), ver)
+        except ValueError:
+            raise SystemExit(
+                f"build_report_fragments: {path}:{lineno}: invalid count {n!r}") from None
     return counts
 
 
@@ -137,22 +167,27 @@ def main():
     (OUT / "gap-lists.md").write_text("\n".join(out) + "\n")
 
     versions = {}
-    for line in (SYM / "glibc-ld.versioned.txt").read_text().splitlines():
+    for line in read_text(SYM / "glibc-ld.versioned.txt").splitlines():
         name, _, ver = line.partition("@")
         versions[name] = ver
-    ld_gap = (SYM / "gap-ld.txt").read_text().split()
+    ld_gap = read_text(SYM / "gap-ld.txt").split()
     items = [f"`{n}`@{versions.get(n, '?')}" for n in sorted(ld_gap)]
     (OUT / "ld-gap.md").write_text("```\n" + wrap_names(items) + "\n```\n")
 
     per_pkg = defaultdict(lambda: {"files": set(), "syms": set()})
-    for line in (SYM / "corpus-undefined.tsv").read_text().splitlines():
-        name, bind, path = line.split("\t")
-        p = Path(path)
+    path = SYM / "corpus-undefined.tsv"
+    for lineno, (name, _bind, path_) in read_tsv(path, 3):
+        p = Path(path_)
         if not p.is_absolute():
             p = ROOT / p
-        rel = p.relative_to(ROOT / "vendor" / "corpus")
+        try:
+            rel = p.relative_to(ROOT / "vendor" / "corpus")
+        except ValueError:
+            raise SystemExit(
+                f"build_report_fragments: {path}:{lineno}: {path_} is outside "
+                f"{ROOT / 'vendor' / 'corpus'}") from None
         pkg = rel.parts[0]
-        per_pkg[pkg]["files"].add(path)
+        per_pkg[pkg]["files"].add(path_)
         per_pkg[pkg]["syms"].add(name.split("@")[0])
     lines = ["| Debian package | ELF binaries with GLIBC refs | Unique GLIBC symbols |",
              "|---|---:|---:|"]
@@ -163,15 +198,22 @@ def main():
 
     refs = Counter()
     bins = defaultdict(set)
-    for line in (SYM / "corpus-undefined.tsv").read_text().splitlines():
-        name, bind, path = line.split("\t")
+    for _lineno, (name, _bind, path_) in read_tsv(SYM / "corpus-undefined.tsv", 3):
         if "@GLIBC_" in name:
             ver = name.split("@GLIBC_")[1]
             refs[ver] += 1
-            bins[ver].add(path)
+            bins[ver].add(path_)
+
+    def version_key(ver):
+        try:
+            return [int(x) for x in ver.split(".")]
+        except ValueError:
+            raise SystemExit(
+                f"build_report_fragments: invalid GLIBC version {ver!r}") from None
+
     lines = ["| GLIBC version | Symbol references | Distinct binaries |",
              "|---|---:|---:|"]
-    for ver in sorted(refs, key=lambda v: [int(x) for x in v.split(".")]):
+    for ver in sorted(refs, key=version_key):
         lines.append(f"| GLIBC_{ver} | {refs[ver]} | {len(bins[ver])} |")
     (OUT / "version-histogram.md").write_text("\n".join(lines) + "\n")
 

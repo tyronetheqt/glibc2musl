@@ -20,6 +20,7 @@
 	.globl g2m_clone_raw
 	.type g2m_clone_raw, @function
 g2m_clone_raw:
+	.cfi_startproc
 	/* Align the child stack to 16 bytes and lay out fn/arg. */
 	andq	$-16, %rsi
 	subq	$16, %rsi
@@ -30,13 +31,19 @@ g2m_clone_raw:
 	/* Kernel argument order. */
 	movq	%rcx, %r10		/* child_tid */
 	movl	$56, %eax		/* SYS_clone (x86-64) */
+	/* End the FDE before the stack switch: the child below starts a new
+	 * one on a different stack. */
+	.cfi_endproc
 	syscall
 	testq	%rax, %rax
 	jz	.Lchild
 	ret
 
 .Lchild:
-	/* New stack, possibly new TLS: no frame pointer, no return. */
+	.cfi_startproc
+	/* New stack, possibly new TLS: no frame pointer, and no caller frame
+	 * the unwinder could recover. */
+	.cfi_undefined %rip
 	xorl	%ebp, %ebp
 	popq	%rax			/* fn */
 	popq	%rdi			/* arg */
@@ -45,6 +52,7 @@ g2m_clone_raw:
 	movl	$60, %eax		/* SYS_exit, like glibc's clone.S */
 	syscall
 	hlt
+	.cfi_endproc
 	.size g2m_clone_raw, .-g2m_clone_raw
 
 	.section .note.GNU-stack, "", @progbits

@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <ttyent.h>
 #include <unistd.h>
 
@@ -554,7 +555,10 @@ test_sgetspent(void)
 	struct spwd *res = NULL;
 	int ret;
 	const char *line = "u:p:1:2:3:4:5:6:7";
+	const char *overflow = "u:p:999999999999999999999";
 	struct spwd *e;
+	pid_t pid;
+	int status;
 
 	ret = sgetspent_r(line, &sp, buf, sizeof buf, &res);
 	check_int("sgetspent_r status", ret, 0);
@@ -566,6 +570,40 @@ test_sgetspent(void)
 	ret = sgetspent_r(line, &sp, buf, 4, &res);
 	check_int("sgetspent_r ERANGE status", ret, ERANGE);
 	check_null("sgetspent_r ERANGE result", res);
+
+	/* A numeric field that overflows strtoul is malformed input, not
+	 * a short buffer: it must report EINVAL instead of the ERANGE that
+	 * makes sgetspent() grow its buffer forever.  */
+	res = (struct spwd *)1;
+	errno = 0;
+	ret = sgetspent_r(overflow, &sp, buf, sizeof buf, &res);
+	check_int("sgetspent_r overflow status", ret, EINVAL);
+	check_null("sgetspent_r overflow result", res);
+	check_int("sgetspent_r overflow errno", errno, EINVAL);
+
+	/* The same line through the retrying API; the child bounds a
+	 * regression with alarm() so the test can never hang.  */
+	pid = fork();
+	if (pid == 0) {
+		alarm(5);
+		errno = 0;
+		e = sgetspent(overflow);
+		_exit(e == NULL && errno == EINVAL ? 0 : 1);
+	}
+	check_int("sgetspent overflow fork", pid >= 0, 1);
+	if (pid > 0) {
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+			;
+		check_int("sgetspent overflow terminated",
+			  WIFEXITED(status) ? WEXITSTATUS(status) : -1, 0);
+	}
+
+	/* A valid line still parses exactly as before.  */
+	res = NULL;
+	ret = sgetspent_r(line, &sp, buf, sizeof buf, &res);
+	check_int("sgetspent_r valid status", ret, 0);
+	check_nonnull("sgetspent_r valid result", res);
+	check_int("sgetspent_r valid lstchg", sp.sp_lstchg, 1);
 
 	e = sgetspent(line);
 	check_nonnull("sgetspent result", e);

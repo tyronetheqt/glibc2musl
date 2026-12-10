@@ -239,6 +239,8 @@ G2M_EXPORT void *dlmopen(long nsid, const char *file, int mode)
 struct g2m_object {
 	uintptr_t address;
 	uintptr_t base;
+	uintptr_t lo;
+	uintptr_t hi;
 	const ElfW(Phdr) *phdr;
 	ElfW(Half) phnum;
 	const char *name;
@@ -251,11 +253,12 @@ static int g2m_find_object(struct dl_phdr_info *info, size_t size, void *data)
 	struct g2m_object *o = data;
 	ElfW(Dyn) *dynamic = NULL;
 	int in_object = 0;
+	uintptr_t lo = UINTPTR_MAX, hi = 0;
 	(void)size;
 
 	for (int i = 0; i < info->dlpi_phnum; i++) {
 		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-		uintptr_t start;
+		uintptr_t start, end;
 
 		if (ph->p_vaddr > UINTPTR_MAX - info->dlpi_addr)
 			continue;
@@ -264,12 +267,17 @@ static int g2m_find_object(struct dl_phdr_info *info, size_t size, void *data)
 		if (ph->p_type != PT_LOAD) continue;
 		start = info->dlpi_addr + ph->p_vaddr;
 		if (ph->p_memsz > UINTPTR_MAX - start) continue;
-		if (o->address >= start && o->address < start + ph->p_memsz)
+		end = start + ph->p_memsz;
+		if (start < lo) lo = start;
+		if (end > hi) hi = end;
+		if (o->address >= start && o->address < end)
 			in_object = 1;
 	}
 	if (!in_object) return 0;
 
 	o->base = info->dlpi_addr;
+	o->lo = lo;
+	o->hi = hi;
 	o->phdr = info->dlpi_phdr;
 	o->phnum = info->dlpi_phnum;
 	o->name = info->dlpi_name ? info->dlpi_name : "";
@@ -468,6 +476,67 @@ static int g2m_dynsym_of(uintptr_t base, const ElfW(Phdr) *phdr,
 		return 0;
 	if (ds->strsz > ds->strtab_end - (uintptr_t)ds->strtab)
 		ds->strsz = ds->strtab_end - (uintptr_t)ds->strtab;
+	return 1;
+}
+
+/*
+ * dladdr/dladdr1 are called repeatedly for addresses inside the same few
+ * objects (backtraces, logging).  dl_iterate_phdr walks every loaded object
+ * and g2m_dynsym_of re-reads the dynamic section on each call; both answers
+ * are immutable for the life of the process (musl never unmaps objects), so
+ * keep the last few objects per thread keyed by their PT_LOAD range.  A
+ * single entry thrashed as soon as two objects alternated, which is exactly
+ * the backtrace pattern.
+ */
+#define G2M_OBJ_CACHE 4
+
+struct g2m_obj_cache_entry {
+	int valid;
+	int ds_valid;
+	uintptr_t lo, hi;
+	struct g2m_object o;
+	struct g2m_dynsym ds;
+};
+
+static _Thread_local struct g2m_obj_cache_entry g2m_obj_cache[G2M_OBJ_CACHE];
+static _Thread_local unsigned g2m_obj_cache_next;
+
+static int g2m_object_for_address(uintptr_t address, struct g2m_object *o,
+				  struct g2m_dynsym *ds, int *ds_valid)
+{
+	struct g2m_obj_cache_entry *e;
+	unsigned i;
+
+	for (i = 0; i < G2M_OBJ_CACHE; i++) {
+		e = &g2m_obj_cache[i];
+		if (!e->valid || address < e->lo || address >= e->hi)
+			continue;
+		*o = e->o;
+		o->address = address;
+		if (ds)
+			*ds = e->ds;
+		if (ds_valid)
+			*ds_valid = e->ds_valid;
+		return 1;
+	}
+	memset(o, 0, sizeof *o);
+	o->address = address;
+	dl_iterate_phdr(g2m_find_object, o);
+	if (!o->found)
+		return 0;
+	e = &g2m_obj_cache[g2m_obj_cache_next];
+	e->valid = 0;
+	e->lo = o->lo;
+	e->hi = o->hi;
+	e->o = *o;
+	e->o.address = 0;
+	e->ds_valid = g2m_dynsym_of(o->base, o->phdr, o->phnum, &e->ds);
+	e->valid = 1;
+	g2m_obj_cache_next = (g2m_obj_cache_next + 1) % G2M_OBJ_CACHE;
+	if (ds)
+		*ds = e->ds;
+	if (ds_valid)
+		*ds_valid = e->ds_valid;
 	return 1;
 }
 
@@ -803,7 +872,7 @@ static struct g2m_addr_index *g2m_find_index(struct g2m_addr_index *head,
 static struct g2m_addr_index *g2m_addr_index_for(const ElfW(Phdr) *key,
 						const struct g2m_dynsym *ds)
 {
-	struct g2m_addr_index *head, *e, *n, *found;
+	struct g2m_addr_index *head, *n, *found;
 	struct g2m_addr_ent *ents;
 	size_t cap, count, i, m;
 
@@ -906,13 +975,11 @@ G2M_EXPORT int dladdr(const void *addr, Dl_info *info)
 	struct g2m_object o;
 	struct g2m_dynsym ds;
 	const ElfW(Sym) *s;
+	int ds_valid;
 
-	if (!info)
+	if (!info || !addr)
 		return 0;
-	memset(&o, 0, sizeof o);
-	o.address = (uintptr_t)addr;
-	dl_iterate_phdr(g2m_find_object, &o);
-	if (!o.found)
+	if (!g2m_object_for_address((uintptr_t)addr, &o, &ds, &ds_valid))
 		return 0;
 
 	info->dli_fname = o.name;
@@ -920,7 +987,7 @@ G2M_EXPORT int dladdr(const void *addr, Dl_info *info)
 	info->dli_sname = NULL;
 	info->dli_saddr = NULL;
 
-	if (!g2m_dynsym_of(o.base, o.phdr, o.phnum, &ds))
+	if (!ds_valid)
 		return 1;
 	s = g2m_addr_symbol(o.phdr, &ds, (uintptr_t)addr - o.base);
 	if (s) {
@@ -939,10 +1006,12 @@ G2M_EXPORT int dladdr1(const void *addr, Dl_info *info, void **extra, int flags)
 	case RTLD_DL_LINKMAP: {
 		struct g2m_object o;
 
-		memset(&o, 0, sizeof o);
-		o.address = (uintptr_t)addr;
-		dl_iterate_phdr(g2m_find_object, &o);
-		*extra = o.found ? g2m_snapshot_link_map(&o) : NULL;
+		if (!addr || !g2m_object_for_address((uintptr_t)addr, &o,
+						     NULL, NULL)) {
+			*extra = NULL;
+			break;
+		}
+		*extra = g2m_snapshot_link_map(&o);
 		break;
 	}
 	case RTLD_DL_SYMENT: {

@@ -17,6 +17,21 @@ CFLAGS  ?= -O2 -g
 CPPFLAGS += -Iinclude
 LDFLAGS ?=
 
+# Explicit build hardening so the result does not depend on the distro
+# toolchain defaults.  Both groups are ordinary variables and are appended to
+# CFLAGS/LDFLAGS: a command-line CFLAGS/LDFLAGS replaces them (as before),
+# and HARDEN_CFLAGS= / HARDEN_LDFLAGS= disables them selectively.
+#
+# _FORTIFY_SOURCE is deliberately not set: the shim defines the __*_chk entry
+# points itself, so fortifying its own calls could redirect them back into
+# those definitions (self-interposition/recursion).  The musl headers used
+# for the loader do not implement _FORTIFY_SOURCE either.
+HARDEN_CFLAGS ?= -fstack-protector-strong -fstack-clash-protection \
+	-Wformat -Wformat-security -Werror=format-security
+HARDEN_LDFLAGS ?= -Wl,-z,relro,-z,now -Wl,-z,noexecstack -Wl,-z,defs
+CFLAGS  += $(HARDEN_CFLAGS)
+LDFLAGS += $(HARDEN_LDFLAGS)
+
 # musl loader used by the shim; override for a non-standard installation.
 MUSL_LOADER ?= /lib/ld-musl-x86_64.so.1
 
@@ -75,7 +90,8 @@ validate-toolchain:
 
 $(LOADER): $(LOADER_SRC) Makefile | validate-build validate-toolchain
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -static-pie -DG2M_LIBDIR='"$(LIBDIR)"' \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIE -fstack-protector-all -Wall -Wextra \
+		-static-pie -DG2M_LIBDIR='"$(LIBDIR)"' \
 		-DG2M_MUSL_LOADER='"$(MUSL_LOADER)"' -Wl,--wrap=__libc_start_main \
 		$(LDFLAGS) -o $@ $<
 

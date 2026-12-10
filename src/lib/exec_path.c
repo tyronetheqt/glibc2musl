@@ -42,7 +42,7 @@
  * DT_NEEDED lists libc.so.6.  The object is located through /proc/self/maps
  * and the mapped ELF headers rather than dl_iterate_phdr, because the
  * latter takes the loader rwlock, which musl may hold while calling
- * readlink during dlopen.  Results are cached per return address.
+ * readlink during dlopen.  Results are cached per containing mapping.
  *
  * Known limit: a call that originates inside glibc's own libc.so.6 (rather
  * than in the program or a glibc library) is classified as musl, because
@@ -330,15 +330,17 @@ static int g2m_parse_maps_line(const char *line, uintptr_t *start,
 /*
  * Find the file mapping containing ADDR and its ELF load base by reading
  * /proc/self/maps.  On success BASE_OUT is the start of the object's first
- * mapping and END_OUT the end of the readable mapping that holds BASE_OUT.
- * Returns 0 for anonymous mappings (stacks, JIT, vdso), non-ELF files, or
- * when /proc is unavailable; those callers count as musl.
+ * mapping, END_OUT the end of the readable mapping that holds BASE_OUT,
+ * and SEG_START/SEG_END the mapping that actually contains ADDR.  Returns 0
+ * for anonymous mappings (stacks, JIT, vdso), non-ELF files, or when /proc
+ * is unavailable; those callers count as musl.
  */
 static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out,
-			   uintptr_t *end_out)
+			   uintptr_t *end_out, uintptr_t *seg_start,
+			   uintptr_t *seg_end)
 {
 	struct g2m_maps m;
-	uintptr_t hit_start = 0, hit_off = 0;
+	uintptr_t hit_start = 0, hit_off = 0, hit_end = 0;
 	uintptr_t fallback = 0, fallback_end = 0;
 	char hit_path[G2M_MAPS_PATH] = "";
 	int have = 0, have_fallback = 0, pass;
@@ -362,6 +364,7 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out,
 					size_t plen = strlen(path);
 
 					hit_start = start;
+					hit_end = end;
 					hit_off = off;
 					if (plen >= sizeof hit_path)
 						plen = sizeof hit_path - 1;
@@ -373,6 +376,10 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out,
 				   && strcmp(path, hit_path) == 0) {
 				*base_out = start;
 				*end_out = end;
+				if (seg_start)
+					*seg_start = hit_start;
+				if (seg_end)
+					*seg_end = hit_end;
 				g2m_maps_close(&m);
 				return 1;
 			} else if (have && fallback
@@ -395,6 +402,10 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out,
 	if (have && fallback && have_fallback) {
 		*base_out = fallback;
 		*end_out = fallback_end;
+		if (seg_start)
+			*seg_start = hit_start;
+		if (seg_end)
+			*seg_end = hit_end;
 		return 1;
 	}
 	return 0;
@@ -609,44 +620,78 @@ static int g2m_object_needs_glibc(uintptr_t base, uintptr_t base_end)
 	return r;
 }
 
-static int g2m_caller_is_glibc(uintptr_t address)
+static int g2m_caller_is_glibc(uintptr_t address, uintptr_t *seg_start,
+			       uintptr_t *seg_end)
 {
 	uintptr_t base, end;
 	int r;
 
+	*seg_start = 0;
+	*seg_end = 0;
 	if (!address)
 		return 0;
 	g2m_maps_enter();
-	r = g2m_mapping_for(address, &base, &end)
+	r = g2m_mapping_for(address, &base, &end, seg_start, seg_end)
 		&& g2m_object_needs_glibc(base, end);
 	g2m_maps_leave();
 	return r;
 }
 
 /*
- * Call sites repeat; cache the answer per return address.  Two threads may
- * classify the same address at once and store the same result.
+ * Call sites repeat, and so do the objects behind them: every return
+ * address inside one loaded segment has the same answer.  Cache by segment
+ * range instead of exact address.  An exact-address table with one slot per
+ * index made two call sites 2 KiB apart evict each other and pay a full
+ * /proc/self/maps classification on every call; a range entry answers a
+ * whole DSO segment, and the round-robin set only evicts when more than
+ * G2M_CLASS_CACHE distinct segments are in active use.
  */
-#define G2M_CLASS_CACHE 128
+#define G2M_CLASS_CACHE 8
 
 struct g2m_class_cache {
-	uintptr_t address;
+	uintptr_t start;
+	uintptr_t end;
 	int glibc;
+	int valid;
 };
 
-static struct g2m_class_cache g2m_class_cache[G2M_CLASS_CACHE];
+static _Thread_local struct g2m_class_cache g2m_class_cache[G2M_CLASS_CACHE];
+static _Thread_local unsigned g2m_class_cache_mru;
+static _Thread_local unsigned g2m_class_cache_next;
+
+static int g2m_class_cache_match(const struct g2m_class_cache *e,
+				uintptr_t address)
+{
+	return e->valid && address - e->start < e->end - e->start;
+}
 
 static int g2m_caller_is_glibc_cached(uintptr_t address)
 {
-	struct g2m_class_cache *slot =
-		&g2m_class_cache[(address >> 4) & (G2M_CLASS_CACHE - 1)];
+	struct g2m_class_cache *e = &g2m_class_cache[g2m_class_cache_mru];
+	uintptr_t seg_start, seg_end;
+	unsigned i;
 	int glibc;
 
-	if (__atomic_load_n(&slot->address, __ATOMIC_ACQUIRE) == address)
-		return __atomic_load_n(&slot->glibc, __ATOMIC_RELAXED);
-	glibc = g2m_caller_is_glibc(address);
-	__atomic_store_n(&slot->glibc, glibc, __ATOMIC_RELAXED);
-	__atomic_store_n(&slot->address, address, __ATOMIC_RELEASE);
+	if (g2m_class_cache_match(e, address))
+		return e->glibc;
+	for (i = 0; i < G2M_CLASS_CACHE; i++) {
+		e = &g2m_class_cache[i];
+		if (!g2m_class_cache_match(e, address))
+			continue;
+		g2m_class_cache_mru = i;
+		return e->glibc;
+	}
+	glibc = g2m_caller_is_glibc(address, &seg_start, &seg_end);
+	if (seg_end > seg_start) {
+		i = g2m_class_cache_next;
+		e = &g2m_class_cache[i];
+		e->start = seg_start;
+		e->end = seg_end;
+		e->glibc = glibc;
+		e->valid = 1;
+		g2m_class_cache_mru = i;
+		g2m_class_cache_next = (i + 1) % G2M_CLASS_CACHE;
+	}
 	return glibc;
 }
 

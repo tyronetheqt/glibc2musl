@@ -134,6 +134,36 @@ static void func_exit(void)
 	/* Returns with uc_link == NULL: the process must exit with 0. */
 }
 
+/* 6. getcontext()/setcontext() restore the floating-point control state. */
+static ucontext_t fpu_uc;
+static int fpu_stage;
+static unsigned short fpu_cw;
+static unsigned int fpu_mxcsr;
+
+static void func_fpu(void)
+{
+	unsigned short cw;
+	unsigned int mx;
+
+	__asm__ volatile ("fnstcw %0" : "=m" (fpu_cw));
+	__asm__ volatile ("stmxcsr %0" : "=m" (fpu_mxcsr));
+	getcontext(&fpu_uc);
+	if (fpu_stage++ == 0) {
+		/* Change both control words after the context was captured. */
+		__asm__ volatile ("fnstcw %0" : "=m" (cw));
+		cw ^= 0x0c00;	/* rounding control */
+		__asm__ volatile ("fldcw %0" : : "m" (cw));
+		__asm__ volatile ("stmxcsr %0" : "=m" (mx));
+		mx ^= 1u << 13;	/* MXCSR rounding control */
+		__asm__ volatile ("ldmxcsr %0" : : "m" (mx));
+		setcontext(&fpu_uc);
+	}
+	__asm__ volatile ("fnstcw %0" : "=m" (cw));
+	__asm__ volatile ("stmxcsr %0" : "=m" (mx));
+	CHECK(cw == fpu_cw);
+	CHECK(mx == fpu_mxcsr);
+}
+
 int main(void)
 {
 	ucontext_t direct_uc;
@@ -212,6 +242,9 @@ int main(void)
 	status = 0;
 	CHECK(waitpid(pid, &status, 0) == pid);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+	/* 6. Floating-point control state round trip. */
+	func_fpu();
 
 	sigprocmask(SIG_UNBLOCK, &set, NULL);
 

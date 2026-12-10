@@ -4,6 +4,12 @@
 # Read-only: the target and the system are never modified.
 set -eu
 
+# A caller preload would be loaded into the diagnostic loader (and into every
+# helper below it) and could change the classification; ignore it the same
+# way shim-gap-scan does.
+LD_PRELOAD=
+export LD_PRELOAD
+
 version=0.1.0
 prog=glibc2musl-check
 
@@ -111,6 +117,11 @@ if [ ! -e "$target" ] || [ -d "$target" ] || [ ! -r "$target" ]; then
 fi
 
 tmpdir=${TMPDIR:-/tmp}
+# mktemp would parse a relative TMPDIR such as "-x" as options.
+case $tmpdir in
+	/*) ;;
+	*) tmpdir=$PWD/$tmpdir ;;
+esac
 [ -d "$tmpdir" ] && [ -w "$tmpdir" ] ||
 	die "temporary directory is not a directory or not writable: $tmpdir"
 work=$(mktemp -d "$tmpdir/glibc2musl-check.XXXXXXXX") || die 'cannot create temporary directory'
@@ -174,6 +185,9 @@ elf_build() { # FILE
 	if [ -f "$_eb_file" ] && command -v readelf >/dev/null 2>&1; then
 		_eb_needed=$(LC_ALL=C readelf -dW -- "$_eb_file" 2>/dev/null |
 			sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+		# DT_NEEDED is attacker-controlled in a hostile ELF; do not let
+		# a name such as "*" expand against the current directory.
+		set -f
 		for _eb_name in $_eb_needed; do
 			case $_eb_name in
 				libc.so.6) _eb_build=glibc ;;
@@ -182,6 +196,7 @@ elf_build() { # FILE
 					;;
 			esac
 		done
+		set +f
 	fi
 	printf '%s\n' "$_eb_build"
 }

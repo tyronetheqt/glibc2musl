@@ -150,12 +150,20 @@ static int g2m_find_object(struct dl_phdr_info *info, size_t size, void *data)
 /*
  * Unwinders call this repeatedly for addresses inside the same object.  The
  * per-object answer is immutable (the musl loader never unmaps objects), so
- * the last answer is kept per thread, keyed by the exact PT_LOAD segment it
- * was derived from: an address in a gap between segments must still miss.
+ * answers are kept per thread, keyed by the exact PT_LOAD segment they were
+ * derived from: an address in a gap between segments must still miss.
  * Cache entries are heap objects that are published once and never
  * overwritten, because a caller may keep the returned link map while making
- * the next call; only the thread-local pointer to the newest entry changes.
+ * the next call; only the thread-local array of pointers changes.
+ *
+ * A single entry thrashed whenever unwinding alternated between objects
+ * (for example libc and the main program), re-walking dl_iterate_phdr and
+ * allocating on every call.  A small set with an MRU-first probe keeps the
+ * common repeated-address case at one comparison while letting a working
+ * set of objects stay resident.
  */
+#define G2M_FIND_CACHE_SLOTS 8
+
 struct g2m_find_entry {
 	struct g2m_dl_find_object result;
 	struct g2m_link_map map;
@@ -164,13 +172,20 @@ struct g2m_find_entry {
 	char name[];
 };
 
-static _Thread_local struct g2m_find_entry *g2m_find_cache;
+static _Thread_local struct g2m_find_entry
+	*g2m_find_cache[G2M_FIND_CACHE_SLOTS];
+static _Thread_local unsigned g2m_find_cache_mru;
+static _Thread_local unsigned g2m_find_cache_next;
 
 G2M_EXPORT int _dl_find_object(void *address, void *result)
 {
 	struct g2m_dl_find_object *r = result;
-	static struct g2m_link_map map;
-	static char name[4096];
+	/* dl_iterate_phdr runs the callback under the loader lock, so these
+	 * are only read back by the same thread; thread-local keeps a
+	 * concurrent caller of this function from overwriting them while
+	 * the answer is copied out. */
+	static _Thread_local struct g2m_link_map map;
+	static _Thread_local char name[4096];
 	struct g2m_find_ctx ctx = {
 		.address = (uintptr_t)address,
 		.result = r,
@@ -179,14 +194,20 @@ G2M_EXPORT int _dl_find_object(void *address, void *result)
 		.name_size = sizeof name,
 		.found = 0,
 	};
-	struct g2m_find_entry *e = g2m_find_cache;
+	struct g2m_find_entry *e;
+	unsigned i;
 
 	if (!address || !result) return -1;
 	if (!r) return -1;
-	if (e && ctx.address >= e->start && ctx.address < e->end) {
-		*r = e->result;
-		r->dlfo_link_map = (struct link_map *)&e->map;
-		return 0;
+	e = g2m_find_cache[g2m_find_cache_mru];
+	if (e && ctx.address >= e->start && ctx.address < e->end)
+		goto hit;
+	for (i = 0; i < G2M_FIND_CACHE_SLOTS; i++) {
+		e = g2m_find_cache[i];
+		if (!e || ctx.address < e->start || ctx.address >= e->end)
+			continue;
+		g2m_find_cache_mru = i;
+		goto hit;
 	}
 	dl_iterate_phdr(g2m_find_object, &ctx);
 	if (!ctx.found)
@@ -205,8 +226,15 @@ G2M_EXPORT int _dl_find_object(void *address, void *result)
 		n->result.dlfo_link_map = (struct link_map *)&n->map;
 		n->start = ctx.hit_start;
 		n->end = ctx.hit_end;
-		g2m_find_cache = n;
+		i = g2m_find_cache_next;
+		g2m_find_cache[i] = n;
+		g2m_find_cache_mru = i;
+		g2m_find_cache_next = (i + 1) % G2M_FIND_CACHE_SLOTS;
 	}
+	return 0;
+hit:
+	*r = e->result;
+	r->dlfo_link_map = (struct link_map *)&e->map;
 	return 0;
 }
 

@@ -86,6 +86,41 @@ for page in glibc2musl-run.1 glibc2musl-setup.1; do
 	[ ! -x "$man" ] || fail "man page must not be executable: $page"
 done
 
+# Launcher and setup CLI validation from the staged tree.  These reject
+# before any runtime, network or glibc fixture is needed.
+run=$stage/usr/bin/glibc2musl-run
+setup=$stage/usr/bin/glibc2musl-setup
+expect_cli_failure() { # DESCRIPTION COMMAND...
+	desc=$1
+	shift
+	if "$@" >"$tmp/cli.out" 2>"$tmp/cli.err"; then
+		fail "$desc unexpectedly succeeded"
+	fi
+}
+expect_cli_failure '--bind with a newline' "$run" --bind "a
+b" true
+expect_cli_failure '--bind with a relative destination' \
+	"$run" --bind 'src:relative' true
+expect_cli_failure '--lib-path without --shim' "$run" --lib-path /tmp true
+expect_cli_failure '--native without --shim' "$run" --native true
+expect_cli_failure '--check without --shim' "$run" --check true
+expect_cli_failure '--check-strict without --check' "$run" --check-strict true
+expect_cli_failure 'an unknown launcher option' "$run" --no-such-option true
+expect_cli_failure '--runtime without a value' "$run" --runtime
+mkdir -p "$tmp/existing-runtime"
+expect_cli_failure 'setup with an existing runtime' \
+	"$setup" --runtime "$tmp/existing-runtime"
+[ -d "$tmp/existing-runtime" ] || fail 'setup removed an existing runtime'
+expect_cli_failure 'setup with an option-like runtime' \
+	"$setup" --runtime -x
+[ "$("$setup" --version)" = "glibc2musl-setup $VERSION" ] ||
+	fail 'glibc2musl-setup --version does not report the release version'
+case $("$run" --setup --version) in
+	'glibc2musl-setup '*) ;;
+	*) fail 'glibc2musl-run --setup did not dispatch to glibc2musl-setup' ;;
+esac
+echo 'PASS install: launcher and setup CLI validation'
+
 for notice in \
 	"$ROOT/NOTICE" "$ROOT/NOTICE.md" "$ROOT/NOTICE.txt" \
 	"$ROOT/THIRD_PARTY_NOTICES" "$ROOT/THIRD_PARTY_NOTICES.md" \
@@ -123,6 +158,17 @@ if [ -f "$SYS/usr/lib/x86_64-linux-gnu/libc.so.6" ] &&
 		fail "staged --check preflight failed: $(cat "$tmp/check.err")"
 	grep -q 'argp OK' "$tmp/check.out" ||
 		fail "staged --check probe did not run: $(cat "$tmp/check.out")"
+	# The checker's JSON mode is machine readable and must stay parseable.
+	if ! "$stage/usr/bin/glibc2musl-check" \
+		--shim-dir "$stage/usr/lib/glibc2musl" --json "$probe" \
+		>"$tmp/check.json"; then
+		fail "staged checker --json reported a problem: $(head -n 5 "$tmp/check.json")"
+	fi
+	if command -v python3 >/dev/null 2>&1; then
+		python3 -c 'import json, sys; json.load(open(sys.argv[1]))' \
+			"$tmp/check.json" ||
+			fail 'staged checker JSON does not parse'
+	fi
 else
 	echo "SKIP: staged --shim probe (glibc development sysroot not found)"
 fi

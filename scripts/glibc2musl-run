@@ -781,7 +781,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 # Let the embedded runtime decode its own SquashFS compression format.
-(cd "$work" && in_runtime -- "$image" --appimage-extract) >"$work/extract.log" ||
+# TARGET_APPIMAGE would make the runtime extract a different file.
+(cd "$work" && unset TARGET_APPIMAGE && in_runtime -- "$image" --appimage-extract) >"$work/extract.log" ||
 	{ cat "$work/extract.log" >&2; die "AppImage extraction failed: $image"; }
 export APPIMAGE="$image" APPDIR="$work/squashfs-root" ARGV0="$original_argv0" OWD="$PWD"
 [ -x "$APPDIR/AppRun" ] || die 'extracted AppRun is missing or not executable'

@@ -174,6 +174,8 @@ static void *loc_worker_main(void *arg)
 		}
 		if (uselocale(l) == 0)
 			w->bad++;
+		if (uselocale(0) != l)
+			w->bad++;
 		if (!isdigit_l('7', uselocale(0)))
 			w->bad++;
 		d = duplocale(l);
@@ -183,10 +185,24 @@ static void *loc_worker_main(void *arg)
 			freelocale(d);
 		if (uselocale(LC_GLOBAL_LOCALE) == 0)
 			w->bad++;
+		/* Consume l as a newlocale base: on success the old handle
+		 * is gone and the new one owns the locale. */
+		{
+			locale_t n = newlocale(LC_CTYPE_MASK, "C", l);
+
+			if (!n)
+				freelocale(l); /* base survives a failed call */
+			else
+				l = n;
+		}
 		freelocale(l);
 		if (uselocale(shared_a) == 0)
 			w->bad++;
+		else if (uselocale(0) != shared_a)
+			w->bad++;
 		if (uselocale(shared_b) == 0)
+			w->bad++;
+		else if (uselocale(0) != shared_b)
 			w->bad++;
 		if (uselocale(0) == 0)
 			w->bad++;
@@ -194,6 +210,43 @@ static void *loc_worker_main(void *arg)
 			w->bad++;
 	}
 	return NULL;
+}
+
+static void test_handle_identity(void)
+{
+	locale_t a = newlocale(LC_CTYPE_MASK, "C", (locale_t)0);
+	locale_t b = newlocale(LC_CTYPE_MASK, "C", (locale_t)0);
+	locale_t c;
+
+	CHECK(a != 0);
+	CHECK(b != 0);
+	if (!a || !b) {
+		freelocale(a);
+		freelocale(b);
+		return;
+	}
+	/* newlocale("C") returns the same static musl object every time,
+	 * so a reverse lookup by that object could hand out B instead. */
+	CHECK(uselocale(a) == LC_GLOBAL_LOCALE);
+	CHECK(uselocale(0) == a);
+	CHECK(uselocale(b) == a);
+	CHECK(uselocale(0) == b);
+	CHECK(uselocale(LC_GLOBAL_LOCALE) == b);
+	CHECK(uselocale(0) == LC_GLOBAL_LOCALE);
+	freelocale(b);
+
+	/* newlocale consumes an owning base; the returned handle is now
+	 * the only handle for that locale. */
+	c = newlocale(LC_CTYPE_MASK, "C", a);
+	CHECK(c != 0);
+	if (c) {
+		CHECK(uselocale(c) == LC_GLOBAL_LOCALE);
+		CHECK(uselocale(0) == c);
+		CHECK(uselocale(LC_GLOBAL_LOCALE) == c);
+		freelocale(c);
+	} else {
+		freelocale(a); /* base survives a failed call */
+	}
 }
 
 static void test_fork_locale(void)
@@ -235,9 +288,17 @@ static void test_fork_locale(void)
 				_exit(1);
 			cur = uselocale(prev);
 			/* musl shares one static "C" locale object between
-			 * handles, so CUR need not be SHARED_A itself. */
+			 * handles, but glibc preserves handle identity. */
 			if (!cur || !isdigit_l('7', cur))
 				_exit(2);
+			if (cur != shared_a)
+				_exit(3);
+			if (uselocale(shared_b) == 0)
+				_exit(4);
+			if (uselocale(0) != shared_b)
+				_exit(5);
+			if (!isdigit_l('7', uselocale(0)))
+				_exit(6);
 			_exit(0);
 		}
 		if (pid > 0) {
@@ -325,6 +386,7 @@ int main(void)
 
 	freelocale(loc);
 
+	test_handle_identity();
 	test_fork_locale();
 
 	/* Error paths must fail cleanly, not return a fabricated handle. */

@@ -1524,9 +1524,18 @@ static void print_help_options(FILE *stream, struct hlist *h,
 		prev_group = e->group;
 	}
 
-	if (suppressed_dup_arg)
-		fprintf(stream,
-			"\nMandatory or optional arguments to long options are also mandatory or optional for any corresponding short options.\n");
+	if (suppressed_dup_arg) {
+		/* glibc prints this through its fmtstream, so it is wrapped
+		   at the same 79-column margin as everything else.  */
+		static const char note[] =
+			"Mandatory or optional arguments to long options are "
+			"also mandatory or optional for any corresponding "
+			"short options.";
+
+		fputc('\n', stream);
+		print_wrapped(stream, note, 0, 0, 79);
+		fputc('\n', stream);
+	}
 }
 
 struct lineout {
@@ -1546,6 +1555,13 @@ static void out_token(struct lineout *o, const char *tok)
 		while (o->col < o->indent) {
 			fputc(' ', o->stream);
 			o->col++;
+		}
+		/* The blank separating TOK from the previous text is the
+		   one the line break replaced; glibc's fmtstream swallows
+		   it, so the continuation starts exactly at the indent.  */
+		while (*tok == ' ' || *tok == '\t') {
+			tok++;
+			len--;
 		}
 	}
 	fputs(tok, o->stream);
@@ -1719,16 +1735,19 @@ static void print_args_pattern(FILE *stream, const struct argp *argp,
 					   pattern);
 }
 
-/* Print documentation strings from the argp tree (PRE or POST).  */
+/* Print documentation strings from the argp tree (PRE or POST).  PRE_BLANK
+   asks for a blank line before the first string.  Returns whether anything
+   was printed.  */
 static int print_docs(FILE *stream, const struct argp *argp,
-		      const struct argp_state *state, int post, int first_only,
-		      int anything)
+		      const struct argp_state *state, int post, int pre_blank,
+		      int first_only)
 {
 	const struct argp_child *child;
 	const char *doc;
+	int anything = 0;
 
 	if (!argp)
-		return anything;
+		return 0;
 	doc = argp->doc;
 
 	if (doc) {
@@ -1760,7 +1779,7 @@ static int print_docs(FILE *stream, const struct argp *argp,
 		}
 
 		if (text) {
-			if (anything)
+			if (pre_blank)
 				fputc('\n', stream);
 			if (limit && text == in)
 				fwrite(in, 1, limit, stream);
@@ -1780,7 +1799,7 @@ static int print_docs(FILE *stream, const struct argp *argp,
 		char *text = argp->help_filter(ARGP_KEY_HELP_EXTRA, NULL,
 					      argp_input(argp, state));
 		if (text) {
-			if (anything)
+			if (anything || pre_blank)
 				fputc('\n', stream);
 			fputs(text, stream);
 			fputc('\n', stream);
@@ -1793,8 +1812,9 @@ static int print_docs(FILE *stream, const struct argp *argp,
 		for (child = argp->children; child->argp && !(first_only &&
 							     anything);
 		     child++)
-			anything = print_docs(stream, child->argp, state,
-					      post, first_only, anything);
+			anything |= print_docs(stream, child->argp, state,
+					       post, anything || pre_blank,
+					       first_only);
 	return anything;
 }
 
@@ -1846,7 +1866,7 @@ static void help(const struct argp *argp, const struct argp_state *state,
 	}
 
 	if (flags & ARGP_HELP_PRE_DOC)
-		anything = print_docs(stream, argp, state, 0, 1, anything);
+		anything |= print_docs(stream, argp, state, 0, 0, 1);
 
 	if (flags & ARGP_HELP_SEE) {
 		fprintf(stream,
@@ -1865,7 +1885,7 @@ static void help(const struct argp *argp, const struct argp_state *state,
 	}
 
 	if (flags & ARGP_HELP_POST_DOC)
-		anything = print_docs(stream, argp, state, 1, 0, anything);
+		anything |= print_docs(stream, argp, state, 1, anything, 0);
 
 	if ((flags & ARGP_HELP_BUG_ADDR) && argp_program_bug_address) {
 		if (anything)

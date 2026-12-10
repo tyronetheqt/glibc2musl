@@ -759,6 +759,8 @@ sgetspent_r(const char *string, struct spwd *result_buf, char *buffer,
 {
 	char *sp;
 	int parse_result;
+	int parse_errno;
+	int saved_errno;
 
 	if (result == NULL)
 		return EINVAL;
@@ -776,10 +778,29 @@ sgetspent_r(const char *string, struct spwd *result_buf, char *buffer,
 		sp = (char *)(uintptr_t)string;
 	}
 
+	/* strtoul reports overflow through errno, so start from a clean
+	   slate: a malformed line must not inherit a stale ERANGE.  */
+	saved_errno = errno;
+	errno = 0;
 	parse_result = _nss_files_parse_spent(sp, result_buf, buffer, buflen,
 					      &errno);
-	*result = parse_result > 0 ? result_buf : NULL;
-	return *result == NULL ? errno : 0;
+	parse_errno = errno;
+	if (parse_result > 0 && parse_errno != ERANGE) {
+		*result = result_buf;
+		errno = saved_errno;
+		return 0;
+	}
+
+	*result = NULL;
+	/* An overflowing numeric field (ERANGE from strtoul) makes the line
+	   malformed, as does any parse failure with no error of its own.
+	   Report EINVAL rather than ERANGE: sgetspent() retries on ERANGE
+	   with a larger buffer and would otherwise loop forever.  Genuine
+	   errors such as ENOMEM are preserved.  */
+	if (parse_errno == ERANGE || parse_errno == 0)
+		parse_errno = EINVAL;
+	errno = parse_errno;
+	return parse_errno;
 }
 
 G2M_EXPORT struct spwd *

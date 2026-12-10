@@ -95,15 +95,35 @@ static pthread_mutex_t g2m_locale_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct g2m_locale *g2m_locales;
 
 /*
+ * The handle the calling thread last installed with uselocale(), and the
+ * musl locale it stands for.  A real musl locale can be shared by many
+ * handles (newlocale("C") always returns the same static object), so
+ * looking a handle up by its real pointer can return a wrapper that
+ * another thread owns and is about to free.  Remembering the handle the
+ * thread itself installed preserves glibc's handle identity and keeps
+ * uselocale(0) from handing out another thread's wrapper.  A zero handle
+ * means the thread is on the global locale.
+ */
+static _Thread_local locale_t g2m_thread_handle;
+static _Thread_local locale_t g2m_thread_real;
+
+/*
  * After fork() only the calling thread survives, so a registry lock held
  * by another thread at that moment would stay locked forever in the child.
- * Reset it in the child; the parent's copy is untouched.  List mutations
- * happen under the lock and are single pointer stores, so a child forked in
- * the middle of one still sees a consistent list.
+ * Reset it in the child; the parent's copy is untouched.  The registry is
+ * published with a release store and unlinks are single pointer stores, so
+ * a child forked in the middle of a mutation still sees a consistent list.
  */
+static void g2m_build_ctype(void);
+
 static void g2m_locale_atfork_child(void)
 {
 	g2m_locale_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+	/* The fork may have interrupted g2m_build_ctype(), leaving the
+	 * shared tables half copied in this child.  Rebuild them; the child
+	 * is single-threaded, so no lock is needed. */
+	g2m_ctype_ready = 0;
+	g2m_build_ctype();
 }
 
 __attribute__((constructor))
@@ -247,7 +267,12 @@ static struct g2m_locale *g2m_wrap(locale_t real, int owns_real)
 	}
 
 	w->next = g2m_locales;
-	g2m_locales = w;
+	/* Publish only the fully initialized node.  A fork child copies the
+	 * registry without taking the lock (the atfork child handler resets
+	 * it), so the head must never become visible before w->next: at -O2
+	 * GCC otherwise reorders these two stores and the child can see a
+	 * one-element list that hides every older wrapper. */
+	__atomic_store_n(&g2m_locales, w, __ATOMIC_RELEASE);
 	return w;
 }
 
@@ -275,13 +300,15 @@ static struct g2m_locale *g2m_find_wrapper(locale_t handle)
 	return 0;
 }
 
-/* Called with g2m_locale_lock held. */
-static struct g2m_locale *g2m_find_real(locale_t real)
+/* Called with g2m_locale_lock held.  Only wrappers that borrow REAL: an
+ * owning wrapper may belong to another thread, which is free to release it
+ * while this thread still uses the handle. */
+static struct g2m_locale *g2m_find_borrowed(locale_t real)
 {
 	struct g2m_locale *w;
 
 	for (w = g2m_locales; w; w = w->next)
-		if (w->real == real)
+		if (w->real == real && !w->owns_real)
 			return w;
 	return 0;
 }
@@ -354,9 +381,12 @@ G2M_EXPORT locale_t newlocale(int mask, const char *name, locale_t base)
 		}
 		owns_real_base = 1;
 	} else if (base) {
+		int valid_base;
+
 		pthread_mutex_lock(&g2m_locale_lock);
 		base_w = g2m_find_wrapper(base);
-		if (base_w && base_w->real) {
+		valid_base = base_w && base_w->real;
+		if (valid_base) {
 			if (base_w->owns_real) {
 				/* glibc consumes base; transfer it. */
 				real_base = base_w->real;
@@ -368,7 +398,7 @@ G2M_EXPORT locale_t newlocale(int mask, const char *name, locale_t base)
 			}
 		}
 		pthread_mutex_unlock(&g2m_locale_lock);
-		if (!base_w || !base_w->real) {
+		if (!valid_base) {
 			errno = EINVAL;
 			return 0;
 		}
@@ -492,7 +522,8 @@ G2M_EXPORT locale_t uselocale(locale_t loc)
 {
 	struct g2m_locale *w;
 	locale_t real_new = 0, prev;
-	int valid = 1;
+	locale_t prev_handle = g2m_thread_handle;
+	locale_t prev_real = g2m_thread_real;
 
 	if (loc == LC_GLOBAL_LOCALE) {
 		real_new = LC_GLOBAL_LOCALE;
@@ -501,9 +532,8 @@ G2M_EXPORT locale_t uselocale(locale_t loc)
 		w = g2m_find_wrapper(loc);
 		if (w && w->real)
 			real_new = w->real;
-		valid = w && w->real;
 		pthread_mutex_unlock(&g2m_locale_lock);
-		if (!valid) {
+		if (!real_new) {
 			errno = EINVAL;
 			return 0;
 		}
@@ -513,13 +543,32 @@ G2M_EXPORT locale_t uselocale(locale_t loc)
 	if (!prev)
 		return 0;
 
+	if (loc) {
+		g2m_thread_handle = loc == LC_GLOBAL_LOCALE ? 0 : loc;
+		g2m_thread_real = loc == LC_GLOBAL_LOCALE ?
+				  LC_GLOBAL_LOCALE : real_new;
+	}
+
 	/* glibc represents the global locale with this sentinel; callers
 	 * compare against it, so it is returned unchanged. */
 	if (prev == LC_GLOBAL_LOCALE)
 		return LC_GLOBAL_LOCALE;
 
+	/* Prefer the handle this thread installed.  It is revalidated in
+	 * the registry because the caller may already have freed it (which
+	 * glibc also treats as using a locale that is no longer valid). */
+	if (prev_handle && prev_real == prev) {
+		pthread_mutex_lock(&g2m_locale_lock);
+		w = g2m_find_wrapper(prev_handle);
+		if (w && w->real == prev) {
+			pthread_mutex_unlock(&g2m_locale_lock);
+			return prev_handle;
+		}
+		pthread_mutex_unlock(&g2m_locale_lock);
+	}
+
 	pthread_mutex_lock(&g2m_locale_lock);
-	w = g2m_find_real(prev);
+	w = g2m_find_borrowed(prev);
 	if (!w)
 		w = g2m_wrap(prev, 0); /* created on demand; borrows prev */
 	pthread_mutex_unlock(&g2m_locale_lock);
@@ -529,6 +578,12 @@ G2M_EXPORT locale_t uselocale(locale_t loc)
 		g2m_real_uselocale(prev);
 		errno = ENOMEM;
 		return 0;
+	}
+	if (!loc) {
+		/* The thread-local record was stale; cache the proxy so the
+		 * next query does not have to search or allocate again. */
+		g2m_thread_handle = g2m_handle(w);
+		g2m_thread_real = prev;
 	}
 	return g2m_handle(w);
 }

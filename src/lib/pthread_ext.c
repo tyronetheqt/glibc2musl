@@ -171,42 +171,37 @@ G2M_EXPORT int pthread_attr_setsigmask_np(pthread_attr_t *attr,
  */
 
 /*
- * glibc's kind names are aliases of the type names (same function, same
- * values).  The pthread object layer accepts glibc's ADAPTIVE_NP for
- * glibc-classified callers: it maps the kind to normal locking semantics
- * (spinning is only a performance hint) while keeping the value so that
- * gettype/getkind round-trip it.  Values outside glibc's 0..3 range are
- * still rejected with EINVAL.
+ * The deprecated *_np names are aliases in glibc: same function, same
+ * values.  Implement them as direct jumps, not C wrappers.
+ *
+ * The interposed entry points classify their caller from the immediate
+ * return address.  A wrapper puts a shim frame in between, and unless the
+ * compiler tail-calls it -- which it does at -O2 but not at -O0, and not
+ * with sanitizer instrumentation -- the entry point sees a return address
+ * inside the shim and treats a glibc caller as musl.  A jump has no frame,
+ * so the entry point always classifies the original caller.  The aliases
+ * have identical prototypes, so the argument registers pass through
+ * unchanged.
  */
-G2M_EXPORT int pthread_mutexattr_setkind_np(pthread_mutexattr_t *attr,
-					   int kind)
-{
-	return pthread_mutexattr_settype(attr, kind);
-}
+#define G2M_PTHREAD_ALIAS(alias, target)				\
+	__asm__(".pushsection .text\n"				\
+		".globl " #alias "\n"				\
+		".type " #alias ", @function\n"			\
+		#alias ":\n"					\
+		"jmp " #target "@PLT\n"				\
+		".size " #alias ", .-" #alias "\n"		\
+		".popsection\n")
 
-G2M_EXPORT int pthread_mutexattr_getkind_np(
-	const pthread_mutexattr_t *attr, int *kind)
-{
-	return pthread_mutexattr_gettype(attr, kind);
-}
-
-/* Deprecated names of functions musl already implements. */
-G2M_EXPORT int pthread_mutex_consistent_np(pthread_mutex_t *mutex)
-{
-	return pthread_mutex_consistent(mutex);
-}
-
-G2M_EXPORT int pthread_mutexattr_getrobust_np(
-	const pthread_mutexattr_t *attr, int *robust)
-{
-	return pthread_mutexattr_getrobust(attr, robust);
-}
-
-G2M_EXPORT int pthread_mutexattr_setrobust_np(pthread_mutexattr_t *attr,
-					     int robust)
-{
-	return pthread_mutexattr_setrobust(attr, robust);
-}
+G2M_PTHREAD_ALIAS(pthread_mutexattr_setkind_np,
+		  pthread_mutexattr_settype);
+G2M_PTHREAD_ALIAS(pthread_mutexattr_getkind_np,
+		  pthread_mutexattr_gettype);
+G2M_PTHREAD_ALIAS(pthread_mutex_consistent_np,
+		  pthread_mutex_consistent);
+G2M_PTHREAD_ALIAS(pthread_mutexattr_getrobust_np,
+		  pthread_mutexattr_getrobust);
+G2M_PTHREAD_ALIAS(pthread_mutexattr_setrobust_np,
+		  pthread_mutexattr_setrobust);
 
 /* glibc's compatibility symbol is literally a call to sched_yield(). */
 G2M_EXPORT int pthread_yield(void)

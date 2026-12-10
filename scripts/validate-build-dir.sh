@@ -56,3 +56,14 @@ for dir in "$build" "$build/usr/lib/x86_64-linux-gnu" "$build/lib/x86_64-linux-g
 		reject "it looks like an existing glibc runtime"
 	fi
 done
+
+# The same applies when BUILD is nested inside a runtime (possibly through a
+# symlinked parent): clean would delete files from the runtime.
+ancestor=$(dirname -- "$build")
+while :; do
+	if [ -f "$ancestor/libc.so.6" ]; then
+		reject "it is inside an existing glibc runtime ($ancestor)"
+	fi
+	[ "$ancestor" = / ] && break
+	ancestor=$(dirname -- "$ancestor")
+done

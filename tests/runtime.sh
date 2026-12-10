@@ -139,12 +139,83 @@ echo 'PASS runtime: /dev/null opens for reading and writing'
 launch env G2M_RUNTIME="$runtime" "$runner" "$work/main" "$work/plugin.so" "two words"
 echo 'PASS runtime: glibc plugin, versioned symbol, argv and child exec'
 
+# Program paths are data: spaces, globs, newlines and a leading dash must
+# reach Bubblewrap intact.
+for name in 'name with spaces' 'name*glob' "name
+with newline"; do
+	cp "$work/main" "$work/$name"
+	launch "$runner" --runtime "$runtime" "$work/$name" \
+		"$work/plugin.so" "two words" >/dev/null
+done
+printf '#!/bin/sh\nprintf "leading dash ran\\n"\n' >"$work/-leading-dash"
+chmod 0755 "$work/-leading-dash"
+(
+	cd "$work"
+	PATH="$work:$PATH" launch "$runner" --runtime "$runtime" -- -leading-dash
+) >"$work/leading-dash.log"
+grep -q 'leading dash ran' "$work/leading-dash.log"
+echo 'PASS runtime: program names with spaces, globs, newlines and a leading dash'
+
+# --bind is read-only, and a missing destination is created in an overlay,
+# never on the host filesystem.
+mkdir -p "$work/bind-src"
+printf 'bound payload\n' >"$work/bind-src/file"
+bind_out=$(launch "$runner" --runtime "$runtime" \
+	--bind "$work/bind-src:/opt/g2m-bind" /bin/sh -c 'cat /opt/g2m-bind/file')
+[ "$bind_out" = 'bound payload' ] || fail '--bind did not mount the source'
+launch "$runner" --runtime "$runtime" \
+	--bind "$work/bind-src:$work/host-side/sub" /bin/true
+[ ! -e "$work/host-side" ] || fail '--bind created its destination on the host'
+echo 'PASS runtime: --bind mount and overlay destination'
+
+expect_failure() { # DESCRIPTION COMMAND...
+	desc=$1
+	shift
+	if "$@" >"$work/expected.out" 2>"$work/expected.err"; then
+		fail "$desc unexpectedly succeeded"
+	fi
+}
+
+expect_failure '--bind with a newline' \
+	launch "$runner" --bind "a
+b" --runtime "$runtime" true
+expect_failure '--bind with a relative destination' \
+	launch "$runner" --bind 'src:relative' --runtime "$runtime" true
+expect_failure '--lib-path without --shim' \
+	launch "$runner" --lib-path /tmp --runtime "$runtime" true
+expect_failure '--native without --shim' \
+	launch "$runner" --native --runtime "$runtime" true
+expect_failure '--check without --shim' \
+	launch "$runner" --check --runtime "$runtime" true
+expect_failure '--check-strict without --check' \
+	launch "$runner" --check-strict true
+expect_failure 'an unknown option' \
+	launch "$runner" --no-such-option true
+expect_failure '--runtime without a value' launch "$runner" --runtime
+expect_failure 'a runtime that is a file' \
+	launch "$runner" --runtime "$work/plugin.so" true
+echo 'PASS runtime: option and argument validation'
+
 # Test runtime discovery outside the source checkout, as for an installed script.
 mkdir -p "$work/bin" "$work/data/glibc2musl"
 install -m 0755 "$runner" "$work/bin/glibc2musl-run"
 ln -s "$(realpath -e -- "$runtime")" "$work/data/glibc2musl/runtime"
 launch env G2M_RUNTIME= XDG_DATA_HOME="$work/data" "$work/bin/glibc2musl-run" true
 echo 'PASS runtime: per-user runtime discovery and PATH command'
+
+# --setup dispatches to the sibling setup script, which validates its
+# destination before it touches APT.
+case $(launch "$runner" --setup --version) in
+	'glibc2musl-setup '*) ;;
+	*) fail '--setup did not dispatch to glibc2musl-setup' ;;
+esac
+mkdir -p "$work/setup-runtime"
+expect_failure 'setup with an existing runtime' \
+	launch "$runner" --setup --runtime "$work/setup-runtime"
+[ -d "$work/setup-runtime" ] || fail 'setup removed an existing runtime'
+expect_failure 'setup with an option-like runtime' \
+	launch "$runner" --setup --runtime -x
+echo 'PASS runtime: --setup dispatch and destination validation'
 
 if [ -n "$classic" ]; then
 	if [ ! -e "$runtime/libz.so.1" ]; then
@@ -169,6 +240,30 @@ if [ -n "$classic" ]; then
 		grep -q 'args=bare filename' "$work/local-appimage.log"
 		grep -q 'args=explicit mode' "$work/local-appimage.log"
 		echo 'PASS runtime: bare AppImage filename in automatic and explicit modes'
+
+		# The embedded runtime must extract the AppImage it was given,
+		# not a TARGET_APPIMAGE from the caller's environment.
+		launch env TARGET_APPIMAGE="$work/not-an-appimage" \
+			"$runner" --runtime "$runtime" --appimage "$classic" \
+			"target guard" >"$work/target-guard.log"
+		grep -q 'args=target guard' "$work/target-guard.log"
+		echo 'PASS runtime: TARGET_APPIMAGE does not redirect extraction'
+
+		# Hostile TMPDIR values (space, leading dash) must not break
+		# extraction or cleanup.
+		mkdir -p "$work/tmp dir" "$work/-tmp"
+		launch env TMPDIR="$work/tmp dir" \
+			"$runner" --runtime "$runtime" --appimage "$classic" \
+			"tmp space" >"$work/tmp-space.log"
+		grep -q 'args=tmp space' "$work/tmp-space.log"
+		(
+			cd "$work"
+			launch env TMPDIR=-tmp \
+				"$runner" --runtime "$runtime" --appimage "$classic" \
+				"tmp dash"
+		) >"$work/tmp-dash.log"
+		grep -q 'args=tmp dash' "$work/tmp-dash.log"
+		echo 'PASS runtime: hostile TMPDIR values'
 	fi
 fi
 

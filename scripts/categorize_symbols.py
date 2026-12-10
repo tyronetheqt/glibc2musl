@@ -65,13 +65,37 @@ def categorize(name: str) -> str:
     return "misc"
 
 
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text()
+    except OSError as exc:
+        raise SystemExit(f"categorize_symbols: cannot read {path}: {exc}") from exc
+
+
+def read_tsv(path: Path, fields: int) -> list[tuple[int, list[str]]]:
+    rows = []
+    for lineno, line in enumerate(read_text(path).splitlines(), 1):
+        if not line.strip():
+            continue
+        row = line.split("\t")
+        if len(row) != fields:
+            raise SystemExit(
+                f"categorize_symbols: {path}:{lineno}: expected {fields} "
+                f"tab-separated fields, got {len(row)}")
+        rows.append((lineno, row))
+    return rows
+
+
 def load_counts() -> dict[str, tuple[int, str]]:
     counts: dict[str, tuple[int, str]] = {}
     path = SYM / "corpus-counts.tsv"
     if path.exists():
-        for line in path.read_text().splitlines():
-            base, n, ver = line.split("\t")
-            counts[base] = (int(n), ver)
+        for lineno, (base, n, ver) in read_tsv(path, 3):
+            try:
+                counts[base] = (int(n), ver)
+            except ValueError:
+                raise SystemExit(
+                    f"categorize_symbols: {path}:{lineno}: invalid count {n!r}") from None
     return counts
 
 
@@ -79,16 +103,19 @@ def main() -> None:
     counts = load_counts()
     rows = []
     for source, fname in (("libc", "gap-libc.txt"), ("ld", "gap-ld.txt")):
-        for name in (SYM / fname).read_text().split():
+        for name in read_text(SYM / fname).split():
             n, ver = counts.get(name, (0, ""))
             rows.append((categorize(name), name, source, n, ver))
     rows.sort(key=lambda r: (r[0], -r[3], r[1]))
 
     out = SYM / "gap-categories.tsv"
-    with out.open("w") as fh:
-        fh.write("category\tsymbol\tsource\tcorpus_binaries\tversioned_ref\n")
-        for r in rows:
-            fh.write("\t".join(map(str, r)) + "\n")
+    try:
+        with out.open("w") as fh:
+            fh.write("category\tsymbol\tsource\tcorpus_binaries\tversioned_ref\n")
+            for r in rows:
+                fh.write("\t".join(map(str, r)) + "\n")
+    except OSError as exc:
+        raise SystemExit(f"categorize_symbols: cannot write {out}: {exc}") from exc
 
     cats: dict[str, list] = {}
     for r in rows:

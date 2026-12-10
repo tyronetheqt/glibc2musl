@@ -16,7 +16,7 @@
 # removed on exit.
 #
 # POSIX sh.
-set -u
+set -eu
 
 prog=${0##*/}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -105,6 +105,12 @@ done
 case $top in
 	''|*[!0-9]*) die "--top needs a non-negative integer: $top" ;;
 esac
+# Strip leading zeros, then keep test(1) arithmetic inside the signed range.
+while [ "${top#0}" != "$top" ]; do
+	top=${top#0}
+done
+[ -n "$top" ] || top=0
+[ "${#top}" -le 18 ] || die "--top is too large: $top"
 case $timeout_secs in
 	''|-*|.|*[!0-9.]*|*.*.*)
 		die "--timeout needs a number of seconds: $timeout_secs" ;;
@@ -112,6 +118,11 @@ esac
 [ -n "$corpus" ] || die "empty corpus path"
 [ -d "$corpus" ] || die "corpus directory not found: $corpus"
 [ -r "$corpus" ] || die "corpus directory is not readable: $corpus"
+# Prefix a relative path so cd cannot mistake a leading "-" for an option.
+case $corpus in
+	/*) ;;
+	*) corpus=./$corpus ;;
+esac
 corpus=$(cd "$corpus" && pwd) || die "cannot resolve corpus path: $corpus"
 [ -f "$loader" ] && [ -x "$loader" ] ||
 	die "loader not found or not executable: $loader (run make)"
@@ -126,7 +137,13 @@ export G2M_LIBDIR
 LD_PRELOAD=
 export LD_PRELOAD
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/g2m-gap-scan.XXXXXX") ||
+tmpdir=${TMPDIR:-/tmp}
+# mktemp would parse a relative TMPDIR such as "-x" as options.
+case $tmpdir in
+	/*) ;;
+	*) tmpdir=$PWD/$tmpdir ;;
+esac
+tmp=$(mktemp -d "$tmpdir/g2m-gap-scan.XXXXXX") ||
 	die "cannot create a temporary directory"
 cleanup() { rm -rf -- "$tmp"; }
 trap cleanup 0
@@ -170,14 +187,9 @@ excluded_by_prefix() {
 # The first 20 header bytes are: magic, class, data, then e_type..e_phoff,
 # with e_machine (EM_X86_64 = 62 = 3e 00) at offset 18.
 is_x86_64_elf() {
-	hdr=
-	set -- $(od -An -tx1 -N20 <"$1" 2>/dev/null)
-	[ "$#" -ge 20 ] || return 1
-	for byte in "$@"; do
-		hdr=$hdr$byte
-	done
+	hdr=$(od -An -tx1 -N20 <"$1" 2>/dev/null | tr -d '[:space:]')
 	case $hdr in
-		7f454c460201????????????????????????3e00*) return 0 ;;
+		7f454c460201????????????????????????3e00) return 0 ;;
 	esac
 	return 1
 }

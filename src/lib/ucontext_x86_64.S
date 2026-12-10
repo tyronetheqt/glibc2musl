@@ -94,6 +94,18 @@
 	fldenv	(%rcx)
 	ldmxcsr	UC_FP_MXCSR(%rcx)
 1:
+	/* From here on the registers belong to the resumed context, so tell
+	 * the unwinder to recover them from the context block itself: the
+	 * CFA is \base and each saved register sits at its greg offset. */
+	.cfi_def_cfa \base, 0
+	.cfi_offset %rbx, GREG(G_RBX)
+	.cfi_offset %rbp, GREG(G_RBP)
+	.cfi_offset %r12, GREG(G_R12)
+	.cfi_offset %r13, GREG(G_R13)
+	.cfi_offset %r14, GREG(G_R14)
+	.cfi_offset %r15, GREG(G_R15)
+	.cfi_offset %rsp, GREG(G_RSP)
+	.cfi_offset %rip, GREG(G_RIP)
 	movq	GREG(G_RIP)(\base), %r10
 	movq	GREG(G_RSP)(\base), %rsp
 	/* Leave the return address on the stack exactly as getcontext
@@ -283,7 +295,10 @@ swapcontext:
 __g2m_start_context:
 	.cfi_startproc
 	movq	%rbx, %rsp
-	.cfi_def_cfa %rbx, 0
+	/* The trampoline is reached through func's ret, so there is no caller
+	 * frame to recover: stop the unwinder here rather than claiming a CFA
+	 * that would only be right for a particular argument count. */
+	.cfi_undefined %rip
 	movq	(%rsp), %rdi
 	testq	%rdi, %rdi
 	jz	1f

@@ -891,6 +891,30 @@ static int g2m_glibc_mutex_kind(const pthread_mutex_t *m, int *kind,
 	return 0;
 }
 
+/*
+ * A plain normal non-robust mutex needs no interpretation: glibc and musl
+ * agree on its all-zero initializer and on the lock/unlock semantics, and a
+ * live one can never have a shadow (see g2m_slot_for).  Read only the glibc
+ * kind word and forward, without classifying the caller or probing the
+ * registry.  G2M_DEBUG logging is preserved by taking the slow path until
+ * the debug state is known to be off.
+ */
+static inline int g2m_mutex_plain(const pthread_mutex_t *m)
+{
+	int kind;
+
+	memcpy(&kind, (const char *)m + offsetof(struct g2m_glibc_mutex, kind),
+	       sizeof kind);
+	return (kind & (G2M_GLIBC_KIND_MASK | G2M_GLIBC_ROBUST | G2M_GLIBC_PI
+			| G2M_GLIBC_PP | G2M_GLIBC_PSHARED)) == 0;
+}
+
+static inline int g2m_mutex_fast(const pthread_mutex_t *m)
+{
+	return g2m_mutex_plain(m)
+		&& __atomic_load_n(&g2m_debug_state, __ATOMIC_RELAXED) == 1;
+}
+
 /* Is the object still in its initializer state, in either layout?  A lock
  * taken by musl lives at offset 4/8, a glibc one at 0/8. */
 static int g2m_mutex_adoptable(const pthread_mutex_t *m)
@@ -1375,12 +1399,16 @@ static int g2m_mutex_lock_impl(pthread_mutex_t *m, int caller_glibc,
 
 G2M_EXPORT int pthread_mutex_lock(pthread_mutex_t *m)
 {
+	if (g2m_mutex_fast(m))
+		return g2m_real()->mutex_lock(m);
 	return g2m_mutex_lock_impl(m, G2M_CALLER_IS_GLIBC(),
 				  (uintptr_t)__builtin_return_address(0));
 }
 
 G2M_EXPORT int __pthread_mutex_lock(pthread_mutex_t *m)
 {
+	if (g2m_mutex_fast(m))
+		return g2m_real()->mutex_lock(m);
 	return g2m_mutex_lock_impl(m, G2M_CALLER_IS_GLIBC(),
 				  (uintptr_t)__builtin_return_address(0));
 }
@@ -1407,11 +1435,15 @@ static int g2m_mutex_trylock_impl(pthread_mutex_t *m, int caller_glibc)
 
 G2M_EXPORT int pthread_mutex_trylock(pthread_mutex_t *m)
 {
+	if (g2m_mutex_fast(m))
+		return g2m_real()->mutex_trylock(m);
 	return g2m_mutex_trylock_impl(m, G2M_CALLER_IS_GLIBC());
 }
 
 G2M_EXPORT int __pthread_mutex_trylock(pthread_mutex_t *m)
 {
+	if (g2m_mutex_fast(m))
+		return g2m_real()->mutex_trylock(m);
 	return g2m_mutex_trylock_impl(m, G2M_CALLER_IS_GLIBC());
 }
 
@@ -1440,6 +1472,8 @@ static int g2m_mutex_timedlock_impl(pthread_mutex_t *m,
 G2M_EXPORT int pthread_mutex_timedlock(pthread_mutex_t *m,
 				       const struct timespec *abstime)
 {
+	if (g2m_mutex_fast(m))
+		return g2m_real()->mutex_timedlock(m, abstime);
 	return g2m_mutex_timedlock_impl(m, abstime, G2M_CALLER_IS_GLIBC());
 }
 
@@ -1465,11 +1499,15 @@ static int g2m_mutex_unlock_impl(pthread_mutex_t *m, int caller_glibc)
 
 G2M_EXPORT int pthread_mutex_unlock(pthread_mutex_t *m)
 {
+	if (g2m_mutex_fast(m))
+		return g2m_real()->mutex_unlock(m);
 	return g2m_mutex_unlock_impl(m, G2M_CALLER_IS_GLIBC());
 }
 
 G2M_EXPORT int __pthread_mutex_unlock(pthread_mutex_t *m)
 {
+	if (g2m_mutex_fast(m))
+		return g2m_real()->mutex_unlock(m);
 	return g2m_mutex_unlock_impl(m, G2M_CALLER_IS_GLIBC());
 }
 
