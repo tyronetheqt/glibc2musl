@@ -418,10 +418,10 @@ static int scan_next(struct parser *p)
 	p->long_option = 0;
 
 	/*
-	 * OPTIND 0 is the "getopt not initialized" sentinel, but with
-	 * ARGP_PARSE_ARGV0 the scan starts at argv[0] and OPTIND legitimately
-	 * stays 0 until a short-option cluster has been consumed.  Only
-	 * reinitialize when no cluster is in progress.
+	 * OPTIND 0 is the "getopt not initialized" sentinel (start_optind
+	 * itself is 0 only for an empty vector).  Reinitialize unless a
+	 * short-option cluster is in progress: OPTIND only moves on once
+	 * the whole cluster has been consumed.
 	 */
 	if (p->optind == 0 && p->nextchar == NULL) {
 		p->optind = p->start_optind;
@@ -493,7 +493,10 @@ static int scan_long(struct parser *p)
 {
 	char **argv = p->state.argv;
 	const char *prefix = argv[p->optind][1] == '-' ? "--" : "-";
-	const char *prog = argv[0] ? argv[0] : "";
+	/* With ARGP_PARSE_ARGV0+ARGP_NO_ERRS the vector is shifted back one
+	   slot (see parser_init), so argv[0] must not be read; it is only
+	   used in the diagnostics below, which OPTERR disables.  */
+	const char *prog = p->opterr && argv[0] ? argv[0] : "";
 	char *nameend;
 	size_t namelen, i;
 	struct long_opt *found = NULL;
@@ -816,14 +819,6 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 	p->state.name = argv && argv[0] ? G2M_STR_MUTABLE(base_name(argv[0]))
 				       : G2M_STR_MUTABLE(short_program_name());
 
-	p->start_optind = 1;
-	if ((flags & (ARGP_PARSE_ARGV0 | ARGP_NO_ERRS)) ==
-	    (ARGP_PARSE_ARGV0 | ARGP_NO_ERRS))
-		p->start_optind = 0;
-	/* argc == 0 has no argv[0] to skip; never start past the vector.  */
-	if (p->start_optind > argc)
-		p->start_optind = argc;
-
 	if (flags & ARGP_IN_ORDER)
 		p->ordering = ORDER_RETURN;
 	else if (flags & ARGP_NO_ARGS)
@@ -849,6 +844,23 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 	}
 	if (err == ARGP_ERR_UNKNOWN)
 		err = 0;
+
+	/*
+	 * getopt always skips ARGV[0].  With ARGP_PARSE_ARGV0 (and no error
+	 * messages) glibc shifts the vector back one slot so argv[0] is
+	 * parsed as an ordinary argument as well; state->argc grows with it
+	 * and state->next keeps glibc's numbering.  Do the same.
+	 */
+	if ((flags & (ARGP_PARSE_ARGV0 | ARGP_NO_ERRS)) ==
+	    (ARGP_PARSE_ARGV0 | ARGP_NO_ERRS) && argv) {
+		p->state.argv--;
+		p->state.argc++;
+	}
+
+	p->start_optind = 1;
+	/* argc == 0 has no argv[0] to skip; never start past the vector.  */
+	if (p->start_optind > p->state.argc)
+		p->start_optind = p->state.argc;
 
 	if (err)
 		parser_free(p);

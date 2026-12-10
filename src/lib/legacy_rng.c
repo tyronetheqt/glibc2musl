@@ -535,9 +535,20 @@ G2M_EXPORT int printf_size (FILE *fp, const struct g2m_printf_info *info,
 		/* glibc uses the raw precision here, not the defaulted one.  */
 		int width = info->prec > info->width ? info->prec : info->width;
 
-		if (is_neg || info->showsign || info->space)
-			--width;
-		width -= 3;
+		/*
+		 * Do the arithmetic without signed overflow.  glibc's int
+		 * arithmetic wraps for INT_MIN, turning a negative width
+		 * into a huge positive pad count; treating any width that
+		 * is not positive as "no padding" matches printf's
+		 * handling of negative field widths and keeps every
+		 * representable width byte-identical.
+		 */
+		if (width > 0) {
+			if (is_neg || info->showsign || info->space)
+				--width;
+			width = width > 3 ? width - 3 : 0;
+		} else
+			width = 0;
 
 		if (!info->left && width > 0) {
 			int r = g2m_size_pad (fp, wide, ' ', width);
@@ -617,9 +628,10 @@ G2M_EXPORT int printf_size (FILE *fp, const struct g2m_printf_info *info,
 			width = 0;
 			pad_after = info->width;
 		} else {
-			width = info->width - 1;
-			if (width < 0)
-				width = 0;
+			/* Same INT_MIN concern as above: INT_MIN - 1 would
+			   overflow.  A non-positive width means no printf
+			   field width.  */
+			width = info->width > 0 ? info->width - 1 : 0;
 		}
 
 		need = use_ldbl

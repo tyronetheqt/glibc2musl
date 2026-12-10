@@ -63,8 +63,6 @@
  *   - GLOB_TILDE/GLOB_TILDE_CHECK are forwarded to musl, which expands
  *     both like glibc's GLOB_TILDE_CHECK: an unknown user is an error even
  *     for plain GLOB_TILDE (glibc leaves the pattern literal there).
- *   - GLOB_MAGCHAR in gl_flags is set when any expanded pattern contains
- *     metacharacters (glibc sets it when it actually scans a directory).
  *   - Sorting is musl's strcmp order per forwarded pattern; glibc sorts
  *     each appended region with strcoll.  Brace alternatives therefore
  *     remain grouped in expansion order, as they do in glibc.
@@ -430,6 +428,92 @@ static int g2m_is_dir(const char *path)
 }
 
 /*
+ * Did DIRNAME match at least one directory?  Only needed for the
+ * GLOB_NOCHECK fallback: glibc's __glob() sets GLOB_MAGCHAR after
+ * recursively globbing a metacharacter directory part, but only if that
+ * recursion found something.  It drops GLOB_BRACE/GLOB_TILDE there and
+ * keeps only directories.
+ */
+static int g2m_dirname_matches(const char *dirname, int flags)
+{
+	glob_t g;
+	size_t i;
+	int matched = 0;
+	int save_errno = errno;
+
+	memset(&g, 0, sizeof(g));
+	if (g2m_musl_glob(dirname,
+			 (flags & (GLOB_ERR | GLOB_NOESCAPE)) | GLOB_NOSORT,
+			 NULL, &g) == 0) {
+		for (i = 0; i < g.gl_pathc; i++)
+			if (g2m_is_dir(g.gl_pathv[g.gl_offs + i])) {
+				matched = 1;
+				break;
+			}
+	}
+	g2m_musl_globfree(&g);
+	errno = save_errno;
+	return matched;
+}
+
+/*
+ * The GLOB_MAGCHAR bit glibc's glob() would leave in gl_flags for
+ * PATTERN.  FOUND says whether the forwarded call returned any names.
+ *
+ * glibc does not set it merely because the pattern has metacharacters.
+ * glob_in_dir() sets it when it opens a directory to scan the last path
+ * component, and __glob() adds it for the GLOB_NOCHECK fallback after a
+ * metacharacter directory part was globbed.  So a star directory followed
+ * by "/x" leaves it clear (the literal "x" exists, nothing is scanned for
+ * it), while a magic last component sets it.
+ */
+static int g2m_glibc_mag(const char *pattern, int flags, int found)
+{
+	int quote = !(flags & GLOB_NOESCAPE);
+	const char *slash = strrchr(pattern, '/');
+	const char *file = slash ? slash + 1 : pattern;
+	char *dirname = NULL;
+	int dmeta, fmeta, mag = 0;
+
+	if (!*pattern)
+		return 0;
+
+	if (!slash) {
+		/* A bare "~" with tilde expansion is a directory name. */
+		if ((flags & (GLOB_TILDE | GLOB_TILDE_CHECK))
+		    && pattern[0] == '~')
+			return 0;
+	} else if (slash != pattern) {
+		size_t len = (size_t)(slash - pattern);
+
+		dirname = malloc(len + 1);
+		if (!dirname)
+			return 0;
+		memcpy(dirname, pattern, len);
+		dirname[len] = '\0';
+	}
+
+	fmeta = g2m_pattern_type(file, quote) != G2M_PAT_NONE;
+	dmeta = dirname && (g2m_pattern_type(dirname, quote)
+			    & (G2M_PAT_SPECIAL | G2M_PAT_BRACKET));
+
+	if (!dmeta) {
+		const char *dir = dirname ? dirname : (slash ? "/" : ".");
+
+		mag = fmeta && g2m_is_dir(dir)
+			&& (found || (flags & GLOB_NOCHECK));
+	} else if (found) {
+		mag = fmeta;
+	} else if (flags & GLOB_NOCHECK) {
+		mag = g2m_dirname_matches(dirname, flags);
+	}
+	/* else: GLOB_NOMATCH; glibc never assigned gl_flags. */
+
+	free(dirname);
+	return mag;
+}
+
+/*
  * Run one pattern through musl's glob and move its matches into MATCHES.
  * Returns 0, GLOB_NOMATCH, or a glob error.  The private musl glob_t is
  * always released with musl's own globfree.
@@ -534,11 +618,17 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 	}
 
 	for (i = 0; i < patterns.n; i++) {
+		size_t before = matches.n;
+
 		rc = g2m_forward(patterns.v[i], flags, errfunc, &matches);
 		if (rc == GLOB_NOMATCH)
 			continue;
 		if (rc)
 			goto fail;
+		/* Each successful brace alternative overwrites gl_flags,
+		   as in glibc's recursive calls. */
+		magic = g2m_glibc_mag(patterns.v[i], flags,
+				      matches.n > before);
 	}
 
 	/*
@@ -546,9 +636,14 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 	 * produced nothing, so a file literally named "{a,b}" can match.
 	 */
 	if (had_brace && matches.n == 0) {
+		size_t before = matches.n;
+
 		rc = g2m_forward(pattern, flags, errfunc, &matches);
 		if (rc && rc != GLOB_NOMATCH)
 			goto fail;
+		if (rc == 0)
+			magic = g2m_glibc_mag(pattern, flags,
+					      matches.n > before);
 	}
 
 	if (matches.n == 0) {
@@ -576,13 +671,9 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 			rc = GLOB_NOSPACE;
 			goto fail;
 		}
+		/* The NOCHECK fallback assigns gl_flags itself. */
+		magic = g2m_glibc_mag(pattern, flags, 0);
 	}
-
-	for (i = 0; i < patterns.n; i++)
-		if (g2m_pattern_type(patterns.v[i],
-				     !(flags & GLOB_NOESCAPE))
-		    != G2M_PAT_NONE)
-			magic = 1;
 
 	if (offs > SIZE_MAX - old_pathc
 	    || offs + old_pathc > SIZE_MAX - matches.n

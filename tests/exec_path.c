@@ -341,6 +341,16 @@ int main(void)
 	n = readlink("/proc/self/exe", buf, 0);
 	CHECK(n <= 0);
 
+	/*
+	 * The hook reads G2M_EXEC_PATH with secure_getenv.  In this ordinary
+	 * process (not AT_SECURE) that must still see the environment, so
+	 * the redirect above keeps working exactly as before.  A secure
+	 * process, where secure_getenv returns NULL, cannot be created
+	 * without privileges.
+	 */
+	CHECK(getenv("G2M_EXEC_PATH") != NULL);
+	CHECK(secure_getenv("G2M_EXEC_PATH") == getenv("G2M_EXEC_PATH"));
+
 	/* Unrelated paths are forwarded unchanged. */
 	CHECK(mkdtemp(dir) != NULL);
 	snprintf(link, sizeof link, "%s/link", dir);

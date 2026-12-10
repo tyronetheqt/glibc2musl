@@ -72,7 +72,15 @@ static void g2m_init(void)
 	int argc = 0;
 	char **argv;
 
-	__libc_enable_secure = (getuid() != geteuid() || getgid() != getegid());
+	/*
+	 * Match musl's libc.secure rule (see __libc_start_main.c): the
+	 * process is secure when the kernel marked it AT_SECURE (setuid,
+	 * setgid, file capabilities) or the ids disagree.  musl's
+	 * getauxval(AT_SECURE) already folds the id check in, but compare
+	 * them explicitly as well so the answer does not depend on that.
+	 */
+	__libc_enable_secure = getauxval(AT_SECURE) != 0
+		|| getuid() != geteuid() || getgid() != getegid();
 
 	/* Reconstruct argc/argv for the few libraries that read them. */
 	n = 0;

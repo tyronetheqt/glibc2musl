@@ -585,6 +585,8 @@ struct g2m_real_pthread {
 	int (*rwlock_tryrdlock)(pthread_rwlock_t *);
 	int (*rwlock_trywrlock)(pthread_rwlock_t *);
 	int (*rwlock_unlock)(pthread_rwlock_t *);
+	int (*rwlockattr_setpshared)(pthread_rwlockattr_t *, int);
+	int (*rwlockattr_getpshared)(const pthread_rwlockattr_t *, int *);
 	int (*create)(pthread_t *, const pthread_attr_t *,
 		      void *(*)(void *), void *);
 	int (*thread_attr_init)(pthread_attr_t *);
@@ -671,6 +673,10 @@ retry:
 		G2M_RESOLVE(rwlock_tryrdlock, "pthread_rwlock_tryrdlock");
 		G2M_RESOLVE(rwlock_trywrlock, "pthread_rwlock_trywrlock");
 		G2M_RESOLVE(rwlock_unlock, "pthread_rwlock_unlock");
+		G2M_RESOLVE(rwlockattr_setpshared,
+			    "pthread_rwlockattr_setpshared");
+		G2M_RESOLVE(rwlockattr_getpshared,
+			    "pthread_rwlockattr_getpshared");
 		G2M_RESOLVE(create, "pthread_create");
 		G2M_RESOLVE(thread_attr_init, "pthread_attr_init");
 		G2M_RESOLVE(thread_attr_destroy, "pthread_attr_destroy");
@@ -1869,6 +1875,41 @@ struct g2m_glibc_rwlock {
 	int cur_writer;
 };
 
+/*
+ * Process-shared rwlocks cannot be represented by the registry: it is
+ * per-process storage, so two processes would each get their own shadow and
+ * not exclude each other.  For PTHREAD_PROCESS_SHARED the caller's object is
+ * used directly as a musl rwlock instead.  Both ABIs are 56 bytes on x86-64
+ * and musl keeps all of its state in the first three words, so the object is
+ * a valid musl rwlock; musl's shared futexes then work across the mapping.
+ *
+ * A marker in the trailing padding (unused by glibc beyond its 32-byte
+ * __data and by musl beyond word 2) identifies such an object without the
+ * registry.  That is required after fork or in another process: the lock is
+ * no longer all-zero while live, so it cannot be recognized by the adoption
+ * check, and a registry lookup would miss.
+ */
+#define G2M_RW_DIRECT_OFFSET 48
+#define G2M_RW_DIRECT_MAGIC UINT64_C(0x67324d52574c4b31) /* "g2MRWLK1" */
+
+_Static_assert(sizeof(pthread_rwlock_t) >= G2M_RW_DIRECT_OFFSET + 8,
+	       "pthread_rwlock_t is too small for the direct marker");
+
+static int g2m_rwlock_direct(const pthread_rwlock_t *rw)
+{
+	uint64_t magic;
+
+	memcpy(&magic, (const char *)rw + G2M_RW_DIRECT_OFFSET, sizeof magic);
+	return magic == G2M_RW_DIRECT_MAGIC;
+}
+
+static void g2m_rwlock_mark_direct(pthread_rwlock_t *rw, int direct)
+{
+	uint64_t magic = direct ? G2M_RW_DIRECT_MAGIC : 0;
+
+	memcpy((char *)rw + G2M_RW_DIRECT_OFFSET, &magic, sizeof magic);
+}
+
 static size_t g2m_rw_slot_hash(uintptr_t address)
 {
 	return (address >> 4) & (G2M_RWLOCK_SLOTS - 1);
@@ -1975,12 +2016,27 @@ static struct g2m_rwlock_slot *g2m_rw_slot_for(pthread_rwlock_t *rw, int *errp)
 	return slot;
 }
 
+static int g2m_rwlock_init_direct(pthread_rwlock_t *rw)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	pthread_rwlockattr_t ma;
+	int e;
+
+	memset(&ma, 0, sizeof ma);
+	ma.__attr[0] = PTHREAD_PROCESS_SHARED;
+	e = r->rwlock_init(rw, &ma);
+	if (e == 0)
+		g2m_rwlock_mark_direct(rw, 1);
+	return e;
+}
+
 static int g2m_rwlock_init_impl(pthread_rwlock_t *rw,
 			       const pthread_rwlockattr_t *attr,
 			       int caller_glibc)
 {
 	struct g2m_real_pthread *r = g2m_real();
 	struct g2m_rwlock_slot *slot;
+	int pshared = PTHREAD_PROCESS_PRIVATE;
 	int err = 0;
 
 	if (!caller_glibc)
@@ -1988,12 +2044,42 @@ static int g2m_rwlock_init_impl(pthread_rwlock_t *rw,
 	if (attr) {
 		int words[2];
 
+		/* glibc layout: word 0 is lockkind, word 1 is pshared. */
 		memcpy(words, attr, sizeof words);
-		if (words[1] != PTHREAD_PROCESS_PRIVATE)
-			return ENOTSUP;
+		if (words[1] != PTHREAD_PROCESS_PRIVATE
+		    && words[1] != PTHREAD_PROCESS_SHARED)
+			return EINVAL;
 		if (words[0] < PTHREAD_RWLOCK_PREFER_READER_NP
 		    || words[0] > PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP)
 			return EINVAL;
+		pshared = words[1];
+	}
+	if (pshared == PTHREAD_PROCESS_SHARED) {
+		g2m_registry_lock();
+		slot = g2m_rw_slot_find((uintptr_t)rw);
+		if (slot) {
+			if (g2m_rw_shadow_busy(&slot->shadow)) {
+				g2m_registry_unlock();
+				return EBUSY;
+			}
+			r->rwlock_destroy(&slot->shadow);
+			__atomic_store_n(&slot->address, G2M_RWLOCK_TOMBSTONE,
+					 __ATOMIC_RELEASE);
+		}
+		g2m_registry_unlock();
+		if (g2m_rwlock_direct(rw)) {
+			if (g2m_rw_shadow_busy(rw))
+				return EBUSY;
+			r->rwlock_destroy(rw);
+			g2m_rwlock_mark_direct(rw, 0);
+		}
+		return g2m_rwlock_init_direct(rw);
+	}
+	if (g2m_rwlock_direct(rw)) {
+		if (g2m_rw_shadow_busy(rw))
+			return EBUSY;
+		r->rwlock_destroy(rw);
+		g2m_rwlock_mark_direct(rw, 0);
 	}
 	g2m_registry_lock();
 	slot = g2m_rw_slot_find((uintptr_t)rw);
@@ -2021,13 +2107,78 @@ G2M_EXPORT int __pthread_rwlock_init(pthread_rwlock_t *rw,
 	return g2m_rwlock_init_impl(rw, attr, G2M_CALLER_IS_GLIBC());
 }
 
+/*
+ * The public entry point is musl's object model (the caller's object is the
+ * musl rwlock), but a glibc caller hands us a glibc-layout attribute.  Only
+ * the pshared word needs translating; musl ignores the lock kind, just as
+ * the shim's shadow does.  A shared object is marked so __pthread_rwlock_*
+ * calls can keep using the same lock words directly.
+ */
+G2M_EXPORT int pthread_rwlock_init(pthread_rwlock_t *rw,
+				   const pthread_rwlockattr_t *attr)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	pthread_rwlockattr_t ma;
+	int words[2];
+	int e;
+
+	if (!G2M_CALLER_IS_GLIBC() || attr == NULL)
+		return r->rwlock_init(rw, attr);
+	memcpy(words, attr, sizeof words);
+	if (words[1] != PTHREAD_PROCESS_PRIVATE
+	    && words[1] != PTHREAD_PROCESS_SHARED)
+		return EINVAL;
+	memset(&ma, 0, sizeof ma);
+	ma.__attr[0] = (unsigned)words[1];
+	e = r->rwlock_init(rw, &ma);
+	if (e == 0 && words[1] == PTHREAD_PROCESS_SHARED)
+		g2m_rwlock_mark_direct(rw, 1);
+	return e;
+}
+
+/* glibc layout: word 1 is pshared (the kind accessors live in pthread_ext.c). */
+G2M_EXPORT int pthread_rwlockattr_setpshared(pthread_rwlockattr_t *a,
+					     int shared)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v = shared;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->rwlockattr_setpshared(a, shared);
+	if (shared != PTHREAD_PROCESS_PRIVATE && shared != PTHREAD_PROCESS_SHARED)
+		return EINVAL;
+	memcpy((char *)a + sizeof(int), &v, sizeof v);
+	return 0;
+}
+
+G2M_EXPORT int pthread_rwlockattr_getpshared(const pthread_rwlockattr_t *a,
+					     int *shared)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int v;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return r->rwlockattr_getpshared(a, shared);
+	memcpy(&v, (const char *)a + sizeof(int), sizeof v);
+	*shared = v;
+	return 0;
+}
+
 static int g2m_rwlock_destroy_impl(pthread_rwlock_t *rw, int caller_glibc)
 {
 	struct g2m_real_pthread *r = g2m_real();
 	struct g2m_rwlock_slot *slot;
+	int e;
 
 	if (!caller_glibc)
 		return r->rwlock_destroy(rw);
+	if (g2m_rwlock_direct(rw)) {
+		if (g2m_rw_shadow_busy(rw))
+			return EBUSY;
+		e = r->rwlock_destroy(rw);
+		g2m_rwlock_mark_direct(rw, 0);
+		return e;
+	}
 	g2m_registry_lock();
 	slot = g2m_rw_slot_find((uintptr_t)rw);
 	if (!slot) {
@@ -2068,6 +2219,16 @@ static int g2m_rwlock_op_impl(pthread_rwlock_t *rw, int caller_glibc,
 	int err;
 
 	if (!caller_glibc) {
+		switch (op) {
+		case G2M_RW_RDLOCK: return r->rwlock_rdlock(rw);
+		case G2M_RW_WRLOCK: return r->rwlock_wrlock(rw);
+		case G2M_RW_TRYRDLOCK: return r->rwlock_tryrdlock(rw);
+		case G2M_RW_TRYWRLOCK: return r->rwlock_trywrlock(rw);
+		case G2M_RW_UNLOCK: return r->rwlock_unlock(rw);
+		}
+		return EINVAL;
+	}
+	if (g2m_rwlock_direct(rw)) {
 		switch (op) {
 		case G2M_RW_RDLOCK: return r->rwlock_rdlock(rw);
 		case G2M_RW_WRLOCK: return r->rwlock_wrlock(rw);

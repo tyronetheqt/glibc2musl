@@ -27,6 +27,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/ptrace.h>
+#include <sys/user.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -137,6 +139,138 @@ static int run_raw(char *const argv[], int *hang, int *sig)
 		return -1;
 	}
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+enum { AUX_PATCH_NONE, AUX_PATCH_SECURE, AUX_PATCH_UID, AUX_PATCH_GID };
+
+static int peek_word(pid_t pid, unsigned long addr, unsigned long *out)
+{
+	long w;
+
+	errno = 0;
+	w = ptrace(PTRACE_PEEKDATA, pid, (void *)addr, 0);
+	if (w == -1 && errno)
+		return -1;
+	*out = (unsigned long)w;
+	return 0;
+}
+
+static int poke_word(pid_t pid, unsigned long addr, unsigned long val)
+{
+	return ptrace(PTRACE_POKEDATA, pid, (void *)addr, (void *)val) < 0 ? -1 : 0;
+}
+
+/* Execute PATH under ptrace and patch one auxv entry before the loader's
+ * main runs.  execve() cannot forge AT_SECURE (the kernel owns the
+ * auxiliary vector), but the tracee's initial stack is exactly the one the
+ * kernel built, so this drives the real secure-mode decision.  PATH is an
+ * ELF whose PT_INTERP is the loader stub, so the check runs in interpreter
+ * mode, the setuid attack path.  LIBDIR is exported as G2M_LIBDIR so the
+ * normal path (which reads it) is distinguishable from the secure path
+ * (which must not).  Returns the exit status, or -1 when ptrace or the
+ * auxv walk is unavailable. */
+static int run_auxv_patched(int patch, const char *path, const char *libdir,
+			    char *errbuf, size_t errlen)
+{
+	int pfd[2] = { -1, -1 };
+	pid_t pid;
+	int status = 0, rc = -1, patched = 0;
+	unsigned long sp, argc, p, type, val;
+	struct user_regs_struct regs;
+	int i;
+
+	errbuf[0] = 0;
+	if (pipe(pfd) != 0)
+		return -1;
+	pid = fork();
+	if (pid == 0) {
+		char *av[] = { (char *)path, NULL };
+
+		close(pfd[0]);
+		if (pfd[1] != 2) {
+			dup2(pfd[1], 2);
+			close(pfd[1]);
+		}
+		setenv("G2M_LIBDIR", libdir, 1);
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		syscall(SYS_execve, path, av, environ);
+		_exit(127);
+	}
+	close(pfd[1]);
+	pfd[1] = -1;
+	if (pid < 0)
+		goto out;
+	if (waitpid(pid, &status, 0) != pid || !WIFSTOPPED(status) ||
+	    WSTOPSIG(status) != SIGTRAP)
+		goto out;
+	if (ptrace(PTRACE_GETREGS, pid, 0, &regs) != 0)
+		goto out;
+	sp = (unsigned long)regs.rsp;
+	if (peek_word(pid, sp, &argc) || argc > 4096)
+		goto out;
+	/* argc, argv[argc] (including its NULL), envp[] and its NULL, auxv. */
+	p = sp + sizeof(unsigned long);
+	p += (argc + 1) * sizeof(unsigned long);
+	for (i = 0; i < 4096; i++) {
+		if (peek_word(pid, p, &val))
+			goto out;
+		p += sizeof(unsigned long);
+		if (!val)
+			break;
+	}
+	if (i == 4096)
+		goto out;
+	for (i = 0; i < 4096; i++) {
+		unsigned long nv;
+
+		if (peek_word(pid, p, &type) || peek_word(pid, p + 8, &val))
+			goto out;
+		if (!type)
+			break;
+		nv = val;
+		if (type == AT_SECURE && patch == AUX_PATCH_SECURE)
+			nv = 1;
+		else if (type == AT_UID && patch == AUX_PATCH_UID)
+			nv = val + 1;
+		else if (type == AT_GID && patch == AUX_PATCH_GID)
+			nv = val + 1;
+		if (nv != val) {
+			if (poke_word(pid, p + 8, nv))
+				goto out;
+			patched = 1;
+		}
+		p += 2 * sizeof(unsigned long);
+	}
+	if (i == 4096 || (patch != AUX_PATCH_NONE && !patched))
+		goto out;
+	if (ptrace(PTRACE_CONT, pid, 0, 0) != 0)
+		goto out;
+	for (;;) {
+		if (waitpid(pid, &status, 0) < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (WIFEXITED(status)) {
+			rc = WEXITSTATUS(status);
+			break;
+		}
+		if (!WIFSTOPPED(status) ||
+		    ptrace(PTRACE_CONT, pid, 0, WSTOPSIG(status)) != 0)
+			break;
+	}
+out:
+	if (pid > 0) {
+		kill(pid, SIGKILL);
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+			;
+	}
+	if (pfd[0] >= 0) {
+		ssize_t n = read(pfd[0], errbuf, errlen - 1);
+		errbuf[n > 0 ? (size_t)n : 0] = 0;
+		close(pfd[0]);
+	}
+	return rc;
 }
 
 static size_t put_ehdr(unsigned char *buf, unsigned char class_,
@@ -482,6 +616,68 @@ int main(void)
 		CHECK(rc > 0);
 		unlink(path);
 		check_long_path(b, n);
+	}
+
+	/* AT_SECURE cannot be forged through execve, but it is only an auxv
+	 * entry on the initial stack: patch it under ptrace (and likewise
+	 * AT_UID/AT_GID to drive the uid/gid-mismatch rule).  In secure mode
+	 * the loader must refuse before reading G2M_LIBDIR, so a bogus
+	 * G2M_LIBDIR must yield the secure error, not "cannot read".  The
+	 * unpatched run is the control proving the bad dir is honoured
+	 * normally. */
+	{
+		char path[1024], badlib[1024], err[512];
+		int fd, rc_none, rc_secure, rc_uid, rc_gid;
+
+		n = build_interp_elf(b, sizeof b);
+		if (n) {
+			snprintf(path, sizeof path, "%s/interp-secure", tmpdir);
+			fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+			CHECK(fd >= 0);
+		} else {
+			fd = -1;
+		}
+		if (fd >= 0) {
+			CHECK(write(fd, b, n) == (ssize_t)n);
+			close(fd);
+			CHECK(chmod(path, 0755) == 0);
+			snprintf(badlib, sizeof badlib, "%s/no-such-libdir",
+				 tmpdir);
+
+			rc_none = run_auxv_patched(AUX_PATCH_NONE, path, badlib,
+						   err, sizeof err);
+			if (rc_none < 0) {
+				fprintf(stderr, "SKIP: ptrace unavailable\n");
+			} else {
+				CHECK(rc_none == 127);
+				CHECK(strstr(err, "cannot read") != NULL);
+
+				rc_secure = run_auxv_patched(AUX_PATCH_SECURE,
+							     path, badlib, err,
+							     sizeof err);
+				CHECK(rc_secure == 127);
+				CHECK(strstr(err,
+					     "secure execution is not supported")
+				      != NULL);
+
+				rc_uid = run_auxv_patched(AUX_PATCH_UID, path,
+							  badlib, err,
+							  sizeof err);
+				CHECK(rc_uid == 127);
+				CHECK(strstr(err,
+					     "secure execution is not supported")
+				      != NULL);
+
+				rc_gid = run_auxv_patched(AUX_PATCH_GID, path,
+							  badlib, err,
+							  sizeof err);
+				CHECK(rc_gid == 127);
+				CHECK(strstr(err,
+					     "secure execution is not supported")
+				      != NULL);
+			}
+			unlink(path);
+		}
 	}
 
 	/* argv[0] == "" with --help must not crash. */

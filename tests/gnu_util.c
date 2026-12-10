@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -426,6 +427,132 @@ static void test_strdup_alias(void)
 	free(d);
 }
 
+/*
+ * Map LEN bytes ending exactly at a guard page, so any read past the
+ * declared length faults instead of quietly landing in heap slack.
+ * Returns the vector pointer and stores the mapping base in *BASE.
+ */
+static char *guard_vector(size_t len, void **base)
+{
+	long page = sysconf(_SC_PAGESIZE);
+	char *p;
+
+	if (page <= 0 || (size_t) page < len)
+		return NULL;
+	p = mmap(NULL, (size_t) page * 2, PROT_READ | PROT_WRITE,
+		 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED)
+		return NULL;
+	if (mprotect(p + page, (size_t) page, PROT_NONE) != 0) {
+		munmap(p, (size_t) page * 2);
+		return NULL;
+	}
+	memset(p + page - len, 'A', len);
+	*base = p;
+	return p + page - len;
+}
+
+static void test_malformed_vectors(void)
+{
+	size_t page = (size_t) sysconf(_SC_PAGESIZE);
+	void *base = NULL;
+	char *v, *slot, *dst;
+	size_t len, dlen = 1;
+	unsigned int replaced = 0;
+	/* <argz.h> may provide an extern inline argz_next; a volatile
+	 * function pointer forces the shim's out-of-line symbol. */
+	char *(*volatile next_fn)(const char *, size_t, const char *) =
+		argz_next;
+
+	v = guard_vector(1, &base);
+	if (!v) {
+		printf("FAIL guard vector mmap\n");
+		failures++;
+		return;
+	}
+
+	/* argz_next must stop at the declared length. */
+	check_ptr("argz_next unterminated", next_fn(v, 1, v), NULL);
+
+	/* argz_delete refuses an unterminated entry without moving it. */
+	slot = v;
+	len = 1;
+	argz_delete(&slot, &len, slot);
+	check_ptr("argz_delete unterminated vector", slot, v);
+	check_int("argz_delete unterminated len", (long long) len, 1);
+
+	/* argz_replace scans for STR inside the length bound (no match). */
+	check_int("argz_replace unterminated",
+		  argz_replace(&slot, &len, "Z", "B", &replaced), 0);
+	check_int("argz_replace unterminated count", (int) replaced, 0);
+	check_int("argz_replace unterminated len", (long long) len, 1);
+
+	/* envz_entry / envz_get / envz_remove: the envz_add path. */
+	check_ptr("envz_entry unterminated", envz_entry(v, 1, "A"), NULL);
+	check_ptr("envz_get unterminated", envz_get(v, 1, "A"), NULL);
+	envz_remove(&slot, &len, "A");
+	check_int("envz_remove unterminated len", (long long) len, 1);
+
+	/* envz_merge must not inspect ENVZ2 past its length. */
+	{
+		void *dbase = NULL;
+
+		dst = guard_vector(1, &dbase);
+		if (dst) {
+			check_int("envz_merge unterminated",
+				  envz_merge(&dst, &dlen, v, 1, 1), 0);
+			check_int("envz_merge unterminated len",
+				  (long long) dlen, 1);
+			munmap(dbase, page * 2);
+		}
+	}
+
+	/* envz_strip last: it zeroes the length on an unterminated entry. */
+	envz_strip(&slot, &len);
+	check_int("envz_strip unterminated len", (long long) len, 0);
+	munmap(base, page * 2);
+}
+
+static void test_valid_vectors_at_guard(void)
+{
+	size_t page = (size_t) sysconf(_SC_PAGESIZE);
+	void *base = NULL;
+	char *v, *entry;
+	size_t len;
+	char *(*volatile next_fn)(const char *, size_t, const char *) =
+		argz_next;
+
+	/* Every terminator is the last byte before the guard page. */
+	v = guard_vector(3, &base);
+	if (!v) {
+		printf("FAIL guard vector mmap\n");
+		failures++;
+		return;
+	}
+	memcpy(v, "\0a\0", 3);
+	check_ptr("guard argz first", next_fn(v, 3, NULL), v);
+	entry = next_fn(v, 3, v);
+	check_str("guard argz after empty entry", entry, "a");
+	check_ptr("guard argz last", next_fn(v, 3, entry), NULL);
+	munmap(base, page * 2);
+
+	base = NULL;
+	v = guard_vector(7, &base);
+	if (!v) {
+		printf("FAIL guard vector mmap\n");
+		failures++;
+		return;
+	}
+	memcpy(v, "A=1\0B=\0", 7);
+	check_str("guard envz_entry", envz_entry(v, 7, "A"), "A=1");
+	check_str("guard envz_get", envz_get(v, 7, "B"), "");
+	check_ptr("guard envz_get empty value", envz_get(v, 7, "B"), v + 6);
+	len = 7;
+	envz_strip(&v, &len);
+	check_int("guard envz_strip len", (long long) len, 7);
+	munmap(base, page * 2);
+}
+
 int main(void)
 {
 	test_rawmemchr();
@@ -435,6 +562,8 @@ int main(void)
 	test_argz();
 	test_envz();
 	test_strdup_alias();
+	test_malformed_vectors();
+	test_valid_vectors_at_guard();
 
 	if (failures) {
 		printf("%d failure(s)\n", failures);

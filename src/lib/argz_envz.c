@@ -14,7 +14,9 @@ G2M_EXPORT size_t __argz_count(const char *argz, size_t len)
 	size_t count = 0;
 
 	while (len > 0) {
-		size_t part = strlen(argz);
+		/* strnlen: a malformed vector without a terminator must
+		   not be read past LEN.  */
+		size_t part = strnlen(argz, len);
 
 		if (part + 1 > len)
 			break;
@@ -29,8 +31,15 @@ G2M_EXPORT char *__argz_next(const char *argz, size_t argz_len,
 			     const char *entry)
 {
 	if (entry) {
-		if (entry < argz + argz_len)
-			entry = strchr(entry, '\0') + 1;
+		if (entry < argz + argz_len) {
+			/* Bounded equivalent of strchr(entry, '\0') + 1:
+			   an unterminated vector ends at ARGZ + ARGZ_LEN
+			   instead of being scanned past its length.  */
+			const char *nul = memchr(entry, '\0',
+				(size_t)(argz + argz_len - entry));
+
+			entry = nul ? nul + 1 : argz + argz_len;
+		}
 		/* The argz ABI takes const input but returns char *: the
 		 * vector is caller-owned and writable.  */
 		return entry >= argz + argz_len ? NULL : (char *)entry;

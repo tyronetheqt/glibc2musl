@@ -400,6 +400,25 @@ static void test_printf_size(void)
 		   "    -inf");
 	check_size("%.6b nan", L'b', 0, NAN, 0, 6, 0, 0, 0, 0, L' ',
 		   "   nan");
+
+	/*
+	 * INT_MIN width/precision must not overflow the pad arithmetic.
+	 * A non-positive width means no padding, matching printf's
+	 * treatment of negative field widths (glibc's int arithmetic
+	 * would wrap INT_MIN into a huge positive pad count).
+	 */
+	check_size("%b INT_MIN width", L'b', 0, NAN, INT32_MIN, -1,
+		   0, 0, 0, 0, L' ', "nan");
+	check_size("%+b INT_MIN width", L'b', 0, NAN, INT32_MIN, -1,
+		   0, 1, 0, 0, L' ', "+nan");
+	check_size("% b INT_MIN width", L'b', 0, NAN, INT32_MIN, -1,
+		   0, 0, 1, 0, L' ', " nan");
+	check_size("%-b INT_MIN width", L'b', 0, NAN, INT32_MIN, -1,
+		   1, 0, 0, 0, L' ', "nan");
+	check_size("%b INT_MIN width+prec", L'b', 0, NAN, INT32_MIN,
+		   INT32_MIN, 0, 0, 0, 0, L' ', "nan");
+	check_size("%b INT_MIN width finite", L'b', 0, 1234.0L, INT32_MIN,
+		   -1, 0, 0, 0, 0, L' ', "1.205k");
 }
 
 int main(void)

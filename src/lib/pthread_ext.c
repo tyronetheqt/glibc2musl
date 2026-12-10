@@ -6,27 +6,26 @@
  * store data in attribute bytes that musl 1.2.6 never reads.  They never
  * pretend to change how a musl lock schedules waiters.
  *
- * pthread_rwlockattr storage (x86-64, musl 1.2.6):
+ * pthread_rwlockattr storage (x86-64):
  *
- *   include/alltypes.h.in:
- *       typedef struct { unsigned __attr[2]; } pthread_rwlockattr_t;
+ *   glibc's struct pthread_rwlockattr is { int lockkind; int pshared; } and
+ *   the shim follows that ABI, because glibc-linked callers own the object.
+ *   The public kind accessors below use word 0; the pshared accessors and
+ *   the internal rwlock init in pthread_object.c use word 1.  Keeping the
+ *   two words distinct is what lets setkind_np and setpshared round-trip
+ *   independently and lets init see both requests.
  *
- *   src/thread/pthread_rwlockattr_init.c      zeroes both words
- *   src/thread/pthread_rwlockattr_setpshared.c writes __attr[0]
- *   src/thread/pthread_attr_get.c             reads __attr[0]
- *   src/thread/pthread_rwlock_init.c          reads __attr[0] only
+ *   musl's own pthread_rwlockattr_t is the same two unsigned words, but
+ *   musl stores only pshared, in word 0.  The shim classifies callers: a
+ *   musl caller of pthread_rwlockattr_setpshared/getpshared is forwarded to
+ *   musl's implementation, while a glibc caller gets glibc's layout.
  *
- * glibc's internal struct is { int lockkind; int pshared; }, also 8 bytes, but
- * the shim's accessors and initializer are musl's, so __attr[0] is musl's
- * pshared and __attr[1] is unused.  The reader/writer preference therefore
- * lives in __attr[1]; it round-trips through the attribute API and is passed
- * to pthread_rwlock_init, which ignores it.  musl 1.2.6's rwlock is a
- * futex-based reader counter (pthread_rwlock_tryrdlock only refuses at the
- * counter limit, and writers wait for the count to reach zero), so there is
- * no writer-preference mode to select: the stored kind is metadata, not a
- * scheduling promise.  glibc defaults a fresh attribute to
- * PTHREAD_RWLOCK_PREFER_READER_NP, which is also what musl's zeroed storage
- * reports.
+ *   The reader/writer preference is metadata for the musl-backed lock:
+ *   musl 1.2.6's rwlock is a futex-based reader counter (pthread_rwlock_
+ *   tryrdlock only refuses at the counter limit, and writers wait for the
+ *   count to reach zero), so there is no writer-preference mode to select.
+ *   glibc defaults a fresh attribute to PTHREAD_RWLOCK_PREFER_READER_NP,
+ *   which is also what zeroed storage reports.
  *
  * Survey of glibc 2.41 pthread exports missing from musl 1.2.6 (see
  * vendor/glibc-deb/root/usr/lib/x86_64-linux-gnu/libc.so.6):
@@ -110,8 +109,11 @@ _Static_assert(sizeof(pthread_rwlockattr_t) == 2 * sizeof(unsigned),
 _Static_assert(sizeof(pthread_rwlockattr_t) == 8,
 	       "glibc x86-64 pthread_rwlockattr_t is 8 bytes");
 
-/* musl uses __attr[0] for pshared; __attr[1] is untouched by musl 1.2.6. */
-#define G2M_RWLOCK_KIND_WORD 1
+/*
+ * glibc layout: word 0 is lockkind, word 1 is pshared.  The shim is compiled
+ * with musl headers, but both types are two unsigned words on x86-64.
+ */
+#define G2M_RWLOCK_LOCKKIND_WORD 0
 
 G2M_EXPORT int pthread_rwlockattr_setkind_np(pthread_rwlockattr_t *attr,
 					    int pref)
@@ -120,14 +122,14 @@ G2M_EXPORT int pthread_rwlockattr_setkind_np(pthread_rwlockattr_t *attr,
 	    && pref != PTHREAD_RWLOCK_PREFER_WRITER_NP
 	    && pref != PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP)
 		return EINVAL;
-	attr->__attr[G2M_RWLOCK_KIND_WORD] = (unsigned)pref;
+	attr->__attr[G2M_RWLOCK_LOCKKIND_WORD] = (unsigned)pref;
 	return 0;
 }
 
 G2M_EXPORT int pthread_rwlockattr_getkind_np(
 	const pthread_rwlockattr_t *attr, int *pref)
 {
-	*pref = (int)attr->__attr[G2M_RWLOCK_KIND_WORD];
+	*pref = (int)attr->__attr[G2M_RWLOCK_LOCKKIND_WORD];
 	return 0;
 }
 

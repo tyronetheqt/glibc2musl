@@ -435,8 +435,15 @@ G2M_EXPORT char *argz_next(const char *argz, size_t argz_len,
 			   const char *entry)
 {
 	if (entry) {
-		if (entry < argz + argz_len)
-			entry = strchr(entry, '\0') + 1;
+		if (entry < argz + argz_len) {
+			/* Bounded equivalent of strchr(entry, '\0') + 1:
+			   an unterminated vector ends at ARGZ + ARGZ_LEN
+			   instead of being scanned past its length.  */
+			const char *nul = memchr(entry, '\0',
+				(size_t)(argz + argz_len - entry));
+
+			entry = nul ? nul + 1 : argz + argz_len;
+		}
 		return entry >= argz + argz_len ? NULL : (char *)(uintptr_t)entry;
 	}
 	return argz_len > 0 ? (char *)(uintptr_t)argz : NULL;
@@ -444,17 +451,20 @@ G2M_EXPORT char *argz_next(const char *argz, size_t argz_len,
 
 G2M_EXPORT void argz_delete(char **argz, size_t *argz_len, char *entry)
 {
-	size_t entry_len;
+	size_t entry_len, offset;
 
 	if (!entry || !argz || !*argz || !argz_len)
 		return;
-	entry_len = strlen(entry) + 1;
-	if (entry_len > *argz_len
-	    || entry < *argz || (size_t)(entry - *argz) > *argz_len - entry_len)
+	if (entry < *argz || (size_t)(entry - *argz) >= *argz_len)
+		return;
+	offset = (size_t)(entry - *argz);
+	/* strnlen: a malformed entry without a terminator must not be
+	   read past the declared vector length.  */
+	entry_len = strnlen(entry, *argz_len - offset) + 1;
+	if (entry_len == 0 || entry_len > *argz_len - offset)
 		return;
 	*argz_len -= entry_len;
-	memmove(entry, entry + entry_len,
-		*argz_len - (size_t)(entry - *argz));
+	memmove(entry, entry + entry_len, *argz_len - offset);
 	if (*argz_len == 0) {
 		free(*argz);
 		*argz = NULL;
@@ -512,6 +522,26 @@ static int g2m_argz_buf_append(char **buf, size_t *len, const char *s, size_t n)
 	return 0;
 }
 
+/* Bounded strstr: find NEEDLE in the HAY_LEN bytes at HAY. */
+static const char *g2m_mem_find(const char *hay, size_t hay_len,
+			       const char *needle, size_t needle_len)
+{
+	if (needle_len == 0)
+		return hay;
+	while (hay_len >= needle_len) {
+		const char *p = memchr(hay, needle[0],
+				      hay_len - needle_len + 1);
+
+		if (!p)
+			return NULL;
+		if (memcmp(p, needle, needle_len) == 0)
+			return p;
+		hay_len -= (size_t)(p - hay) + 1;
+		hay = p + 1;
+	}
+	return NULL;
+}
+
 G2M_EXPORT int argz_replace(char **argz, size_t *argz_len, const char *str,
 			    const char *with, unsigned int *replace_count)
 {
@@ -526,22 +556,31 @@ G2M_EXPORT int argz_replace(char **argz, size_t *argz_len, const char *str,
 	str_len = strlen(str);
 	with_len = strlen(with);
 
-	/* Match glibc: nothing is allocated when STR never occurs. */
-	for (entry = NULL; (entry = argz_next(*argz, *argz_len, entry)); )
-		if (strstr(entry, str))
+	/* Match glibc: nothing is allocated when STR never occurs.
+	   g2m_mem_find keeps every scan inside the declared length, and
+	   the entry length keeps it inside one entry. */
+	for (entry = NULL; (entry = argz_next(*argz, *argz_len, entry)); ) {
+		size_t elen =
+			strnlen(entry, (size_t)(*argz + *argz_len - entry));
+
+		if (g2m_mem_find(entry, elen, str, str_len))
 			break;
+	}
 	if (!entry)
 		return 0;
 
 	entry = NULL;
 	while ((entry = argz_next(*argz, *argz_len, entry))) {
+		size_t entry_len =
+			strnlen(entry, (size_t)(*argz + *argz_len - entry));
 		char *out = NULL;
 		size_t out_len = 0;
 		const char *p = entry;
+		size_t left = entry_len;
 		int had_match = 0;
 
 		for (;;) {
-			const char *m = strstr(p, str);
+			const char *m = g2m_mem_find(p, left, str, str_len);
 
 			if (!m)
 				break;
@@ -553,11 +592,11 @@ G2M_EXPORT int argz_replace(char **argz, size_t *argz_len, const char *str,
 							with_len);
 			if (rc)
 				break;
+			left -= (size_t)(m - p) + str_len;
 			p = m + str_len;
 		}
 		if (!rc)
-			rc = g2m_argz_buf_append(&out, &out_len, p,
-						strlen(p));
+			rc = g2m_argz_buf_append(&out, &out_len, p, left);
 		if (rc) {
 			free(out);
 			break;
@@ -566,7 +605,14 @@ G2M_EXPORT int argz_replace(char **argz, size_t *argz_len, const char *str,
 			rc = argz_add(&copy, &copy_len, out);
 			replaced++;
 		} else {
-			rc = argz_add(&copy, &copy_len, entry);
+			/* Append exactly ENTRY_LEN bytes plus a terminator;
+			   argz_add would strlen past the vector.  The
+			   helper writes the terminator but tracks only the
+			   payload, so count it in the vector length.  */
+			rc = g2m_argz_buf_append(&copy, &copy_len, entry,
+						entry_len);
+			if (!rc)
+				copy_len++;
 		}
 		free(out);
 		if (rc)
@@ -599,7 +645,10 @@ G2M_EXPORT char *envz_entry(const char *envz, size_t envz_len,
 
 		while (envz_len && *p == *envz && *p && *p != G2M_ENVZ_SEP)
 			p++, envz++, envz_len--;
-		if ((*envz == '\0' || *envz == G2M_ENVZ_SEP)
+		/* The ENVZ_LEN guard keeps the comparison from reading the
+		   byte after the vector when it has no terminator.  */
+		if (envz_len
+		    && (*envz == '\0' || *envz == G2M_ENVZ_SEP)
 		    && (*p == '\0' || *p == G2M_ENVZ_SEP))
 			return (char *)(uintptr_t)entry;
 		while (envz_len && *envz)
@@ -614,12 +663,19 @@ G2M_EXPORT char *envz_get(const char *envz, size_t envz_len,
 			  const char *name)
 {
 	char *entry = envz_entry(envz, envz_len, name);
+	size_t left;
+	const char *p;
 
 	if (!entry)
 		return NULL;
-	while (*entry && *entry != G2M_ENVZ_SEP)
-		entry++;
-	return *entry ? entry + 1 : NULL;
+	p = entry;
+	left = envz_len - (size_t)(entry - envz);
+	/* Bounded scan for the value separator: a malformed entry
+	   without a terminator stops at the declared length.  */
+	while (left && *p && *p != G2M_ENVZ_SEP)
+		p++, left--;
+	return left && *p == G2M_ENVZ_SEP ? (char *)(uintptr_t)(p + 1)
+					  : NULL;
 }
 
 G2M_EXPORT void envz_remove(char **envz, size_t *envz_len, const char *name)
@@ -667,11 +723,14 @@ G2M_EXPORT int envz_merge(char **envz, size_t *envz_len, const char *envz2,
 	int rc = 0;
 
 	while (envz2_len && !rc) {
-		char *old = envz_entry(*envz, *envz_len, envz2);
-		size_t l = strlen(envz2) + 1;
+		/* strnlen: do not look for a terminator past ENVZ2_LEN,
+		   and do not hand an unterminated name to envz_entry.  */
+		size_t l = strnlen(envz2, envz2_len) + 1;
+		char *old;
 
-		if (l > envz2_len)
+		if (l == 0 || l > envz2_len)
 			break;
+		old = envz_entry(*envz, *envz_len, envz2);
 		if (!old) {
 			rc = argz_append(envz, envz_len, envz2, l);
 		} else if (override) {
@@ -690,12 +749,12 @@ G2M_EXPORT void envz_strip(char **envz, size_t *envz_len)
 	size_t left = *envz_len;
 
 	while (left) {
-		size_t entry_len = strlen(entry) + 1;
+		size_t entry_len = strnlen(entry, left) + 1;
 
-		if (entry_len > left)
+		if (entry_len == 0 || entry_len > left)
 			break;
 		left -= entry_len;
-		if (!strchr(entry, G2M_ENVZ_SEP))
+		if (!memchr(entry, G2M_ENVZ_SEP, entry_len - 1))
 			memmove(entry, entry + entry_len, left);
 		else
 			entry += entry_len;

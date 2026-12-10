@@ -427,7 +427,14 @@ G2M_EXPORT int rcmd(char **ahost, unsigned short inport, const char *luser,
 /* ruserpass                                                           */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Token values.  G2M_NETRC_EOF is the only value that means "no more
+ * input"; every keyword, including "default", must be distinct from it.
+ * glibc numbers its tokens the same way (0 is EOF, "default" is 1), which
+ * is why a "default" entry is not mistaken for end of file there.
+ */
 enum {
+	G2M_NETRC_EOF = 0,
 	G2M_NETRC_DEFAULT,
 	G2M_NETRC_LOGIN,
 	G2M_NETRC_PASSWD,
@@ -459,12 +466,12 @@ static int g2m_netrc_next(void)
 	int c, i;
 
 	if (feof(g2m_netrc_file) || ferror(g2m_netrc_file))
-		return 0;
+		return G2M_NETRC_EOF;
 	while ((c = getc(g2m_netrc_file)) != EOF &&
 	       (c == '\n' || c == '\t' || c == ' ' || c == ','))
 		continue;
 	if (c == EOF)
-		return 0;
+		return G2M_NETRC_EOF;
 	cp = g2m_netrc_token;
 	if (c == '"') {
 		while ((c = getc(g2m_netrc_file)) != EOF && c != '"') {
@@ -487,7 +494,7 @@ static int g2m_netrc_next(void)
 	}
 	*cp = '\0';
 	if (g2m_netrc_token[0] == '\0')
-		return 0;
+		return G2M_NETRC_EOF;
 	for (i = 0; i < (int)(sizeof(g2m_netrc_words) /
 			     sizeof(g2m_netrc_words[0])); i++)
 		if (strcmp(g2m_netrc_words[i].word, g2m_netrc_token) == 0)
@@ -540,7 +547,7 @@ G2M_EXPORT int ruserpass(const char *host, char **anon, char **apass)
 		mydomain = myname + strlen(myname);
 
 next:
-	while ((t = g2m_netrc_next()) != 0) {
+	while ((t = g2m_netrc_next()) != G2M_NETRC_EOF) {
 		switch (t) {
 		case G2M_NETRC_DEFAULT:
 			usedefault = 1;
@@ -561,12 +568,12 @@ next:
 				continue;
 			}
 match:
-			while ((t = g2m_netrc_next()) != 0 &&
+			while ((t = g2m_netrc_next()) != G2M_NETRC_EOF &&
 			       t != G2M_NETRC_MACHINE &&
 			       t != G2M_NETRC_DEFAULT) {
 				switch (t) {
 				case G2M_NETRC_LOGIN:
-					if (g2m_netrc_next() == 0)
+					if (g2m_netrc_next() == G2M_NETRC_EOF)
 						break;
 					if (*anon == NULL) {
 						char *p = g2m_netrc_dup(
@@ -592,7 +599,7 @@ match:
 							"ruserpass: Remove 'password' line or make file unreadable by others.\n");
 						goto bad;
 					}
-					if (g2m_netrc_next() == 0)
+					if (g2m_netrc_next() == G2M_NETRC_EOF)
 						break;
 					if (*apass == NULL) {
 						char *p = g2m_netrc_dup(

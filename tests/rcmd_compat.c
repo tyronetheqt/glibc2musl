@@ -233,6 +233,31 @@ static void test_ruserpass(void)
 	check_flag("ruserpass unmatched login", login == NULL);
 	check_flag("ruserpass unmatched password", pass == NULL);
 
+	/*
+	 * A "default" entry is used when no machine matches, as in glibc.
+	 * (The shim once stopped at it because its token value was 0, the
+	 * same value the tokenizer returns for EOF.)
+	 */
+	fd = open(path, O_WRONLY | O_TRUNC);
+	check_flag("ruserpass rewrite .netrc", fd >= 0);
+	if (fd >= 0) {
+		static const char defnetrc[] =
+			"default login duser password dpass\n";
+
+		check_flag("ruserpass write default .netrc",
+			   write(fd, defnetrc, sizeof(defnetrc) - 1) ==
+			   (ssize_t)(sizeof(defnetrc) - 1));
+		close(fd);
+	}
+	login = NULL;
+	pass = NULL;
+	r = ruserpass("unknownhost", &login, &pass);
+	check_int("ruserpass default return", r, 0);
+	check_str("ruserpass default login", login, "duser");
+	check_str("ruserpass default password", pass, "dpass");
+	free(login);
+	free(pass);
+
 	if (saved_home != NULL)
 		setenv("HOME", saved_home, 1);
 	else

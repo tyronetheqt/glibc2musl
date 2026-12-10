@@ -8,7 +8,9 @@
  * that path and look for icudtl.dat in the wrong place.
  *
  * The loader records the real program path in G2M_EXEC_PATH before the
- * re-exec.  This file interposes readlink() and readlinkat() and, for the
+ * re-exec.  It is read with secure_getenv(), so a secure process
+ * (setuid/setgid/file capabilities) ignores it.  This file interposes
+ * readlink() and readlinkat() and, for the
  * exact paths /proc/self/exe and /proc/<own-pid>/exe, returns that value to
  * glibc-classified callers.  Everything else is forwarded unchanged to
  * musl, including requests from musl callers.
@@ -751,10 +753,10 @@ static ssize_t g2m_exe_readlink(const char *path, char *buf, size_t bufsiz,
 	const char *target;
 	size_t len;
 
-	/* Reject ordinary paths before getenv() and the /proc checks. */
+	/* Reject ordinary paths before secure_getenv() and the /proc checks. */
 	if (!buf || bufsiz == 0 || !g2m_is_own_exe_path(path))
 		return -1;
-	target = getenv("G2M_EXEC_PATH");
+	target = secure_getenv("G2M_EXEC_PATH");
 	if (!target || target[0] != '/')
 		return -1;
 	if (!g2m_caller_is_glibc_cached(ra))
@@ -840,7 +842,7 @@ static const char *g2m_redirect_path(const char *path, uintptr_t ra,
 
 	if (!path || !g2m_is_own_exe_path(path))
 		return path;
-	target = getenv("G2M_EXEC_PATH");
+	target = secure_getenv("G2M_EXEC_PATH");
 	if (!g2m_caller_is_glibc_cached(ra))
 		return path;
 	if (target && target[0] == '/')

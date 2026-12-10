@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -83,6 +85,31 @@ static char *find_entry(char *argz, size_t len, const char *name)
 		if (strcmp(entry, name) == 0)
 			return entry;
 	return NULL;
+}
+
+/*
+ * Map LEN bytes ending exactly at a guard page, so any read past the
+ * declared length faults instead of quietly landing in heap slack.  Returns
+ * the vector pointer and stores the mapping base in *BASE for munmap.
+ */
+static char *guard_vector(size_t len, void **base)
+{
+	long page = sysconf(_SC_PAGESIZE);
+	char *p;
+
+	if (page <= 0 || (size_t) page < len)
+		return NULL;
+	p = mmap(NULL, (size_t) page * 2, PROT_READ | PROT_WRITE,
+		 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED)
+		return NULL;
+	if (mprotect(p + page, (size_t) page, PROT_NONE) != 0) {
+		munmap(p, (size_t) page * 2);
+		return NULL;
+	}
+	memset(p + page - len, 'A', len);
+	*base = p;
+	return p + page - len;
 }
 
 static void test_argz(void)
@@ -190,6 +217,52 @@ static void test_argz(void)
 		check_str("__argz_next first", entry, "a");
 		entry = next_fn(argz, len, entry);
 		check_str("__argz_next second", entry, "b");
+
+		/*
+		 * Malformed vector regression: a one-byte vector with no
+		 * terminator sits right before a guard page, so any read
+		 * past the declared length faults instead of quietly
+		 * landing in heap slack.
+		 */
+		{
+			void *base = NULL;
+			char *bad = guard_vector(1, &base);
+
+			if (!bad)
+				check_int("guard vector mmap", -1, 0);
+			else {
+				check_size("__argz_count unterminated",
+					   count_fn(bad, 1), 0);
+				check_ptr("__argz_next unterminated",
+					  next_fn(bad, 1, bad), NULL);
+				munmap(base,
+				       (size_t) sysconf(_SC_PAGESIZE) * 2);
+			}
+		}
+
+		/* A well-formed vector ending exactly at the guard page still
+		 * works, and an empty entry is still an entry. */
+		{
+			void *base = NULL;
+			char *vec = guard_vector(3, &base);
+
+			if (!vec)
+				check_int("guard vector mmap 2", -1, 0);
+			else {
+				memcpy(vec, "\0a\0", 3);
+				check_size("__argz_count empty entry",
+					   count_fn(vec, 3), 2);
+				check_str("__argz_next empty entry",
+					  next_fn(vec, 3, NULL), "");
+				entry = next_fn(vec, 3, vec);
+				check_str("__argz_next after empty entry",
+					  entry, "a");
+				check_ptr("__argz_next last entry",
+					  next_fn(vec, 3, entry), NULL);
+				munmap(base,
+				       (size_t) sysconf(_SC_PAGESIZE) * 2);
+			}
+		}
 	}
 
 	free(argz);

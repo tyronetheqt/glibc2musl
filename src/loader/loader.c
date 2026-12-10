@@ -121,6 +121,41 @@ static void eprint(const char *fmt, ...)
 	va_end(ap);
 }
 
+/* getauxval() returning 0 cannot distinguish a zero value from a missing
+ * entry, so clear errno first: musl sets ENOENT for a missing type. */
+static int auxv_value(unsigned long type, unsigned long *val)
+{
+	errno = 0;
+	*val = getauxval(type);
+	return errno == 0;
+}
+
+/*
+ * Secure execution.  The kernel sets AT_SECURE for setuid/setgid and
+ * file-capability execs.  A process that already held elevated credentials
+ * when it exec'd a non-privileged file keeps them without AT_SECURE, so a
+ * real/effective uid or gid mismatch is treated as secure too -- the same
+ * rule musl uses for libc.secure (vendor/musl-1.2.6/ldso/dynlink.c).  Missing
+ * identity entries are treated as secure, also matching musl.
+ *
+ * Refusing is deliberate.  This stub re-execs musl's loader with
+ * --preload/--library-path on argv, and musl honours those options even
+ * when it considers the process secure (it only gates the LD_* environment
+ * variables).  Carrying on would therefore inject DSOs chosen from
+ * G2M_LIBDIR/LD_PRELOAD/LD_LIBRARY_PATH into a privileged process while the
+ * kernel recomputes AT_SECURE for the (non-setuid) musl loader exec.
+ */
+static int secure_exec(void)
+{
+	unsigned long uid, euid, gid, egid;
+
+	if (getauxval(AT_SECURE)) return 1;
+	if (!auxv_value(AT_UID, &uid) || !auxv_value(AT_EUID, &euid) ||
+	    !auxv_value(AT_GID, &gid) || !auxv_value(AT_EGID, &egid))
+		return 1;
+	return uid != euid || gid != egid;
+}
+
 static int invoked_directly(void)
 {
 	return !run_as_interp;
@@ -200,8 +235,8 @@ static char *read_exe_path(void)
 int main(int argc, char **argv)
 {
 	const char *self = "ld.so";
-	const char *libdir = getenv("G2M_LIBDIR");
-	char *musl_loader = getenv("G2M_MUSL_LOADER");
+	const char *libdir;
+	char *musl_loader;
 	const char *user_path = 0, *user_preload = 0;
 	char *user_argv0 = 0;
 	int list_mode = 0, verify_mode = 0;
@@ -220,17 +255,12 @@ int main(int argc, char **argv)
 	char opt_end[] = "--";
 
 	if (argc > 0 && argv[0]) self = argv[0];
-	if (getauxval(AT_SECURE)) {
-		/* Refusing is deliberate.  AT_SECURE belongs to this exec of
-		 * the loader; after execvp-ing musl's loader the kernel
-		 * recomputes it for the new file (which is not setuid), so
-		 * musl would run without secure mode while keeping the
-		 * elevated credentials.  It would then honour attacker
-		 * controlled LD_PRELOAD/LD_LIBRARY_PATH.  Preserving secure
-		 * semantics across the re-exec is not possible here. */
+	if (secure_exec()) {
 		eprint("secure execution is not supported");
 		return 127;
 	}
+	libdir = getenv("G2M_LIBDIR");
+	musl_loader = getenv("G2M_MUSL_LOADER");
 	if (!libdir || !*libdir) libdir = G2M_LIBDIR;
 	if (!musl_loader || !*musl_loader) musl_loader = default_loader;
 

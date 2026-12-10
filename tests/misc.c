@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <unistd.h>
 
 extern char *__xpg_basename(char *);
@@ -70,6 +71,39 @@ static int check_xpg_strerror_r(void)
 	/* Negative codes never reach musl's table-indexing strerror. */
 	if (__xpg_strerror_r(-1, buf, sizeof buf) != EINVAL) return 32;
 	if (strcmp(buf, "Unknown error -1") != 0) return 33;
+	return 0;
+}
+
+/*
+ * __libc_enable_secure must be 0 in an ordinary process, where neither
+ * AT_SECURE nor the uid/gid comparison marks the process secure.  The
+ * secure case itself (AT_SECURE set while all ids agree, as with file
+ * capabilities) needs privileges to create, so it is not drivable here.
+ * __secure_getenv must still act as plain getenv in a normal process.
+ */
+static int check_enable_secure(void)
+{
+	int *secure;
+	char *(*secure_getenv_alias)(const char *);
+
+	if (getauxval(AT_SECURE) != 0) return 0;
+	if (getuid() != geteuid() || getgid() != getegid()) return 0;
+	/* glibc keeps the symbol in ld.so as GLIBC_PRIVATE and dropped
+	 * __secure_getenv, so link-time references would fail; the shim
+	 * provides both, so look them up at run time. */
+	secure = (int *)dlsym(RTLD_DEFAULT, "__libc_enable_secure");
+	if (!secure || *secure != 0) return 80;
+
+	*(void **)(&secure_getenv_alias) =
+		dlsym(RTLD_DEFAULT, "__secure_getenv");
+	if (!secure_getenv_alias) return 81;
+	if (setenv("G2M_TEST_SECURE_GETENV", "value", 1) != 0) return 82;
+	if (!secure_getenv_alias("G2M_TEST_SECURE_GETENV") ||
+	    strcmp(secure_getenv_alias("G2M_TEST_SECURE_GETENV"), "value") != 0)
+		return 83;
+	if (secure_getenv_alias("G2M_TEST_SECURE_GETENV_MISSING") != NULL)
+		return 84;
+	unsetenv("G2M_TEST_SECURE_GETENV");
 	return 0;
 }
 
@@ -331,6 +365,9 @@ int main(void)
 	if (rc) return rc;
 
 	rc = check_xpg_strerror_r();
+	if (rc) return rc;
+
+	rc = check_enable_secure();
 	if (rc) return rc;
 
 	rc = check_dladdr1();

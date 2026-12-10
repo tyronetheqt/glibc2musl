@@ -5,6 +5,10 @@
 - Hardened build flags and launcher scripts; fixed a locale fork race, an
   sgetspent overflow hang, pthread alias classification at -O0, and argp
   help layout. Added coverage tests and optimized mutex and dl paths.
+- Added differential and coverage test suites; fixed netrc/default handling,
+  rwlock attribute layout, argp ARGP_PARSE_ARGV0 numbering and GLOB_MAGCHAR
+  bookkeeping; hardened secure-execution environment reads and argz/envz
+  length handling.
 
 ## 0.2.0 (2026-12-10)
 
