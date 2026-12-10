@@ -230,6 +230,15 @@ static void cmsg_set_length(struct cmsghdr *cmsg, size_t len)
 	memcpy(cmsg, &len, sizeof(len));
 }
 
+/* glibc exports the CMSG_NXTHDR logic as a function; musl only has the
+ * macro.  The macro already validates cmsg_len and the buffer end, which is
+ * the contract glibc's __cmsg_nxthdr documents. */
+G2M_EXPORT struct cmsghdr *__cmsg_nxthdr(struct msghdr *mhdr,
+					struct cmsghdr *cmsg)
+{
+	return CMSG_NXTHDR(mhdr, cmsg);
+}
+
 /* Pad the extension header up to the next 8-octet boundary and store the
  * resulting extension-header length in the second byte.  Returns the padded
  * offset. */

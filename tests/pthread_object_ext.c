@@ -489,7 +489,11 @@ static void test_attr(void)
 			CHECK_EQ(size, stacksize);
 			CHECK_EQ(pthread_attr_getstackaddr(&a, &stackaddr), 0);
 			CHECK_EQ(stackaddr, map);
-			newaddr = (char *)map + 4096;
+			/* Keep the whole [addr, addr + stacksize) region
+			 * inside the mapping: setstackaddr takes the base in
+			 * this runtime, so map + 4096 would put the top past
+			 * the mmap and pthread_create would write there. */
+			newaddr = map;
 			CHECK_EQ(pthread_attr_setstackaddr(&a, newaddr), 0);
 			CHECK_EQ(pthread_attr_getstack(&a, &addr, &size), 0);
 			CHECK_EQ(addr, newaddr);
