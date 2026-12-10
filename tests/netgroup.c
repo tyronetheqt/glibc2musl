@@ -294,6 +294,31 @@ static void test_netnames(void)
 	check_int("user2netname", user2netname(nn, (unsigned int)getuid(),
 					      "example.com"), 1);
 	check_flag("user2netname nonempty", nn[0] != '\0');
+
+	/* Boundary of the length check: with the "unix" opsys prefix a
+	   domain of 236 bytes fits, 237 does not.  The value must be the
+	   exact snprintf result, not a truncated one. */
+	{
+		char domain[MAXNETNAMELEN + 2];
+		char want[MAXNETNAMELEN + 1];
+		char bn[MAXNETNAMELEN + 1];
+		int n;
+
+		memset(domain, 'd', sizeof domain - 1);
+		domain[sizeof domain - 1] = '\0';
+		bn[0] = '\0';
+		check_int("user2netname 237-byte domain",
+			  user2netname(bn, 12345, domain), 0);
+
+		domain[236] = '\0';
+		n = snprintf(want, sizeof want, "unix.%d@%s", 12345, domain);
+		check_int("user2netname 236-byte domain",
+			  user2netname(bn, 12345, domain), 1);
+		check_flag("user2netname boundary fits",
+			   n > 0 && n <= MAXNETNAMELEN);
+		check_str("user2netname boundary value", bn, want);
+	}
+
 	check_int("netname2user", netname2user(nn, &uid, &gid, &glen, glist),
 		  1);
 	check_int("netname2user uid", uid, (unsigned int)getuid());

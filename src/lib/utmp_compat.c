@@ -192,6 +192,8 @@ static void g2m_copy_field(char *dst, const char *src, size_t size)
 {
 	size_t len = 0;
 
+	if (size == 0)
+		return;
 	while (len < size - 1 && src[len] != '\0')
 		len++;
 	memcpy(dst, src, len);
@@ -480,6 +482,8 @@ G2M_EXPORT void updwtmp(const char *file, const struct g2m_utmp *utmp)
 		return;
 	while (left > 0) {
 		done = write(fd, p, left);
+		if (done < 0 && errno == EINTR)
+			continue;
 		if (done <= 0)
 			break;
 		p += done;

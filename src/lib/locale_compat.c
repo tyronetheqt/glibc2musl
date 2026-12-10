@@ -92,6 +92,24 @@ extern const int **__ctype_toupper_loc(void);
 static pthread_mutex_t g2m_locale_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct g2m_locale *g2m_locales;
 
+/*
+ * After fork() only the calling thread survives, so a registry lock held
+ * by another thread at that moment would stay locked forever in the child.
+ * Reset it in the child; the parent's copy is untouched.  List mutations
+ * happen under the lock and are single pointer stores, so a child forked in
+ * the middle of one still sees a consistent list.
+ */
+static void g2m_locale_atfork_child(void)
+{
+	g2m_locale_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+}
+
+__attribute__((constructor))
+static void g2m_locale_atfork_init(void)
+{
+	pthread_atfork(NULL, NULL, g2m_locale_atfork_child);
+}
+
 /* ---- real musl entry points ---------------------------------------- */
 
 static void *g2m_newlocale_sym;
@@ -182,6 +200,9 @@ static void g2m_build_ctype(void)
 	if (g2m_ctype_ready)
 		return;
 
+	/* musl's setlocale is not thread-safe by design; a concurrent switch
+	 * can mix tables from two locales, but every table read stays in
+	 * bounds and the result is copied once for all wrappers. */
 	b = *__ctype_b_loc();
 	lower = *__ctype_tolower_loc();
 	upper = *__ctype_toupper_loc();
@@ -218,6 +239,8 @@ static struct g2m_locale *g2m_wrap(locale_t real, int owns_real)
 		int i;
 
 		for (i = 0; i < 6; i++)
+			/* The glibc locale ABI stores these as void *;
+			 * musl's locale data is read-only.  */
 			w->pub.__locales[i] = (void *)m->cat[i];
 	}
 
@@ -226,13 +249,26 @@ static struct g2m_locale *g2m_wrap(locale_t real, int owns_real)
 	return w;
 }
 
+/* Produce a glibc-shaped locale handle.  locale_t is a pointer to an
+ * incomplete struct, so a direct cast of &w->pub is type punning that GCC
+ * cannot validate; copying the address keeps the intended aliasing (pub is
+ * the first member) without the punning cast. */
+static locale_t g2m_handle(struct g2m_locale *w)
+{
+	locale_t h;
+	void *p = &w->pub;
+
+	memcpy(&h, &p, sizeof h);
+	return h;
+}
+
 /* Called with g2m_locale_lock held. */
 static struct g2m_locale *g2m_find_wrapper(locale_t handle)
 {
 	struct g2m_locale *w;
 
 	for (w = g2m_locales; w; w = w->next)
-		if ((locale_t)(void *)&w->pub == handle)
+		if (g2m_handle(w) == handle)
 			return w;
 	return 0;
 }
@@ -369,7 +405,7 @@ G2M_EXPORT locale_t newlocale(int mask, const char *name, locale_t base)
 		errno = ENOMEM;
 		return 0;
 	}
-	return (locale_t)(void *)&w->pub;
+	return g2m_handle(w);
 }
 
 G2M_EXPORT locale_t duplocale(locale_t loc)
@@ -408,7 +444,7 @@ G2M_EXPORT locale_t duplocale(locale_t loc)
 		errno = ENOMEM;
 		return 0;
 	}
-	return (locale_t)(void *)&w->pub;
+	return g2m_handle(w);
 }
 
 G2M_EXPORT void freelocale(locale_t loc)
@@ -492,5 +528,5 @@ G2M_EXPORT locale_t uselocale(locale_t loc)
 		errno = ENOMEM;
 		return 0;
 	}
-	return (locale_t)(void *)&w->pub;
+	return g2m_handle(w);
 }

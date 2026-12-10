@@ -237,6 +237,11 @@ G2M_EXPORT int __adjtimex(struct timex *tx)
 	return adjtimex(tx);
 }
 
+/*
+ * glibc-internal alias for the deprecated mktemp(3) interface.  The
+ * static-analyzer "insecure API" warning is inherent to implementing this
+ * ABI; callers are expected to use mkstemp instead.
+ */
 G2M_EXPORT char *__mktemp(char *tmpl)
 {
 	return mktemp(tmpl);

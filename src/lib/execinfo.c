@@ -46,9 +46,10 @@ extern unsigned long _Unwind_GetIP(struct _Unwind_Context *)
 /*
  * dlopen/dlsym are weak as well: musl always provides them, but a
  * statically linked program may not, and the shim must still work there.
+ * The weakness is applied to the <dlfcn.h> declarations directly.
  */
-extern void *dlopen(const char *, int) __attribute__((weak));
-extern void *dlsym(void *, const char *) __attribute__((weak));
+#pragma weak dlopen
+#pragma weak dlsym
 
 struct trace_arg {
 	void **buffer;
@@ -231,11 +232,49 @@ G2M_EXPORT int backtrace(void **buffer, int size)
 G2M_EXPORT int __backtrace(void **buffer, int size)
 	__attribute__((alias("backtrace")));
 
+/*
+ * Format one entry the way glibc does:
+ *     module(symbol+0xoffset) [0xaddress]
+ * Returns the length snprintf would produce; BUF may be NULL with SIZE 0
+ * to measure only.
+ */
+static int format_symbol(char *buf, size_t size, void *addr)
+{
+	Dl_info info;
+	const char *sname;
+	void *saddr;
+
+	if (dladdr(addr, &info) && info.dli_fname != NULL
+	    && info.dli_fname[0] != '\0') {
+		sname = info.dli_sname ? info.dli_sname : "";
+		saddr = info.dli_sname ? info.dli_saddr : info.dli_fbase;
+		if (info.dli_sname == NULL && saddr == NULL)
+			return snprintf(buf, size, "%s(%s) [%p]",
+					info.dli_fname, sname, addr);
+		else {
+			char sign;
+			ptrdiff_t offset;
+
+			if ((uintptr_t)addr >= (uintptr_t)saddr) {
+				sign = '+';
+				offset = (char *)addr - (char *)saddr;
+			} else {
+				sign = '-';
+				offset = (char *)saddr - (char *)addr;
+			}
+			return snprintf(buf, size, "%s(%s%c%#zx) [%p]",
+					info.dli_fname, sname, sign,
+					(size_t)offset, addr);
+		}
+	}
+	return snprintf(buf, size, "[%p]", addr);
+}
+
 G2M_EXPORT char **backtrace_symbols(void *const *array, int size)
 {
 	size_t total = 0;
 	char **result;
-	char *last;
+	char *last, *end;
 	int cnt;
 
 	if (size < 0 || (size > 0 && array == NULL))
@@ -243,79 +282,26 @@ G2M_EXPORT char **backtrace_symbols(void *const *array, int size)
 
 	/* First pass: measure. */
 	for (cnt = 0; cnt < size; cnt++) {
-		Dl_info info;
+		int len = format_symbol(NULL, 0, array[cnt]);
 
-		if (dladdr(array[cnt], &info) && info.dli_fname != NULL
-		    && info.dli_fname[0] != '\0') {
-			const char *sname = info.dli_sname ? info.dli_sname : "";
-			void *saddr = info.dli_sname ? info.dli_saddr
-						    : info.dli_fbase;
-
-			if (info.dli_sname == NULL && saddr == NULL)
-				total += snprintf(NULL, 0, "%s(%s) [%p]",
-						  info.dli_fname, sname,
-						  array[cnt]) + 1;
-			else {
-				char sign;
-				ptrdiff_t offset;
-
-				if ((uintptr_t)array[cnt] >= (uintptr_t)saddr) {
-					sign = '+';
-					offset = (char *)array[cnt]
-						 - (char *)saddr;
-				} else {
-					sign = '-';
-					offset = (char *)saddr
-						 - (char *)array[cnt];
-				}
-				total += snprintf(NULL, 0, "%s(%s%c%#tx) [%p]",
-						  info.dli_fname, sname, sign,
-						  offset, array[cnt]) + 1;
-			}
-		} else
-			total += snprintf(NULL, 0, "[%p]", array[cnt]) + 1;
+		if (len < 0 || (size_t)len + 1 > SIZE_MAX - total)
+			return NULL;
+		total += (size_t)len + 1;
 	}
 
+	if ((size_t)size > (SIZE_MAX - total) / sizeof(char *))
+		return NULL;
 	result = malloc((size_t)size * sizeof(char *) + total);
 	if (result == NULL)
 		return NULL;
 
 	/* Second pass: format into the block after the pointer array. */
 	last = (char *)(result + size);
+	end = last + total;
 	for (cnt = 0; cnt < size; cnt++) {
-		Dl_info info;
-
 		result[cnt] = last;
-		if (dladdr(array[cnt], &info) && info.dli_fname != NULL
-		    && info.dli_fname[0] != '\0') {
-			const char *sname = info.dli_sname ? info.dli_sname : "";
-			void *saddr = info.dli_sname ? info.dli_saddr
-						    : info.dli_fbase;
-			int len;
-
-			if (info.dli_sname == NULL && saddr == NULL)
-				len = sprintf(last, "%s(%s) [%p]",
-					      info.dli_fname, sname, array[cnt]);
-			else {
-				char sign;
-				ptrdiff_t offset;
-
-				if ((uintptr_t)array[cnt] >= (uintptr_t)saddr) {
-					sign = '+';
-					offset = (char *)array[cnt]
-						 - (char *)saddr;
-				} else {
-					sign = '-';
-					offset = (char *)saddr
-						 - (char *)array[cnt];
-				}
-				len = sprintf(last, "%s(%s%c%#tx) [%p]",
-					      info.dli_fname, sname, sign,
-					      offset, array[cnt]);
-			}
-			last += len + 1;
-		} else
-			last += 1 + sprintf(last, "[%p]", array[cnt]);
+		last += (size_t)format_symbol(last, (size_t)(end - last),
+					     array[cnt]) + 1;
 	}
 	return result;
 }
@@ -352,29 +338,29 @@ G2M_EXPORT void backtrace_symbols_fd(void *const *array, int size, int fd)
 
 		if (dladdr(array[cnt], &info)
 		    && info.dli_fname != NULL && info.dli_fname[0] != '\0') {
-			iov[n].iov_base = (void *)info.dli_fname;
+			iov[n].iov_base = (void *)(uintptr_t)info.dli_fname;
 			iov[n++].iov_len = strlen(info.dli_fname);
 
 			if (info.dli_sname != NULL || info.dli_fbase != NULL) {
 				unsigned long diff;
 
-				iov[n].iov_base = (void *)"(";
+				iov[n].iov_base = (void *)(uintptr_t)"(";
 				iov[n++].iov_len = 1;
 
 				if (info.dli_sname != NULL) {
 					iov[n].iov_base =
-						(void *)info.dli_sname;
+						(void *)(uintptr_t)info.dli_sname;
 					iov[n++].iov_len =
 						strlen(info.dli_sname);
 				} else
 					info.dli_saddr = info.dli_fbase;
 
 				if (addr >= (unsigned long)info.dli_saddr) {
-					iov[n].iov_base = (void *)"+0x";
+					iov[n].iov_base = (void *)(uintptr_t)"+0x";
 					diff = addr
 					       - (unsigned long)info.dli_saddr;
 				} else {
-					iov[n].iov_base = (void *)"-0x";
+					iov[n].iov_base = (void *)(uintptr_t)"-0x";
 					diff = (unsigned long)info.dli_saddr
 					       - addr;
 				}
@@ -388,15 +374,15 @@ G2M_EXPORT void backtrace_symbols_fd(void *const *array, int size, int fd)
 					n++;
 				}
 
-				iov[n].iov_base = (void *)") ";
+				iov[n].iov_base = (void *)(uintptr_t)") ";
 				iov[n++].iov_len = 2;
 			} else {
-				iov[n].iov_base = (void *)"() ";
+				iov[n].iov_base = (void *)(uintptr_t)"() ";
 				iov[n++].iov_len = 3;
 			}
 		}
 
-		iov[n].iov_base = (void *)"[0x";
+		iov[n].iov_base = (void *)(uintptr_t)"[0x";
 		iov[n++].iov_len = 3;
 
 		{
@@ -407,7 +393,7 @@ G2M_EXPORT void backtrace_symbols_fd(void *const *array, int size, int fd)
 			n++;
 		}
 
-		iov[n].iov_base = (void *)"]\n";
+		iov[n].iov_base = (void *)(uintptr_t)"]\n";
 		iov[n++].iov_len = 2;
 
 		writev(fd, iov, n);

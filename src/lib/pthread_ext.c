@@ -249,38 +249,11 @@ G2M_EXPORT void pthread_kill_other_threads_np(void)
 }
 
 /* Convert an absolute deadline on CLOCK to the CLOCK_REALTIME deadline
- * musl's timed waits use. */
-static int g2m_ext_to_realtime(clockid_t clock, const struct timespec *abs,
-			      struct timespec *out)
-{
-	struct timespec now, base;
-	long long sec, nsec;
-
-	if (abs->tv_nsec < 0 || abs->tv_nsec >= 1000000000)
-		return EINVAL;
-	if (clock == CLOCK_REALTIME) {
-		*out = *abs;
-		return 0;
-	}
-	if (clock_gettime(clock, &now)) return errno;
-	if (clock_gettime(CLOCK_REALTIME, &base)) return errno;
-	sec = (long long)abs->tv_sec - now.tv_sec;
-	nsec = (long long)abs->tv_nsec - now.tv_nsec;
-	if (nsec < 0) {
-		nsec += 1000000000;
-		sec--;
-	}
-	sec += base.tv_sec;
-	nsec += base.tv_nsec;
-	if (nsec >= 1000000000) {
-		nsec -= 1000000000;
-		sec++;
-	}
-	if (sec < 0) sec = 0;
-	out->tv_sec = (time_t)sec;
-	out->tv_nsec = (long)nsec;
-	return 0;
-}
+ * musl's timed waits use.  Shared with pthread_clock.c (same DSO). */
+extern int g2m_deadline_convert(clockid_t clock, clockid_t to,
+			       const struct timespec *abs,
+			       struct timespec *out)
+	__attribute__((visibility("hidden")));
 
 G2M_EXPORT int pthread_clockjoin_np(pthread_t thread, void **thread_return,
 				   clockid_t clock,
@@ -295,7 +268,7 @@ G2M_EXPORT int pthread_clockjoin_np(pthread_t thread, void **thread_return,
 		return EINVAL;
 	if (!abstime)
 		return pthread_join(thread, thread_return);
-	r = g2m_ext_to_realtime(clock, abstime, &rt);
+	r = g2m_deadline_convert(clock, CLOCK_REALTIME, abstime, &rt);
 	if (r) return r;
 	return pthread_timedjoin_np(thread, thread_return, &rt);
 }

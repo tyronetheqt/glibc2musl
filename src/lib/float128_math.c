@@ -313,6 +313,12 @@ G2M_EXPORT f128 ynf128(int n, f128 x)
 }
 
 
+/*
+ * GCC's -fanalyzer does not model the _Complex return value of the long
+ * double builtins and reports these wrappers as returning an uninitialized
+ * value; the results are checked against the long double routines in
+ * tests/float128_math.c.
+ */
 #define F128_COMPLEX(name, ldname) \
 	G2M_EXPORT cf128 name(cf128 z) \
 	{ \
@@ -358,11 +364,9 @@ G2M_EXPORT f128 cabsf128(cf128 z)
  */
 G2M_EXPORT int strfromf128(char *s, size_t n, const char *format, f128 fp)
 {
-	char fmt[32];
 	const char *p;
 	int precision = -1;
 	char conv;
-	int len;
 
 	if (!format) {
 		errno = EINVAL;
@@ -390,30 +394,38 @@ G2M_EXPORT int strfromf128(char *s, size_t n, const char *format, f128 fp)
 			p++;
 		}
 	}
-	conv = *p++;
+	conv = *p;
+	if (conv == '\0') {
+		errno = EINVAL;
+		return -1;
+	}
+	p++;
 	if (*p != '\0') {
 		errno = EINVAL;
 		return -1;
 	}
+
 	switch (conv) {
-	case 'a': case 'A': case 'e': case 'E':
-	case 'f': case 'F': case 'g': case 'G':
-		break;
+	case 'a':
+		return snprintf(s, n, "%.*La", precision, to_ld(fp));
+	case 'A':
+		return snprintf(s, n, "%.*LA", precision, to_ld(fp));
+	case 'e':
+		return snprintf(s, n, "%.*Le", precision, to_ld(fp));
+	case 'E':
+		return snprintf(s, n, "%.*LE", precision, to_ld(fp));
+	case 'f':
+		return snprintf(s, n, "%.*Lf", precision, to_ld(fp));
+	case 'F':
+		return snprintf(s, n, "%.*LF", precision, to_ld(fp));
+	case 'g':
+		return snprintf(s, n, "%.*Lg", precision, to_ld(fp));
+	case 'G':
+		return snprintf(s, n, "%.*LG", precision, to_ld(fp));
 	default:
 		errno = EINVAL;
 		return -1;
 	}
-
-	if (precision >= 0)
-		len = snprintf(fmt, sizeof fmt, "%%.%dL%c", precision, conv);
-	else
-		len = snprintf(fmt, sizeof fmt, "%%L%c", conv);
-	if (len < 0 || (size_t)len >= sizeof fmt) {
-		errno = EINVAL;
-		return -1;
-	}
-
-	return snprintf(s, n, fmt, to_ld(fp));
 }
 
 /*
@@ -506,6 +518,6 @@ G2M_EXPORT f128 __strtof128_nan(const char *nptr, char **endptr)
 	if (negative)
 		u.w.hi |= 0x8000000000000000ULL;
 	if (endptr)
-		*endptr = (char *)p;
+		*endptr = (char *)(uintptr_t)p;
 	return u.f;
 }

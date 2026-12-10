@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <link.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,6 +71,198 @@ static int check_xpg_strerror_r(void)
 	return 0;
 }
 
+/*
+ * dladdr1 must agree with dladdr on the symbol it names, and the SYMENT
+ * entry must belong to the object LINKMAP reports.  A symbol deep in libc's
+ * dynamic table exercises the GNU-hash path; unknown flags leave EXTRA
+ * untouched like glibc.
+ */
+struct sym_object {
+	uintptr_t address;
+	uintptr_t base;
+};
+
+static int sym_object_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+	struct sym_object *o = data;
+	(void)size;
+
+	for (int i = 0; i < info->dlpi_phnum; i++) {
+		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+		uintptr_t start;
+
+		if (ph->p_type != PT_LOAD) continue;
+		start = info->dlpi_addr + ph->p_vaddr;
+		if (o->address >= start && o->address < start + ph->p_memsz) {
+			o->base = info->dlpi_addr;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int check_dladdr1(void)
+{
+	Dl_info info;
+	struct sym_object o;
+	ElfW(Sym) *sym;
+	void *extra, *h, *m;
+
+	h = dlopen("libc.so.6", RTLD_NOLOAD | RTLD_LAZY);
+	if (!h) return 40;
+	m = dlsym(h, "malloc");
+	if (!m) return 41;
+
+	/* Flags 0 and unknown flags leave EXTRA untouched. */
+	extra = (void *)0x1234;
+	if (!dladdr1(m, &info, &extra, 0)) return 42;
+	if (extra != (void *)0x1234) return 43;
+	if (!dladdr1(m, &info, &extra, 9999)) return 44;
+	if (extra != (void *)0x1234) return 45;
+
+	extra = NULL;
+	if (!dladdr1(m, &info, &extra, RTLD_DL_SYMENT)) return 46;
+	sym = extra;
+	if (!sym) return 47;
+	if (!info.dli_sname || strcmp(info.dli_sname, "malloc") != 0) return 48;
+
+	/* The entry is the one dladdr named: same offset from the object base. */
+	memset(&o, 0, sizeof o);
+	o.address = (uintptr_t)m;
+	if (!dl_iterate_phdr(sym_object_cb, &o)) return 49;
+	if (sym->st_value != o.address - o.base) return 50;
+
+	/* The LINKMAP flag describes the same object. */
+	extra = NULL;
+	if (!dladdr1(m, &info, &extra, RTLD_DL_LINKMAP)) return 51;
+	if (!extra || ((struct link_map *)extra)->l_addr != o.base) return 52;
+	dlclose(h);
+	return 0;
+}
+
+/*
+ * dladdr1's link-map snapshots are published with a CAS into a never-freed
+ * list.  Concurrent lookups of the same object must all observe fully built
+ * entries, and lookups of different objects must not disturb each other.
+ */
+#define MISC_THREADS 8
+#define MISC_ROUNDS 300
+
+struct misc_worker {
+	int bad;
+};
+
+static void *dladdr1_worker(void *arg)
+{
+	struct misc_worker *w = arg;
+	int i;
+
+	for (i = 0; i < MISC_ROUNDS; i++) {
+		Dl_info info;
+		struct sym_object o;
+		struct link_map *lm;
+		ElfW(Sym) *sym;
+		void *extra;
+
+		memset(&o, 0, sizeof o);
+		o.address = (uintptr_t)malloc;
+		if (!dl_iterate_phdr(sym_object_cb, &o)) {
+			w->bad++;
+			continue;
+		}
+		extra = NULL;
+		if (!dladdr1((void *)malloc, &info, &extra,
+			     RTLD_DL_LINKMAP)) {
+			w->bad++;
+			continue;
+		}
+		lm = extra;
+		if (!lm || lm->l_addr != o.base)
+			w->bad++;
+
+		extra = NULL;
+		if (!dladdr1((void *)malloc, &info, &extra,
+			     RTLD_DL_SYMENT)) {
+			w->bad++;
+			continue;
+		}
+		sym = extra;
+		if (!sym || sym->st_value != o.address - o.base)
+			w->bad++;
+	}
+	return NULL;
+}
+
+static int check_dladdr1_threads(void)
+{
+	pthread_t th[MISC_THREADS];
+	struct misc_worker w[MISC_THREADS];
+	int i;
+
+	memset(w, 0, sizeof w);
+	for (i = 0; i < MISC_THREADS; i++)
+		if (pthread_create(&th[i], NULL, dladdr1_worker, &w[i]))
+			return 60;
+	for (i = 0; i < MISC_THREADS; i++) {
+		if (pthread_join(th[i], NULL))
+			return 61;
+		if (w[i].bad)
+			return 62;
+	}
+	return 0;
+}
+
+/*
+ * __cxa_thread_atexit_impl chains destructors in a per-thread list under a
+ * pthread key.  Threads registering destructors concurrently must each run
+ * exactly their own at exit.
+ */
+typedef int (*thread_atexit_fn)(void (*)(void *), void *, void *);
+
+static int tls_dtor_count;
+static thread_atexit_fn tls_atexit;
+
+static void tls_dtor(void *obj)
+{
+	(void)obj;
+	__atomic_add_fetch(&tls_dtor_count, 1, __ATOMIC_RELAXED);
+}
+
+static void *tls_worker(void *arg)
+{
+	int i;
+
+	(void)arg;
+	for (i = 0; i < 100; i++)
+		if (tls_atexit(tls_dtor, NULL, NULL) != 0)
+			return (void *)1;
+	return NULL;
+}
+
+static int check_thread_atexit(void)
+{
+	pthread_t th[MISC_THREADS];
+	void *ret;
+	int i;
+
+	*(void **)(&tls_atexit) = dlsym(RTLD_DEFAULT,
+				       "__cxa_thread_atexit_impl");
+	if (!tls_atexit)
+		return 0;
+	tls_dtor_count = 0;
+	for (i = 0; i < MISC_THREADS; i++)
+		if (pthread_create(&th[i], NULL, tls_worker, NULL))
+			return 63;
+	for (i = 0; i < MISC_THREADS; i++) {
+		if (pthread_join(th[i], &ret) || ret != NULL)
+			return 64;
+	}
+	if (__atomic_load_n(&tls_dtor_count, __ATOMIC_RELAXED)
+	    != MISC_THREADS * 100)
+		return 65;
+	return 0;
+}
+
 int main(void)
 {
 	char *c = canonicalize_file_name("/tmp/..");
@@ -92,6 +287,15 @@ int main(void)
 	if (rc) return rc;
 
 	rc = check_xpg_strerror_r();
+	if (rc) return rc;
+
+	rc = check_dladdr1();
+	if (rc) return rc;
+
+	rc = check_dladdr1_threads();
+	if (rc) return rc;
+
+	rc = check_thread_atexit();
 	if (rc) return rc;
 
 	/* Modern glibc keeps these compatibility entry points private. */

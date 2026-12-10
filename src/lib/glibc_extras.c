@@ -33,6 +33,7 @@ G2M_EXPORT size_t __strftime_l(char *s, size_t maxsize, const char *format,
 {
 	if (!loc)
 		return strftime(s, maxsize, format, tp);
+	/* FORMAT is the caller's strftime format; this is a passthrough.  */
 	return strftime_l(s, maxsize, format, tp, loc);
 }
 

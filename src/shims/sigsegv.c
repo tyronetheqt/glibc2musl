@@ -5,7 +5,8 @@
  * overflow handler.  Stack overflow detection is a heuristic: a fault is
  * reported as overflow only when its address is within one MiB below, or one
  * page above, the interrupted stack pointer.  If no handler claims the fault,
- * the previous disposition is restored and the signal is re-raised.
+ * the previous disposition is restored and the faulting instruction is
+ * retried under it.
  *
  * The alternate signal stack is supplied by the caller and never freed here.
  * State is process-wide and not thread-safe, like the original library.
@@ -35,7 +36,6 @@ static g2m_sigsegv_handler_t segv_handler;
 static g2m_stackoverflow_handler_t overflow_handler;
 static stack_t old_altstack;
 static int altstack_installed;
-static volatile sig_atomic_t in_handler;
 
 static int stack_fault(void *addr, ucontext_t *uc)
 {
@@ -57,23 +57,22 @@ static void fault_handler(int sig, siginfo_t *info, void *context)
 	void *addr = info ? info->si_addr : NULL;
 	ucontext_t *uc = context;
 
-	/* A fault inside a handler cannot be handled safely again. */
-	if (in_handler)
-		_exit(127);
-	in_handler = 1;
-
 	if (overflow_handler && stack_fault(addr, uc))
 		overflow_handler(0, uc, NULL);
 	else if (segv_handler)
 		segv_handler(addr, 1);
 
-	in_handler = 0;
-
 	/* The handler returned without recovering: chain to what was there. */
 	if (actions_installed) {
 		struct sigaction *old = sig == SIGBUS ? &old_bus : &old_segv;
 
-		sigaction(sig, old, NULL);
+		/*
+		 * Returning retries the faulting instruction with the old
+		 * disposition installed.  The signal is blocked while this
+		 * handler runs, so kill() below could never deliver it.
+		 */
+		if (sigaction(sig, old, NULL) == 0)
+			return;
 	}
 	kill(getpid(), sig);
 	_exit(127);
@@ -106,8 +105,10 @@ static void uninstall_actions_if_unused(void)
 {
 	if (!actions_installed || segv_handler || overflow_handler)
 		return;
-	sigaction(SIGSEGV, &old_segv, NULL);
-	sigaction(SIGBUS, &old_bus, NULL);
+	/* Keep the state if the old actions could not be restored. */
+	if (sigaction(SIGSEGV, &old_segv, NULL) < 0 ||
+	    sigaction(SIGBUS, &old_bus, NULL) < 0)
+		return;
 	actions_installed = 0;
 }
 
@@ -141,7 +142,8 @@ G2M_EXPORT int stackoverflow_install_handler(
 		return -1;
 	}
 	if (altstack_installed) {
-		sigaltstack(&old_altstack, NULL);
+		if (sigaltstack(&old_altstack, NULL) < 0)
+			return -1;
 		altstack_installed = 0;
 		overflow_handler = NULL;
 	}
@@ -152,7 +154,10 @@ G2M_EXPORT int stackoverflow_install_handler(
 	ss.ss_size = extra_stack_size;
 	ss.ss_flags = 0;
 	if (sigaltstack(&ss, &old_altstack) < 0) {
+		int saved = errno;
+
 		uninstall_actions_if_unused();
+		errno = saved;
 		return -1;
 	}
 	altstack_installed = 1;
@@ -164,7 +169,8 @@ G2M_EXPORT int stackoverflow_deinstall_handler(void)
 {
 	if (!altstack_installed)
 		return 0;
-	sigaltstack(&old_altstack, NULL);
+	if (sigaltstack(&old_altstack, NULL) < 0)
+		return -1;
 	altstack_installed = 0;
 	overflow_handler = NULL;
 	uninstall_actions_if_unused();

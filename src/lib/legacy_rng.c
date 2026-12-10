@@ -584,6 +584,10 @@ G2M_EXPORT int printf_size (FILE *fp, const struct g2m_printf_info *info,
 		int need;
 		int r;
 
+		/* fmt is built from the fixed template
+		 * "%[flags]*.*[L]f", never from user input; the
+		 * arguments passed below match it (width, precision,
+		 * then the double or long double value).  */
 		*p++ = '%';
 		if (info->left)
 			*p++ = '-';

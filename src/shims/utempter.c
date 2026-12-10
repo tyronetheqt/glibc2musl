@@ -65,6 +65,17 @@ static void added_delete(int fd)
 	}
 }
 
+/* Copy SRC into the fixed-size utmpx field DST, always NUL-terminating. */
+static void copy_field(char *dst, size_t dstsize, const char *src)
+{
+	size_t n = strlen(src);
+
+	if (n >= dstsize)
+		n = dstsize - 1;
+	memcpy(dst, src, n);
+	dst[n] = '\0';
+}
+
 static int line_for_fd(int fd, char *line, size_t size)
 {
 	char *name = ttyname(fd);
@@ -97,7 +108,7 @@ static void fill_record(struct utmpx *u, const char *line, const char *user,
 	memset(u, 0, sizeof *u);
 	u->ut_type = type;
 	u->ut_pid = getpid();
-	strncpy(u->ut_line, line, sizeof u->ut_line - 1);
+	copy_field(u->ut_line, sizeof u->ut_line, line);
 	set_id(u, line);
 	strncpy(u->ut_user, user, sizeof u->ut_user - 1);
 	if (host)
@@ -177,7 +188,7 @@ static int remove_record(int fd, int only_added)
 
 	memset(&key, 0, sizeof key);
 	key.ut_type = USER_PROCESS;
-	strncpy(key.ut_line, line, sizeof key.ut_line - 1);
+	copy_field(key.ut_line, sizeof key.ut_line, line);
 	set_id(&key, line);
 
 	if (utmpxname(G2M_UTMP_PATH) < 0)

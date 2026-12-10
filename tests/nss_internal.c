@@ -12,12 +12,14 @@
 #include <netdb.h>
 #include <netinet/ether.h>
 #include <nss.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 
@@ -86,6 +88,9 @@ struct __netgrent {
 
 extern enum nss_status _nss_netgroup_parseline(char **, struct __netgrent *,
 					       char *, size_t, int *);
+extern enum nss_status _nss_files_setnetgrent(const char *,
+					      struct __netgrent *);
+extern enum nss_status _nss_files_endnetgrent(struct __netgrent *);
 
 /* nss_files ethers entry (glibc include/netinet/ether.h). */
 struct etherent {
@@ -487,6 +492,59 @@ test_netgroup_parse(void)
 	check_status("netgroup end status", status, NSS_STATUS_RETURN);
 }
 
+/*
+ * _nss_files_setnetgrent reallocates its data buffer as it copies a logical
+ * line.  Feed it a line that needs several growth steps (the initial buffer
+ * is 512 bytes) plus a backslash continuation, and check the result.
+ */
+static void
+test_netgroup_setent(void)
+{
+	char path[] = "/tmp/g2m-netgroup-XXXXXX";
+	char line[4096];
+	struct __netgrent ng;
+	enum nss_status status;
+	size_t off = 0;
+	int fd, i;
+
+	fd = mkstemp(path);
+	check_int("mkstemp netgroup", fd >= 0, 1);
+	if (fd < 0)
+		return;
+	off += (size_t)snprintf(line + off, sizeof(line) - off, "grp");
+	for (i = 0; i < 40; i++)
+		off += (size_t)snprintf(line + off, sizeof(line) - off,
+				       " (h%d,u%d,d%d)", i, i, i);
+	off += (size_t)snprintf(line + off, sizeof(line) - off,
+			       " (hc,uc,dc) \\\n (hd,ud,dd)\n");
+	check_int("write netgroup", write(fd, line, off), (long long)off);
+	close(fd);
+	setenv("G2M_NETGROUP_FILE", path, 1);
+
+	memset(&ng, 0, sizeof(ng));
+	status = _nss_files_setnetgrent("grp", &ng);
+	check_status("netgroup setent", status, NSS_STATUS_SUCCESS);
+	check_nonnull("netgroup data", ng.data);
+	check_int("netgroup data grew past 512", ng.data_size > 512, 1);
+	if (ng.data != NULL) {
+		check_int("netgroup data prefix",
+			  strncmp(ng.data, "(h0,u0,d0)", 10), 0);
+		check_nonnull("netgroup continuation",
+			      strstr(ng.data, "(hd,ud,dd)"));
+	}
+	check_status("netgroup endent", _nss_files_endnetgrent(&ng),
+		     NSS_STATUS_SUCCESS);
+	check_int("netgroup data released", ng.data == NULL, 1);
+
+	memset(&ng, 0, sizeof(ng));
+	status = _nss_files_setnetgrent("missing", &ng);
+	check_status("netgroup missing", status, NSS_STATUS_NOTFOUND);
+	check_int("netgroup missing data", ng.data == NULL, 1);
+
+	unsetenv("G2M_NETGROUP_FILE");
+	unlink(path);
+}
+
 
 static void
 test_ethers(void)
@@ -532,6 +590,202 @@ test_ethers(void)
 	unlink(path);
 }
 
+/*
+ * Concurrency: the database action lists are published under a mutex and
+ * each nss_files stream is serialized by its own lock.  Hammer both from
+ * several threads, with one thread replacing the hosts action list, which
+ * exercises pointer publication while readers iterate the old list.
+ */
+#define NSS_THREADS 8
+#define NSS_ROUNDS 300
+
+struct nss_worker {
+	int bad;
+	int configure;
+};
+
+static void *
+nss_database_worker(void *arg)
+{
+	struct nss_worker *w = arg;
+	int i;
+
+	for (i = 0; i < NSS_ROUNDS; i++) {
+		nss_action_list list = NULL;
+		void *fct = NULL;
+
+		if (!__nss_database_get(nss_database_hosts, &list)
+		    || list == NULL)
+			w->bad++;
+		else if (__nss_lookup_function(list,
+					       "gethostbyname2_r") == NULL)
+			w->bad++;
+		if (__nss_lookup(&list, "gethostbyname2_r", NULL, &fct) != 0
+		    || fct == NULL)
+			w->bad++;
+		if (w->configure
+		    && __nss_configure_lookup("hosts",
+					      (i & 1) ? "files dns" : "files"))
+			w->bad++;
+	}
+	return NULL;
+}
+
+static void *
+nss_files_worker(void *arg)
+{
+	struct nss_worker *w = arg;
+	int i;
+
+	for (i = 0; i < NSS_ROUNDS; i++) {
+		struct nss_files_per_file_data *data = NULL;
+		char line[128];
+		int err = 0, herr = 0;
+
+		if (__nss_files_data_open(&data, nss_file_pwent,
+					  "/etc/passwd", &err,
+					  &herr) != NSS_STATUS_SUCCESS) {
+			w->bad++;
+			continue;
+		}
+		(void)fgets(line, sizeof line, data->stream);
+		__nss_files_data_put(data);
+	}
+	return NULL;
+}
+
+static void
+test_concurrent(void)
+{
+	pthread_t th[NSS_THREADS];
+	struct nss_worker w[NSS_THREADS];
+	int i;
+
+	for (i = 0; i < NSS_THREADS; i++) {
+		memset(&w[i], 0, sizeof w[i]);
+		w[i].configure = i == 0;
+		check_int("concurrent thread create",
+			  pthread_create(&th[i], NULL,
+					 (i & 1) ? nss_files_worker
+						 : nss_database_worker,
+					 &w[i]),
+			  0);
+	}
+	for (i = 0; i < NSS_THREADS; i++) {
+		check_int("concurrent thread join",
+			  pthread_join(th[i], NULL), 0);
+		check_int("concurrent worker errors", w[i].bad, 0);
+	}
+}
+
+/*
+ * fork() while another thread holds a per-file lock.  The child must not
+ * inherit that lock locked; the atfork child handler reinitializes the
+ * shim's locks.  A child that deadlocks is killed by its alarm, which the
+ * parent reports as a failed exit status.
+ */
+static volatile int fork_ready;
+static volatile int fork_release;
+
+static void *
+fork_holder(void *arg)
+{
+	struct nss_files_per_file_data *data = NULL;
+	char line[128];
+	int err = 0, herr = 0;
+
+	(void)arg;
+	if (__nss_files_data_open(&data, nss_file_pwent, "/etc/passwd",
+				  &err, &herr) != NSS_STATUS_SUCCESS)
+		return NULL;
+	(void)fgets(line, sizeof line, data->stream);
+	__atomic_store_n(&fork_ready, 1, __ATOMIC_RELEASE);
+	while (!__atomic_load_n(&fork_release, __ATOMIC_ACQUIRE))
+		usleep(1000);
+	__nss_files_data_put(data);
+	return NULL;
+}
+
+static void *
+fork_toggle(void *arg)
+{
+	int i;
+
+	(void)arg;
+	for (i = 0; i < 2000; i++)
+		__nss_configure_lookup("hosts", (i & 1) ? "files dns" : "files");
+	return NULL;
+}
+
+static void
+test_fork_locks(void)
+{
+	pthread_t holder, toggler;
+	int i;
+
+	/* Warm the paths the child takes so it needs no allocation there:
+	 * a fork child may inherit a malloc lock held by a vanished thread. */
+	{
+		struct nss_files_per_file_data *data = NULL;
+		nss_action_list list = NULL;
+		char line[128];
+		int err = 0, herr = 0;
+
+		if (__nss_files_data_open(&data, nss_file_pwent,
+					  "/etc/passwd", &err,
+					  &herr) == NSS_STATUS_SUCCESS) {
+			(void)fgets(line, sizeof line, data->stream);
+			__nss_files_data_put(data);
+		}
+		(void)__nss_database_get(nss_database_hosts, &list);
+	}
+
+	__atomic_store_n(&fork_ready, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&fork_release, 0, __ATOMIC_RELAXED);
+	check_int("fork holder create",
+		  pthread_create(&holder, NULL, fork_holder, NULL), 0);
+	check_int("fork toggle create",
+		  pthread_create(&toggler, NULL, fork_toggle, NULL), 0);
+	while (!__atomic_load_n(&fork_ready, __ATOMIC_ACQUIRE))
+		usleep(1000);
+
+	for (i = 0; i < 10; i++) {
+		pid_t pid = fork();
+		int status = 0;
+
+		check_int("fork", pid >= 0, 1);
+		if (pid == 0) {
+			struct nss_files_per_file_data *data = NULL;
+			nss_action_list list = NULL;
+			char line[128];
+			int err = 0, herr = 0;
+
+			alarm(10);
+			if (!__nss_database_get(nss_database_hosts, &list)
+			    || list == NULL)
+				_exit(1);
+			if (__nss_files_data_open(&data, nss_file_pwent,
+						  "/etc/passwd", &err,
+						  &herr) != NSS_STATUS_SUCCESS)
+				_exit(2);
+			(void)fgets(line, sizeof line, data->stream);
+			__nss_files_data_put(data);
+			_exit(0);
+		}
+		if (pid > 0) {
+			check_int("fork waitpid", waitpid(pid, &status, 0), pid);
+			check_int("fork child exit",
+				  WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+				  0);
+		}
+	}
+
+	__atomic_store_n(&fork_release, 1, __ATOMIC_RELEASE);
+	check_int("fork holder join", pthread_join(holder, NULL), 0);
+	check_int("fork toggle join", pthread_join(toggler, NULL), 0);
+}
+
+
 int
 main(void)
 {
@@ -543,7 +797,10 @@ main(void)
 	test_data_plumbing();
 	test_readline();
 	test_netgroup_parse();
+	test_netgroup_setent();
 	test_ethers();
+	test_concurrent();
+	test_fork_locks();
 
 	if (failures != 0) {
 		printf("%d FAIL line(s)\n", failures);

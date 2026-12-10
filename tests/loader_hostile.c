@@ -1,0 +1,581 @@
+/*
+ * loader_hostile.c -- malformed-ELF and hostile-invocation regressions for
+ * the glibc2musl loader stub (src/loader/loader.c).
+ *
+ * The loader is the ELF interpreter entry: the kernel parses a program's
+ * headers before handing control to it, and in direct mode it passes the
+ * program to musl's loader.  This fixture generates a minimal hostile ELF
+ * corpus in a temporary directory and forks/execs the loader stub on each
+ * input, in both direct and --verify modes, asserting clean rejection: the
+ * loader must never die from a signal or hang.  It also covers the edges
+ * the stub itself handles: an interpreter invocation with argc == 0, an
+ * inherited SIGCHLD ignored across --verify, and G2M_MUSL_LOADER naming the
+ * program itself (which used to re-exec forever).
+ *
+ * Returns 77 when the loader stub is not built (tests/run.sh skips).
+ */
+#define _GNU_SOURCE
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failures;
+
+#define CHECK(cond)							\
+	do {								\
+		if (!(cond)) {						\
+			fprintf(stderr, "FAIL %s:%d: %s\n",		\
+				__FILE__, __LINE__, #cond);		\
+			failures++;					\
+		}							\
+	} while (0)
+
+#define TIMEOUT_MS 3000
+
+static char tmpdir[512];
+static char loadpath[1024];
+static char shimdir[1024];
+static char written[64][64];
+static int nwritten;
+
+/* Wait for PID with a bounded timeout.  Returns 0 when it was reaped (the
+ * wait status is stored in *status), 1 when it had to be killed (hang). */
+static int wait_timeout(pid_t pid, int *status)
+{
+	int i;
+
+	for (i = 0; i < TIMEOUT_MS / 10; i++) {
+		struct timespec ts = { 0, 10 * 1000 * 1000 };
+		pid_t r = waitpid(pid, status, WNOHANG);
+
+		if (r == pid)
+			return 0;
+		if (r < 0 && errno != EINTR)
+			break;
+		nanosleep(&ts, NULL);
+	}
+	kill(pid, SIGKILL);
+	while (waitpid(pid, status, 0) < 0 && errno == EINTR)
+		;
+	return 1;
+}
+
+/* Run argv (argv[0] is the loader) and report exit status, signal and hang.
+ * Returns the exit status, or -1 for a signal/timeout. */
+static int run_argv(char *const argv[], int *hang, int *sig)
+{
+	pid_t pid;
+	int status = 0;
+
+	*hang = 0;
+	*sig = 0;
+	pid = fork();
+	if (pid == 0) {
+		int fd = open("/dev/null", O_WRONLY);
+		if (fd >= 0) {
+			dup2(fd, 1);
+			dup2(fd, 2);
+			if (fd > 2)
+				close(fd);
+		}
+		execv(loadpath, argv);
+		_exit(127);
+	}
+	if (pid < 0)
+		return -1;
+	if (wait_timeout(pid, &status)) {
+		*hang = 1;
+		return -1;
+	}
+	if (WIFSIGNALED(status)) {
+		*sig = WTERMSIG(status);
+		return -1;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* Like run_argv, but argv may be NULL and execve is a raw syscall so the
+ * shim's exec wrappers are not part of what is tested. */
+static int run_raw(char *const argv[], int *hang, int *sig)
+{
+	pid_t pid;
+	int status = 0;
+
+	*hang = 0;
+	*sig = 0;
+	pid = fork();
+	if (pid == 0) {
+		int fd = open("/dev/null", O_WRONLY);
+		if (fd >= 0) {
+			dup2(fd, 1);
+			dup2(fd, 2);
+			if (fd > 2)
+				close(fd);
+		}
+		syscall(SYS_execve, loadpath, argv, environ);
+		_exit(127);
+	}
+	if (pid < 0)
+		return -1;
+	if (wait_timeout(pid, &status)) {
+		*hang = 1;
+		return -1;
+	}
+	if (WIFSIGNALED(status)) {
+		*sig = WTERMSIG(status);
+		return -1;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static size_t put_ehdr(unsigned char *buf, unsigned char class_,
+		       unsigned char data, unsigned char version,
+		       uint16_t type, uint16_t machine, uint64_t entry,
+		       uint64_t phoff, uint16_t phentsize, uint16_t phnum)
+{
+	Elf64_Ehdr eh;
+
+	memset(&eh, 0, sizeof eh);
+	memcpy(eh.e_ident, ELFMAG, SELFMAG);
+	eh.e_ident[EI_CLASS] = class_;
+	eh.e_ident[EI_DATA] = data;
+	eh.e_ident[EI_VERSION] = version;
+	eh.e_ident[EI_OSABI] = ELFOSABI_SYSV;
+	eh.e_type = type;
+	eh.e_machine = machine;
+	eh.e_version = EV_CURRENT;
+	eh.e_entry = entry;
+	eh.e_phoff = phoff;
+	eh.e_ehsize = sizeof eh;
+	eh.e_phentsize = phentsize;
+	eh.e_phnum = phnum;
+	memcpy(buf, &eh, sizeof eh);
+	return sizeof eh;
+}
+
+static size_t put_phdr(unsigned char *buf, uint32_t type, uint32_t flags,
+		       uint64_t offset, uint64_t vaddr, uint64_t filesz,
+		       uint64_t memsz, uint64_t align)
+{
+	Elf64_Phdr ph;
+
+	memset(&ph, 0, sizeof ph);
+	ph.p_type = type;
+	ph.p_flags = flags;
+	ph.p_offset = offset;
+	ph.p_vaddr = vaddr;
+	ph.p_paddr = vaddr;
+	ph.p_filesz = filesz;
+	ph.p_memsz = memsz;
+	ph.p_align = align;
+	memcpy(buf, &ph, sizeof ph);
+	return sizeof ph;
+}
+
+#define PH(n) ((uint64_t)(n) * sizeof(Elf64_Phdr))
+
+static void write_case(const char *name, const unsigned char *data, size_t len)
+{
+	char path[1024];
+	int fd;
+
+	snprintf(path, sizeof path, "%s/%s", tmpdir, name);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	CHECK(fd >= 0);
+	if (fd < 0)
+		return;
+	if (len && write(fd, data, len) != (ssize_t)len)
+		CHECK(!"short write");
+	close(fd);
+	if (nwritten < (int)(sizeof written / sizeof written[0]))
+		snprintf(written[nwritten++], sizeof written[0], "%s", name);
+}
+
+/* Run one hostile program through the loader, directly and with --verify. */
+static void check_elf(const char *name)
+{
+	char path[1024];
+	char *direct[] = { loadpath, path, NULL };
+	char *verify[] = { loadpath, "--verify", path, NULL };
+	int hang, sig, rc;
+
+	snprintf(path, sizeof path, "%s/%s", tmpdir, name);
+
+	rc = run_argv(direct, &hang, &sig);
+	CHECK(!hang);
+	CHECK(sig == 0);
+	CHECK(rc > 0);	/* malformed input must not be accepted */
+
+	rc = run_argv(verify, &hang, &sig);
+	CHECK(!hang);
+	CHECK(sig == 0);
+	CHECK(rc == 0 || rc == 1);	/* --verify maps the result to 0/1 */
+}
+
+/* A kernel-accepted ET_EXEC whose PT_INTERP is the loader stub. */
+static size_t build_interp_elf(unsigned char *buf, size_t cap)
+{
+	const char *interp = loadpath;
+	size_t ilen = strlen(interp) + 1;
+	size_t phoff = sizeof(Elf64_Ehdr);
+	size_t ioff = phoff + PH(2);
+	size_t total = ioff + ilen;
+
+	if (total > cap)
+		return 0;
+	put_ehdr(buf, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		 EM_X86_64, 0x400078, phoff, sizeof(Elf64_Phdr), 2);
+	put_phdr(buf + phoff, PT_LOAD, PF_R | PF_X, 0, 0x400000,
+		 total, total, 0x1000);
+	put_phdr(buf + phoff + PH(1), PT_INTERP, PF_R, ioff, 0,
+		 ilen, ilen, 0);
+	memcpy(buf + ioff, interp, ilen);
+	return total;
+}
+
+/* A valid program reachable only through a 4095-byte path: readlink of
+ * /proc/self/exe must fill PATH_MAX without being mistaken for truncation.
+ * The old buffer check rejected the maximum legal path with
+ * "cannot resolve /proc/self/exe". */
+static void check_long_path(const unsigned char *elf, size_t len)
+{
+	char cwd[1024], abs[4096], comp[201], fname[256], err[512];
+	int depth = 0, i, pfd[2] = { -1, -1 }, status = 0;
+	pid_t pid;
+	ssize_t got;
+	size_t need;
+
+	if (!getcwd(cwd, sizeof cwd) || chdir(tmpdir) != 0)
+		return;
+	snprintf(abs, sizeof abs, "%s", tmpdir);
+	memset(comp, 'd', 200);
+	comp[200] = 0;
+	while (4095 - (strlen(abs) + 1) > 255) {
+		if (mkdir(comp, 0755) != 0 || chdir(comp) != 0)
+			break;
+		strcat(abs, "/");
+		strcat(abs, comp);
+		depth++;
+	}
+	need = 4095 - strlen(abs) - 1;
+	if (need < 1 || need > 255)
+		goto cleanup;
+	memset(fname, 'f', need);
+	fname[need] = 0;
+	{
+		int fd = open(fname, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+		CHECK(fd >= 0);
+		if (fd >= 0) {
+			CHECK(write(fd, elf, len) == (ssize_t)len);
+			close(fd);
+		}
+	}
+	strcat(abs, "/");
+	strcat(abs, fname);
+	CHECK(strlen(abs) == 4095);
+	if (pipe(pfd) != 0)
+		goto cleanup;
+	pid = fork();
+	if (pid == 0) {
+		char *av[] = { abs, NULL };
+		close(pfd[0]);
+		dup2(pfd[1], 2);
+		close(pfd[1]);
+		syscall(SYS_execve, abs, av, environ);
+		_exit(127);
+	}
+	close(pfd[1]);
+	pfd[1] = -1;
+	if (pid > 0) {
+		CHECK(!wait_timeout(pid, &status));
+		CHECK(!WIFSIGNALED(status));
+		got = read(pfd[0], err, sizeof err - 1);
+		err[got > 0 ? got : 0] = 0;
+		CHECK(strstr(err, "cannot resolve /proc/self/exe") == NULL);
+	}
+	unlink(fname);
+cleanup:
+	if (pfd[0] >= 0)
+		close(pfd[0]);
+	for (i = 0; i < depth; i++) {
+		if (chdir("..") != 0)
+			break;
+		rmdir(comp);
+	}
+	(void)chdir(cwd);
+}
+
+int main(void)
+{
+	unsigned char b[8192];
+	const char *tmp = getenv("TMPDIR");
+	const char *env_loader = getenv("G2M_TEST_INTERP");
+	const char *build = getenv("BUILD");
+	const char *libdir = getenv("G2M_LIBDIR");
+	size_t n;
+	int hang, sig, rc;
+	char *argv0[] = { (char *)"", "--help", NULL };
+	char *verify_loader[] = { loadpath, "--verify", loadpath, NULL };
+	char *no_args[] = { loadpath, NULL };
+
+	if (env_loader && *env_loader)
+		snprintf(loadpath, sizeof loadpath, "%s", env_loader);
+	else if (build && *build)
+		snprintf(loadpath, sizeof loadpath,
+			 "%s/ld-linux-x86-64.so.2", build);
+	else if (libdir && *libdir) {
+		snprintf(loadpath, sizeof loadpath, "%s", libdir);
+		n = strlen(loadpath);
+		if (n > 4 && !strcmp(loadpath + n - 4, "/lib"))
+			loadpath[n - 4] = 0;
+		strncat(loadpath, "/ld-linux-x86-64.so.2",
+			sizeof loadpath - strlen(loadpath) - 1);
+	} else
+		return 77;
+
+	if (access(loadpath, X_OK) != 0) {
+		fprintf(stderr, "SKIP: loader stub not built: %s\n", loadpath);
+		return 77;
+	}
+	if (!libdir || !*libdir) {
+		snprintf(shimdir, sizeof shimdir, "%s", loadpath);
+		{
+			char *slash = strrchr(shimdir, '/');
+			if (slash)
+				*slash = 0;
+		}
+		strncat(shimdir, "/lib",
+			sizeof shimdir - strlen(shimdir) - 1);
+		setenv("G2M_LIBDIR", shimdir, 1);
+	}
+
+	snprintf(tmpdir, sizeof tmpdir, "%s/loader-hostile-XXXXXX",
+		 tmp && *tmp ? tmp : "/tmp");
+	if (!mkdtemp(tmpdir)) {
+		perror("mkdtemp");
+		return 1;
+	}
+
+	/* Header damage. */
+	put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		 EM_X86_64, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr), 0);
+	write_case("empty", b, 0);
+	write_case("truncated-header", b, 32);
+
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, 0, 0x10000, sizeof(Elf64_Phdr), 1);
+	n += put_phdr(b + n, PT_LOAD, PF_R | PF_X, 0, 0x400000,
+		      0x100, 0x100, 0x1000);
+	write_case("phoff-past-eof", b, n);
+
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr),
+		    0xffff);
+	n += put_phdr(b + n, PT_LOAD, PF_R | PF_X, 0, 0x400000,
+		      0x100, 0x100, 0x1000);
+	write_case("phnum-huge", b, n);
+
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, 0, sizeof(Elf64_Ehdr), 32, 1);
+	n += put_phdr(b + n, PT_LOAD, PF_R | PF_X, 0, 0x400000,
+		      0x100, 0x100, 0x1000);
+	write_case("phentsize-small", b, n);
+
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr), 1);
+	n += put_phdr(b + n, PT_LOAD, PF_R | PF_X, 0, 0x400000,
+		      ~(uint64_t)0, ~(uint64_t)0, 0x1000);
+	write_case("load-huge", b, n);
+
+	/* PT_INTERP damage: no terminator, then an absurd length. */
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr), 1);
+	n += put_phdr(b + n, PT_INTERP, PF_R, sizeof(Elf64_Ehdr) + PH(1),
+		      0, 8, 8, 0);
+	memcpy(b + n, "/lib64/l", 8);
+	n += 8;
+	write_case("interp-no-nul", b, n);
+
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr), 1);
+	n += put_phdr(b + n, PT_INTERP, PF_R, sizeof(Elf64_Ehdr) + PH(1),
+		      0, 0xffffffff, 0xffffffff, 0);
+	memcpy(b + n, "/lib64/ld-linux-x86-64.so.2", 27);
+	n += 27;
+	write_case("interp-huge-len", b, n);
+
+	/* PT_DYNAMIC pointing at garbage. */
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr), 1);
+	n += put_phdr(b + n, PT_DYNAMIC, PF_R, sizeof(Elf64_Ehdr) + PH(1),
+		      0x400000, 0x1000, 0x1000, 8);
+	memset(b + n, 0xa5, 512);
+	n += 512;
+	write_case("dynamic-garbage", b, n);
+
+	/* e_ident / machine mismatches. */
+	n = put_ehdr(b, ELFCLASS32, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr), 0);
+	write_case("class-32", b, n);
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2MSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr), 0);
+	write_case("data-big-endian", b, n);
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, 0, ET_EXEC,
+		    EM_X86_64, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr), 0);
+	write_case("ident-version-0", b, n);
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_386, 0, sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr), 0);
+	write_case("machine-386", b, n);
+
+	n = put_ehdr(b, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		    EM_X86_64, ~(uint64_t)0, sizeof(Elf64_Ehdr),
+		    sizeof(Elf64_Phdr), 1);
+	n += put_phdr(b + n, PT_LOAD, PF_R | PF_X, 0, 0x400000,
+		      0x100, 0x100, 0x1000);
+	write_case("entry-huge", b, n);
+
+	{
+		static const char *const names[] = {
+			"empty", "truncated-header", "phoff-past-eof",
+			"phnum-huge", "phentsize-small", "load-huge",
+			"interp-no-nul", "interp-huge-len", "dynamic-garbage",
+			"class-32", "data-big-endian", "ident-version-0",
+			"machine-386", "entry-huge"
+		};
+		size_t i;
+		for (i = 0; i < sizeof names / sizeof names[0]; i++)
+			check_elf(names[i]);
+	}
+
+	/* Interpreter entry with argc == 0 (execve with a NULL argv). */
+	n = build_interp_elf(b, sizeof b);
+	if (n) {
+		char path[1024];
+		char orig[1024];
+		int fd;
+
+		snprintf(path, sizeof path, "%s/interp-argv-null", tmpdir);
+		fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+		CHECK(fd >= 0);
+		if (fd >= 0) {
+			CHECK(write(fd, b, n) == (ssize_t)n);
+			close(fd);
+		}
+		CHECK(chmod(path, 0755) == 0);
+		strcpy(orig, loadpath);
+		strcpy(loadpath, path);
+		rc = run_raw(NULL, &hang, &sig);
+		strcpy(loadpath, orig);
+		CHECK(!hang);
+		CHECK(sig == 0);
+		CHECK(rc > 0);
+		unlink(path);
+		check_long_path(b, n);
+	}
+
+	/* argv[0] == "" with --help must not crash. */
+	rc = run_argv(argv0, &hang, &sig);
+	CHECK(!hang);
+	CHECK(sig == 0);
+	CHECK(rc == 0);
+
+	/* No program at all: usage, not a crash. */
+	rc = run_argv(no_args, &hang, &sig);
+	CHECK(!hang);
+	CHECK(sig == 0);
+	CHECK(rc == 1);
+
+	/* --verify must still report 0/1 when SIGCHLD is inherited as
+	 * SIG_IGN: the loader has to reset it before forking. */
+	{
+		pid_t pid = fork();
+		int status = 0;
+
+		if (pid == 0) {
+			int fd = open("/dev/null", O_WRONLY);
+			if (fd >= 0) {
+				dup2(fd, 1);
+				dup2(fd, 2);
+				if (fd > 2)
+					close(fd);
+			}
+			signal(SIGCHLD, SIG_IGN);
+			execv(loadpath, verify_loader);
+			_exit(127);
+		}
+		CHECK(pid > 0);
+		if (pid > 0) {
+			CHECK(!wait_timeout(pid, &status));
+			CHECK(WIFEXITED(status));
+			if (WIFEXITED(status))
+				CHECK(WEXITSTATUS(status) == 0 ||
+				      WEXITSTATUS(status) == 1);
+		}
+	}
+
+	/* G2M_MUSL_LOADER naming the interpreter program itself made the
+	 * stub re-exec itself forever when entered through PT_INTERP.  It
+	 * must be refused promptly instead. */
+	if (n) {
+		char path[1024];
+		pid_t pid;
+		int status = 0, fd;
+
+		snprintf(path, sizeof path, "%s/interp-self", tmpdir);
+		fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+		CHECK(fd >= 0);
+		if (fd >= 0) {
+			CHECK(write(fd, b, n) == (ssize_t)n);
+			close(fd);
+		}
+		CHECK(chmod(path, 0755) == 0);
+		pid = fork();
+		if (pid == 0) {
+			char *av[] = { path, NULL };
+			fd = open("/dev/null", O_WRONLY);
+			if (fd >= 0) {
+				dup2(fd, 1);
+				dup2(fd, 2);
+				if (fd > 2)
+					close(fd);
+			}
+			setenv("G2M_MUSL_LOADER", path, 1);
+			syscall(SYS_execve, path, av, environ);
+			_exit(127);
+		}
+		CHECK(pid > 0);
+		if (pid > 0) {
+			CHECK(!wait_timeout(pid, &status));
+			CHECK(WIFEXITED(status));
+			if (WIFEXITED(status))
+				CHECK(WEXITSTATUS(status) != 0);
+		}
+		unlink(path);
+	}
+
+	{
+		int i;
+		for (i = 0; i < nwritten; i++) {
+			char path[sizeof tmpdir + sizeof written[0] + 2];
+			size_t l = strlen(tmpdir);
+			memcpy(path, tmpdir, l);
+			path[l] = '/';
+			strcpy(path + l + 1, written[i]);
+			unlink(path);
+		}
+		rmdir(tmpdir);
+	}
+
+	if (failures)
+		fprintf(stderr, "loader_hostile: %d failure(s)\n", failures);
+	return failures ? 1 : 0;
+}

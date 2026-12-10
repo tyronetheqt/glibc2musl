@@ -672,6 +672,20 @@ static void test_sgent(void)
 			   g->sg_mem && g->sg_mem[2] == NULL);
 	}
 
+	/* A string pointing inside the caller's buffer but not terminated
+	 * there must be rejected instead of scanned past the buffer. */
+	{
+		char raw[32];
+		struct sgrp rb;
+		struct sgrp *rp = NULL;
+		int r;
+
+		memset(raw, 'x', sizeof raw);
+		errno = 0;
+		r = sgetsgent_r(raw, &rb, raw, sizeof raw, &rp);
+		check_int("sgetsgent_r unterminated", r, ERANGE);
+	}
+
 	/* The 9-field line from the task is a shadow entry. */
 	{
 		char sline[] = "user:hash:123:0:99999:7:0:0:0";

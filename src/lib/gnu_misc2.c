@@ -31,6 +31,9 @@
 /* Defined in src/lib/fortify.c. */
 extern void __chk_fail(void);
 
+/* The argv vector reconstructed by the start module in misc.c. */
+extern char **__libc_argv;
+
 /* Defined in src/lib/isoc23.c; the C23 _l wrappers must keep 0b support. */
 extern long long int __isoc23_strtoll(const char *, char **, int);
 extern unsigned long long int __isoc23_strtoull(const char *, char **, int);
@@ -192,7 +195,6 @@ static void g2m_init_program_name(void) __attribute__((constructor));
 
 static void g2m_init_program_name(void)
 {
-	extern char **__libc_argv;
 	char *name, *slash;
 
 	if (program_invocation_name || !__libc_argv || !__libc_argv[0])
@@ -348,8 +350,11 @@ static int g2m_copy_protoent(const char *name, int number,
 		strings += strlen(aliases[naliases]) + 1;
 		naliases++;
 	}
-	/* Strings first, then the aligned alias vector and its NULL. */
-	vec_off = (strings + align - 1) & ~(align - 1);
+	/* Strings first, then the aligned alias vector and its NULL.  Align
+	   relative to BUF itself: it is a plain char buffer and need not be
+	   pointer-aligned. */
+	vec_off = (size_t)(((uintptr_t)buf + strings + align - 1)
+			   & ~(uintptr_t)(align - 1)) - (uintptr_t)buf;
 	need = vec_off + (naliases + 1) * sizeof(char *);
 	if (need > buflen) {
 		*result = NULL;
@@ -365,7 +370,11 @@ static int g2m_copy_protoent(const char *name, int number,
 		memcpy(p, aliases[i], len);
 		p += len;
 	}
-	alias_vec = (char **)(buf + vec_off);
+	{
+		void *vp = buf + vec_off;
+
+		memcpy(&alias_vec, &vp, sizeof alias_vec);
+	}
 	p = buf + strlen(name) + 1;
 	for (i = 0; i < naliases; i++) {
 		alias_vec[i] = p;
@@ -897,13 +906,15 @@ G2M_EXPORT int srandom_r(unsigned int seed, struct random_data *buf)
 	int32_t word;
 	int degree;
 
-	if (!buf)
+	if (!buf) {
+		errno = EINVAL;
 		return -1;
-	if ((unsigned)buf->rand_type >= G2M_RAND_TYPES)
+	}
+	if ((unsigned)buf->rand_type >= G2M_RAND_TYPES || !buf->state) {
+		errno = EINVAL;
 		return -1;
+	}
 	state = buf->state;
-	if (!state)
-		return -1;
 	if (seed == 0)
 		seed = 1;
 	state[0] = (int32_t)seed;
@@ -1096,6 +1107,8 @@ static int g2m_pack_strlist(struct g2m_pool *pool, const char *name,
 		return 0;
 	while (list && list[n])
 		n++;
+	if (n > SIZE_MAX / sizeof(char *) - 1)
+		return ERANGE;
 	vec = g2m_pool_take(pool, (n + 1) * sizeof(char *), sizeof(char *));
 	if (!vec)
 		return ERANGE;
@@ -1177,6 +1190,11 @@ G2M_EXPORT int getgrent_r(struct group *result_buf, char *buf,
 	}
 	while (gr->gr_mem && gr->gr_mem[nmem])
 		nmem++;
+	if (nmem > SIZE_MAX / sizeof(char *) - 1) {
+		pthread_mutex_unlock(&lock);
+		errno = ERANGE;
+		return ERANGE;
+	}
 	pool.p = buf;
 	pool.left = buflen;
 	name = g2m_pool_put(&pool, gr->gr_name ? gr->gr_name : "");
@@ -1245,11 +1263,20 @@ static ssize_t g2m_read_logical_line(FILE *fp, char **buf, size_t *cap)
 
 	while ((n = getline(&line, &linecap, fp)) > 0) {
 		size_t l = (size_t)n;
+		size_t need;
 
-		if (used + l + 1 > *cap) {
-			size_t ncap = used + l + 1024;
-			char *p = realloc(*buf, ncap);
+		if (__builtin_add_overflow(used, l, &need) ||
+		    __builtin_add_overflow(need, (size_t)1, &need)) {
+			free(line);
+			return -1;
+		}
+		if (need > *cap) {
+			size_t ncap;
+			char *p;
 
+			if (__builtin_add_overflow(need, (size_t)1024, &ncap))
+				ncap = need;
+			p = realloc(*buf, ncap);
 			if (!p) {
 				free(line);
 				return -1;
@@ -1386,7 +1413,10 @@ static uint32_t g2m_network_number(const char *addr)
 	for (p = addr; *p; p++)
 		if (*p == '.')
 			dots++;
-	if (l + (size_t)(3 - dots) * 2 + 1 > sizeof padded)
+	/* More than three dots cannot be a valid address; rejecting them
+	   first also keeps (3 - dots) from wrapping below.  */
+	if (dots > 3
+	    || l > sizeof padded - 1 - (size_t)(3 - dots) * 2)
 		return (uint32_t)-1;
 	memcpy(padded, addr, l);
 	padded[l] = 0;

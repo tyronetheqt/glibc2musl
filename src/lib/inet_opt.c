@@ -9,6 +9,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/ip6.h>
 #include <stdint.h>
@@ -42,9 +43,26 @@ extern int setsourcefilter(int s, uint32_t interface_addr,
 			   const struct sockaddr_storage *slist);
 
 
-static int opt_align(int offset, int align)
+/* Round OFFSET up to a multiple of ALIGN.  Returns -1 instead of wrapping
+ * when the rounded value would not fit in an int. */
+static int opt_align(int offset, int align, int *out)
 {
-	return ((offset + align - 1) / align) * align;
+	if (align <= 0 || offset > INT_MAX - (align - 1))
+		return -1;
+	*out = ((offset + align - 1) / align) * align;
+	return 0;
+}
+
+/* Add PLUSY to the aligned OFFSET, rejecting a negative or overflowing
+ * result (the data pointer arithmetic below must stay in the buffer). */
+static int opt_shift(int *offset, int plusy)
+{
+	long long v = (long long)*offset + plusy;
+
+	if (v < 0 || v > INT_MAX)
+		return -1;
+	*offset = (int)v;
+	return 0;
 }
 
 G2M_EXPORT int inet6_opt_init(void *extbuf, socklen_t extlen)
@@ -291,10 +309,21 @@ G2M_EXPORT int inet6_option_append(struct cmsghdr *cmsg, const uint8_t *typep,
 		return -1;
 	}
 	cur = opt2292_offset(cmsg);
-	offset = opt_align(cur, multx) + plusy;
+	if (opt_align(cur, multx, &offset) < 0 || opt_shift(&offset, plusy) < 0) {
+		errno = EINVAL;
+		return -1;
+	}
 	opt2292_fill_pad(data, cur, offset);
-	memcpy(data + offset, typep, (size_t) typep[1] + 2);
-	end = offset + 2 + typep[1];
+	{
+		int optlen = (int) typep[1] + 2;
+
+		if (offset > INT_MAX - optlen) {
+			errno = EINVAL;
+			return -1;
+		}
+		memcpy(data + offset, typep, (size_t) optlen);
+		end = offset + optlen;
+	}
 	opt2292_pad(cmsg, end);
 	return 0;
 }
@@ -310,8 +339,15 @@ G2M_EXPORT uint8_t *inet6_option_alloc(struct cmsghdr *cmsg, int datalen,
 		return NULL;
 	}
 	cur = opt2292_offset(cmsg);
-	offset = opt_align(cur, multx) + plusy;
+	if (opt_align(cur, multx, &offset) < 0 || opt_shift(&offset, plusy) < 0) {
+		errno = EINVAL;
+		return NULL;
+	}
 	opt2292_fill_pad(data, cur, offset);
+	if (datalen > INT_MAX - offset) {
+		errno = EINVAL;
+		return NULL;
+	}
 	end = offset + datalen;
 	opt2292_pad(cmsg, end);
 	return data + offset;
@@ -426,6 +462,8 @@ G2M_EXPORT struct in6_addr *inet6_rth_getaddr(const void *bp, int index)
 	segments = rth->ip6r0_len >> 1;
 	if (index >= segments)
 		return NULL;
+	/* The routing header is caller-owned; the ABI returns a writable
+	 * pointer into it.  */
 	return (struct in6_addr *) &rth->ip6r0_addr[index];
 }
 
@@ -614,19 +652,66 @@ G2M_EXPORT int rresvport_af(int *alport, sa_family_t af)
 }
 
 
+/*
+ * The IP_MSFILTER / MCAST_MSFILTER sizes are the count times an element
+ * size plus a fixed header, and the kernel's option length is an int.
+ * Computing them in uint32_t/socklen_t arithmetic truncates for large
+ * counts and under-allocates the buffer that is then filled.  Return the
+ * exact size, or fail for a count that cannot be represented.
+ */
+static int g2m_ip_msfilter_size(uint32_t numsrc, socklen_t *lenp)
+{
+	size_t base = sizeof(struct ip_msfilter) - sizeof(struct in_addr);
+	size_t total;
+
+	if (numsrc > (SIZE_MAX - base) / sizeof(struct in_addr))
+		return -1;
+	total = base + (size_t)numsrc * sizeof(struct in_addr);
+	if (total > (size_t)INT_MAX)
+		return -1;
+	*lenp = (socklen_t)total;
+	return 0;
+}
+
+static int g2m_group_filter_size(uint32_t numsrc, socklen_t *lenp)
+{
+	size_t base = sizeof(struct group_filter) -
+		      sizeof(struct sockaddr_storage);
+	size_t total;
+
+	if (numsrc > (SIZE_MAX - base) / sizeof(struct sockaddr_storage))
+		return -1;
+	total = base + (size_t)numsrc * sizeof(struct sockaddr_storage);
+	if (total > (size_t)INT_MAX)
+		return -1;
+	*lenp = (socklen_t)total;
+	return 0;
+}
+
 G2M_EXPORT int getipv4sourcefilter(int s, struct in_addr interface_addr,
 				  struct in_addr group, uint32_t *fmode,
 				  uint32_t *numsrc, struct in_addr *slist)
 {
-	socklen_t len = IP_MSFILTER_SIZE(*numsrc);
-	struct ip_msfilter *imsf = malloc(len);
+	uint32_t requested;
+	socklen_t len;
+	struct ip_msfilter *imsf;
 
+	if (!fmode || !numsrc || (*numsrc > 0 && !slist)) {
+		errno = EINVAL;
+		return -1;
+	}
+	requested = *numsrc;
+	if (g2m_ip_msfilter_size(requested, &len) < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	imsf = malloc(len);
 	if (imsf == NULL)
 		return -1;
 	imsf->imsf_multiaddr = group;
 	imsf->imsf_interface = interface_addr;
 	imsf->imsf_fmode = 0;
-	imsf->imsf_numsrc = *numsrc;
+	imsf->imsf_numsrc = requested;
 	if (getsockopt(s, IPPROTO_IP, IP_MSFILTER, imsf, &len) < 0) {
 		int save = errno;
 
@@ -635,10 +720,13 @@ G2M_EXPORT int getipv4sourcefilter(int s, struct in_addr interface_addr,
 		return -1;
 	}
 	*fmode = imsf->imsf_fmode;
-	*numsrc = imsf->imsf_numsrc;
-	if (*numsrc > 0)
+	/* Never hand back more entries than the caller's array can hold. */
+	if (imsf->imsf_numsrc < requested)
+		requested = imsf->imsf_numsrc;
+	*numsrc = requested;
+	if (requested > 0)
 		memcpy(slist, imsf->imsf_slist,
-		       *numsrc * sizeof(struct in_addr));
+		       requested * sizeof(struct in_addr));
 	free(imsf);
 	return 0;
 }
@@ -648,10 +736,19 @@ G2M_EXPORT int setipv4sourcefilter(int s, struct in_addr interface_addr,
 				  uint32_t numsrc,
 				  const struct in_addr *slist)
 {
-	socklen_t len = IP_MSFILTER_SIZE(numsrc);
-	struct ip_msfilter *imsf = malloc(len);
+	socklen_t len;
+	struct ip_msfilter *imsf;
 	int ret;
 
+	if (numsrc > 0 && !slist) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (g2m_ip_msfilter_size(numsrc, &len) < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	imsf = malloc(len);
 	if (imsf == NULL)
 		return -1;
 	imsf->imsf_multiaddr = group;
@@ -681,9 +778,20 @@ G2M_EXPORT int getsourcefilter(int s, uint32_t interface_addr,
 			      uint32_t *fmode, uint32_t *numsrc,
 			      struct sockaddr_storage *slist)
 {
-	socklen_t len = GROUP_FILTER_SIZE(*numsrc);
-	struct group_filter *gf = malloc(len);
+	uint32_t requested;
+	socklen_t len;
+	struct group_filter *gf;
 
+	if (!group || !fmode || !numsrc || (*numsrc > 0 && !slist)) {
+		errno = EINVAL;
+		return -1;
+	}
+	requested = *numsrc;
+	if (g2m_group_filter_size(requested, &len) < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	gf = malloc(len);
 	if (gf == NULL)
 		return -1;
 	gf->gf_interface = interface_addr;
@@ -692,7 +800,7 @@ G2M_EXPORT int getsourcefilter(int s, uint32_t interface_addr,
 	       grouplen < sizeof(gf->gf_group) ? grouplen :
 						sizeof(gf->gf_group));
 	gf->gf_fmode = 0;
-	gf->gf_numsrc = *numsrc;
+	gf->gf_numsrc = requested;
 	if (getsockopt(s, sourcefilter_level(group), MCAST_MSFILTER, gf,
 		       &len) < 0) {
 		int save = errno;
@@ -702,10 +810,13 @@ G2M_EXPORT int getsourcefilter(int s, uint32_t interface_addr,
 		return -1;
 	}
 	*fmode = gf->gf_fmode;
-	*numsrc = gf->gf_numsrc;
-	if (*numsrc > 0)
+	/* Never hand back more entries than the caller's array can hold. */
+	if (gf->gf_numsrc < requested)
+		requested = gf->gf_numsrc;
+	*numsrc = requested;
+	if (requested > 0)
 		memcpy(slist, gf->gf_slist,
-		       *numsrc * sizeof(struct sockaddr_storage));
+		       requested * sizeof(struct sockaddr_storage));
 	free(gf);
 	return 0;
 }
@@ -715,10 +826,19 @@ G2M_EXPORT int setsourcefilter(int s, uint32_t interface_addr,
 			      uint32_t fmode, uint32_t numsrc,
 			      const struct sockaddr_storage *slist)
 {
-	socklen_t len = GROUP_FILTER_SIZE(numsrc);
-	struct group_filter *gf = malloc(len);
+	socklen_t len;
+	struct group_filter *gf;
 	int ret;
 
+	if (!group || (numsrc > 0 && !slist)) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (g2m_group_filter_size(numsrc, &len) < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	gf = malloc(len);
 	if (gf == NULL)
 		return -1;
 	gf->gf_interface = interface_addr;

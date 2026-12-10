@@ -191,14 +191,22 @@ static int g2m_object_needs_glibc(struct dl_phdr_info *info,
 	}
 
 	for (d = dyn; d->d_tag != DT_NULL; d++) {
-		const char *name;
+		uintptr_t at;
+		size_t avail;
 
 		if (d->d_tag != DT_NEEDED)
 			continue;
 		if (strsz && d->d_un.d_val >= strsz)
 			continue;
-		name = (const char *)(st + d->d_un.d_val);
-		if (strcmp(name, "libc.so.6") == 0)
+		if (d->d_un.d_val > hi - st)
+			continue;
+		at = st + (uintptr_t)d->d_un.d_val;
+		/* The string must be NUL-terminated inside the object's
+		 * own load range before strcmp may read it. */
+		avail = (size_t)(hi - at);
+		if (memchr((const void *)at, 0, avail) == NULL)
+			continue;
+		if (strcmp((const char *)at, "libc.so.6") == 0)
 			return 1;
 	}
 	return 0;

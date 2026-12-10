@@ -54,12 +54,15 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/auxv.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #ifndef G2M_LIBDIR
@@ -127,7 +130,20 @@ static char *concat3(const char *a, const char *b, const char *c)
 	size_t la = a ? strlen(a) : 0;
 	size_t lb = b ? strlen(b) : 0;
 	size_t lc = c ? strlen(c) : 0;
-	char *r = malloc(la + lb + lc + 1);
+	size_t lab;
+	char *r;
+
+	/* Refuse lengths whose total (plus the terminator) would wrap. */
+	if (la > SIZE_MAX - lb) {
+		eprint("out of memory");
+		exit(127);
+	}
+	lab = la + lb;
+	if (lc >= SIZE_MAX - lab) {
+		eprint("out of memory");
+		exit(127);
+	}
+	r = malloc(lab + lc + 1);
 	if (!r) {
 		eprint("out of memory");
 		exit(127);
@@ -167,9 +183,12 @@ static void usage(FILE *f, const char *self)
 static char *read_exe_path(void)
 {
 	char buf[4096];
-	ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+	ssize_t n = readlink("/proc/self/exe", buf, sizeof buf);
 	if (n < 0) return NULL;
-	if ((size_t)n == sizeof buf - 1) {
+	/* readlink truncates at the buffer size: a full buffer means the
+	 * path did not fit, while n == sizeof buf - 1 still leaves room for
+	 * the terminator (PATH_MAX-1 is a valid path length). */
+	if ((size_t)n >= sizeof buf) {
 		errno = ENAMETOOLONG;
 		return NULL;
 	}
@@ -179,16 +198,27 @@ static char *read_exe_path(void)
 
 int main(int argc, char **argv)
 {
+	const char *self = "ld.so";
 	const char *libdir = getenv("G2M_LIBDIR");
-	const char *musl_loader = getenv("G2M_MUSL_LOADER");
-	const char *user_path = 0, *user_preload = 0, *user_argv0 = 0;
+	char *musl_loader = getenv("G2M_MUSL_LOADER");
+	const char *user_path = 0, *user_preload = 0;
+	char *user_argv0 = 0;
 	int list_mode = 0, verify_mode = 0;
 	int i, first_arg, args_start;
 	char *prog;
+	int prog_owned = 0;
 	char *preloads = 0, *paths = 0;
-	char **newargv;
+	char **newargv = 0;
 	int n = 0;
+	int status = 127;
+	char default_loader[] = G2M_MUSL_LOADER;
+	char opt_preload[] = "--preload";
+	char opt_library_path[] = "--library-path";
+	char opt_argv0[] = "--argv0";
+	char opt_list[] = "--list";
+	char opt_end[] = "--";
 
+	if (argc > 0 && argv[0]) self = argv[0];
 	if (getauxval(AT_SECURE)) {
 		/* Refusing is deliberate.  AT_SECURE belongs to this exec of
 		 * the loader; after execvp-ing musl's loader the kernel
@@ -201,7 +231,7 @@ int main(int argc, char **argv)
 		return 127;
 	}
 	if (!libdir || !*libdir) libdir = G2M_LIBDIR;
-	if (!musl_loader || !*musl_loader) musl_loader = G2M_MUSL_LOADER;
+	if (!musl_loader || !*musl_loader) musl_loader = default_loader;
 
 	if (invoked_directly()) {
 		for (i = 1; i < argc; i++) {
@@ -214,13 +244,13 @@ int main(int argc, char **argv)
 			eq = strchr(opt, '=');
 			if (eq) { *eq = 0; val = eq + 1; }
 			if (!strcmp(opt, "library-path")) {
-				if (!val) { if (i + 1 < argc) val = argv[++i]; else { usage(stderr, argv[0]); return 1; } }
+				if (!val) { if (i + 1 < argc) val = argv[++i]; else { usage(stderr, self); return 1; } }
 				user_path = val;
 			} else if (!strcmp(opt, "preload")) {
-				if (!val) { if (i + 1 < argc) val = argv[++i]; else { usage(stderr, argv[0]); return 1; } }
+				if (!val) { if (i + 1 < argc) val = argv[++i]; else { usage(stderr, self); return 1; } }
 				user_preload = val;
 			} else if (!strcmp(opt, "argv0")) {
-				if (!val) { if (i + 1 < argc) val = argv[++i]; else { usage(stderr, argv[0]); return 1; } }
+				if (!val) { if (i + 1 < argc) val = argv[++i]; else { usage(stderr, self); return 1; } }
 				user_argv0 = val;
 			} else if (!strcmp(opt, "list")) {
 				list_mode = 1;
@@ -229,7 +259,7 @@ int main(int argc, char **argv)
 			} else if (!strcmp(opt, "inhibit-cache")) {
 				/* musl has no cache */
 			} else if (!strcmp(opt, "help")) {
-				usage(stdout, argv[0]);
+				usage(stdout, self);
 				return 0;
 			} else if (!strcmp(opt, "version")) {
 				puts("glibc2musl loader 0.2");
@@ -240,7 +270,7 @@ int main(int argc, char **argv)
 			}
 		}
 		first_arg = i;
-		if (first_arg >= argc) { usage(stderr, argv[0]); return 1; }
+		if (first_arg >= argc) { usage(stderr, self); return 1; }
 		prog = argv[first_arg];
 		args_start = first_arg + 1;
 		/* Record the real program for the /proc/self/exe
@@ -263,10 +293,25 @@ int main(int argc, char **argv)
 			eprint("cannot resolve /proc/self/exe: %s", strerror(errno));
 			return 127;
 		}
+		prog_owned = 1;
 		user_argv0 = argv[0];
 		first_arg = 0;
 		args_start = 1;
 		setenv("G2M_EXEC_PATH", prog, 1);
+	}
+
+	/* An explicit G2M_MUSL_LOADER naming the program itself would make
+	 * the stub re-exec itself forever (each exec starts the same loop
+	 * again).  Refuse that configuration up front. */
+	if (getenv("G2M_MUSL_LOADER")) {
+		struct stat loader_st, prog_st;
+		if (stat(musl_loader, &loader_st) == 0 &&
+		    stat(prog, &prog_st) == 0 &&
+		    loader_st.st_dev == prog_st.st_dev &&
+		    loader_st.st_ino == prog_st.st_ino) {
+			eprint("G2M_MUSL_LOADER names the program to run");
+			goto out;
+		}
 	}
 
 	/* The shim directory must win over everything the app brings. */
@@ -278,12 +323,12 @@ int main(int argc, char **argv)
 
 	if (strpbrk(libdir, ": \t\n\r\v\f")) {
 		eprint("G2M_LIBDIR contains a library-list separator");
-		return 127;
+		goto out;
 	}
 	preloads = concat3(libdir, "/", SHIM_NAME);
 	if (access(preloads, R_OK) != 0) {
 		eprint("cannot read %s: %s", preloads, strerror(errno));
-		return 127;
+		goto out;
 	}
 	preloads = append_list(preloads, user_preload);
 	preloads = append_list(preloads, getenv("LD_PRELOAD"));
@@ -291,19 +336,19 @@ int main(int argc, char **argv)
 	newargv = calloc((size_t)(argc - first_arg) + 16, sizeof(char *));
 	if (!newargv || !paths || !preloads || !prog) {
 		eprint("out of memory");
-		return 127;
+		goto out;
 	}
-	newargv[n++] = (char *)musl_loader;
-	newargv[n++] = (char *)"--preload";
+	newargv[n++] = musl_loader;
+	newargv[n++] = opt_preload;
 	newargv[n++] = preloads;
-	newargv[n++] = (char *)"--library-path";
+	newargv[n++] = opt_library_path;
 	newargv[n++] = paths;
 	if (user_argv0) {
-		newargv[n++] = (char *)"--argv0";
-		newargv[n++] = (char *)user_argv0;
+		newargv[n++] = opt_argv0;
+		newargv[n++] = user_argv0;
 	}
-	if (list_mode || verify_mode) newargv[n++] = (char *)"--list";
-	newargv[n++] = (char *)"--";
+	if (list_mode || verify_mode) newargv[n++] = opt_list;
+	newargv[n++] = opt_end;
 	newargv[n++] = prog;
 	for (i = args_start; i < argc; i++) newargv[n++] = argv[i];
 	newargv[n] = 0;
@@ -316,22 +361,34 @@ int main(int argc, char **argv)
 	}
 
 	if (verify_mode) {
-		pid_t pid = fork();
-		int status = 0;
+		pid_t pid;
+		int wstatus = 0;
+		/* An inherited SIG_IGN for SIGCHLD would auto-reap the child,
+		 * making waitpid fail with ECHILD and losing its status. */
+		signal(SIGCHLD, SIG_DFL);
+		pid = fork();
 		if (pid == 0) {
 			int fd = open("/dev/null", O_WRONLY);
 			if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
 			execv(musl_loader, newargv);
 			_exit(127);
 		}
-		if (pid < 0) { eprint("fork: %s", strerror(errno)); return 127; }
-		while (waitpid(pid, &status, 0) < 0)
-			if (errno != EINTR) return 127;
-		if (WIFEXITED(status)) return WEXITSTATUS(status) ? 1 : 0;
-		return 1;
+		if (pid < 0) { eprint("fork: %s", strerror(errno)); goto out; }
+		while (waitpid(pid, &wstatus, 0) < 0)
+			if (errno != EINTR) goto out;
+		if (WIFEXITED(wstatus))
+			status = WEXITSTATUS(wstatus) ? 1 : 0;
+		else
+			status = 1;
+		goto out;
 	}
 
 	execv(musl_loader, newargv);
 	eprint("cannot execute %s: %s", musl_loader, strerror(errno));
-	return 127;
+out:
+	free(newargv);
+	free(preloads);
+	free(paths);
+	if (prog_owned) free(prog);
+	return status;
 }

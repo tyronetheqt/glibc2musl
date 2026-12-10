@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* The glibc headers themselves must describe the layout the shim builds:
  * 13 data pointers, the three ctype tables, then 13 name pointers. */
@@ -137,6 +139,122 @@ static void *thread_main(void *arg)
 	return 0;
 }
 
+/*
+ * Concurrency: the wrapper registry is a locked list.  Threads create,
+ * switch and free their own locales while sharing two read-only wrappers,
+ * and the fork loop checks that a child forked while another thread held
+ * the registry lock does not deadlock (the atfork child handler
+ * reinitializes it).  The child deliberately takes only paths that do not
+ * allocate, since a fork child can inherit malloc's lock from a vanished
+ * thread.
+ */
+#define LOC_THREADS 8
+#define LOC_ROUNDS 300
+
+static locale_t shared_a, shared_b;
+
+struct loc_worker {
+	int bad;
+};
+
+static void *loc_worker_main(void *arg)
+{
+	struct loc_worker *w = arg;
+	int i;
+
+	for (i = 0; i < LOC_ROUNDS; i++) {
+		locale_t l = newlocale(LC_CTYPE_MASK, "C", (locale_t)0);
+		locale_t d;
+
+		if (!l) {
+			w->bad++;
+			continue;
+		}
+		if (uselocale(l) == 0)
+			w->bad++;
+		if (!isdigit_l('7', uselocale(0)))
+			w->bad++;
+		d = duplocale(l);
+		if (!d)
+			w->bad++;
+		else
+			freelocale(d);
+		if (uselocale(LC_GLOBAL_LOCALE) == 0)
+			w->bad++;
+		freelocale(l);
+		if (uselocale(shared_a) == 0)
+			w->bad++;
+		if (uselocale(shared_b) == 0)
+			w->bad++;
+		if (uselocale(0) == 0)
+			w->bad++;
+		if (uselocale(LC_GLOBAL_LOCALE) == 0)
+			w->bad++;
+	}
+	return NULL;
+}
+
+static void test_fork_locale(void)
+{
+	pthread_t th[LOC_THREADS];
+	struct loc_worker w[LOC_THREADS];
+	int i;
+
+	shared_a = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+	shared_b = shared_a ? duplocale(shared_a) : 0;
+	CHECK(shared_a != 0);
+	CHECK(shared_b != 0);
+	if (!shared_a || !shared_b)
+		return;
+	/* Warm dlsym and the registry entries the child will look up. */
+	{
+		locale_t p = uselocale(shared_a);
+
+		CHECK(p == LC_GLOBAL_LOCALE);
+		CHECK(uselocale(p) == shared_a);
+	}
+
+	for (i = 0; i < LOC_THREADS; i++) {
+		memset(&w[i], 0, sizeof w[i]);
+		CHECK(pthread_create(&th[i], NULL, loc_worker_main,
+				     &w[i]) == 0);
+	}
+	for (i = 0; i < 25; i++) {
+		pid_t pid = fork();
+		int status = 0;
+
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			locale_t prev, cur;
+
+			alarm(10);
+			prev = uselocale(shared_a);
+			if (!prev)
+				_exit(1);
+			cur = uselocale(prev);
+			/* musl shares one static "C" locale object between
+			 * handles, so CUR need not be SHARED_A itself. */
+			if (!cur || !isdigit_l('7', cur))
+				_exit(2);
+			_exit(0);
+		}
+		if (pid > 0) {
+			CHECK(waitpid(pid, &status, 0) == pid);
+			if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0))
+				fprintf(stderr,
+					"locale fork child status %#x\n",
+					status);
+			CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+		}
+	}
+	for (i = 0; i < LOC_THREADS; i++) {
+		CHECK(pthread_join(th[i], NULL) == 0);
+		CHECK(w[i].bad == 0);
+	}
+	freelocale(shared_a);
+	freelocale(shared_b);
+}
+
 int main(void)
 {
 	locale_t loc, dup, derived, old;
@@ -204,6 +322,8 @@ int main(void)
 	CHECK(uselocale(0) == LC_GLOBAL_LOCALE);
 
 	freelocale(loc);
+
+	test_fork_locale();
 
 	/* Error paths must fail cleanly, not return a fabricated handle. */
 	errno = 0;

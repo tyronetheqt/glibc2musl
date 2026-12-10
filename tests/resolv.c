@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <arpa/nameser.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <resolv.h>
 #include <stdio.h>
@@ -177,6 +178,20 @@ test_ns_name(void)
 		memset(bad, 'x', 64);
 		bad[64] = '\0';
 		CHECK(ns_name_pton(bad, wire, sizeof wire) < 0);
+	}
+
+	/* A zero-sized output buffer is rejected before the root label's
+	   terminator is written past it.  */
+	{
+		unsigned char tiny[1];
+		int n = ns_name_pton("example.com", wire, sizeof wire);
+		int wl;
+
+		CHECK(n >= 0);
+		wl = wire_length(wire);
+		errno = 0;
+		CHECK(ns_name_unpack(wire, wire + wl, wire, tiny, 0) < 0);
+		CHECK(errno == EMSGSIZE);
 	}
 }
 

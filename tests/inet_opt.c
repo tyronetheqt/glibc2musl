@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/ip6.h>
 #include <netdb.h>
@@ -135,6 +136,18 @@ static void test_rfc2292_options(void)
 	CHECK(dp != NULL, "inet6_option_alloc returned NULL");
 	if (dp != NULL)
 		memset(dp, 0x5a, 4);
+
+	/* An alignment that cannot be represented must be rejected instead
+	 * of wrapping the offset into a wild data pointer. */
+	errno = 0;
+	CHECK(inet6_option_append(cmsg,
+				 (uint8_t[]){ IP6OPT_ROUTER_ALERT, 2, 0, 0 },
+				 INT_MAX, 0) == -1 && errno == EINVAL,
+	      "inet6_option_append(INT_MAX align) errno=%d", errno);
+	errno = 0;
+	CHECK(inet6_option_alloc(cmsg, 4, INT_MAX, 0) == NULL
+	      && errno == EINVAL,
+	      "inet6_option_alloc(INT_MAX align) errno=%d", errno);
 }
 #pragma GCC diagnostic pop
 
@@ -288,6 +301,22 @@ static void test_sourcefilter(void)
 	joined = setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq,
 			    sizeof mreq) == 0;
 
+	/*
+	 * Counts whose byte size overflows socklen_t must be rejected
+	 * before the size is truncated and the buffer under-allocated.
+	 */
+	fmode = 0;
+	numsrc = 0x40000000u;
+	errno = 0;
+	r = getipv4sourcefilter(s, ifaddr, group, &fmode, &numsrc, slist);
+	CHECK(r == -1 && errno == EINVAL,
+	      "getipv4sourcefilter oversized r=%d errno=%d", r, errno);
+	errno = 0;
+	r = setipv4sourcefilter(s, ifaddr, group, MCAST_INCLUDE, 0x40000000u,
+				slist);
+	CHECK(r == -1 && errno == EINVAL,
+	      "setipv4sourcefilter oversized r=%d errno=%d", r, errno);
+
 	fmode = 0;
 	numsrc = 8;
 	errno = 0;
@@ -334,6 +363,19 @@ static void test_sourcefilter(void)
 	} else {
 		CHECK(errno != 0, "getsourcefilter errno is 0");
 	}
+
+	fmode = 0;
+	numsrc = 0x40000000u;
+	errno = 0;
+	r = getsourcefilter(s, 0, (struct sockaddr *) &gsin, sizeof gsin,
+			    &fmode, &numsrc, sslist);
+	CHECK(r == -1 && errno == EINVAL,
+	      "getsourcefilter oversized r=%d errno=%d", r, errno);
+	errno = 0;
+	r = setsourcefilter(s, 0, (struct sockaddr *) &gsin, sizeof gsin,
+			    MCAST_INCLUDE, 0x40000000u, sslist);
+	CHECK(r == -1 && errno == EINVAL,
+	      "setsourcefilter oversized r=%d errno=%d", r, errno);
 
 	memset(sslist, 0, sizeof sslist);
 	memcpy(&sslist[0], &gsin, sizeof gsin);

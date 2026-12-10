@@ -17,6 +17,28 @@
 
 G2M_EXPORT int _IO_stdin_used = 0x20001;
 
+/* musl's stdio_ext read-buffer introspection (stdio_ext.h is not installed
+ * in the musl sysroot; the ABI is the one musl exports). */
+extern const char *__freadptr(FILE *, size_t *);
+
+/* The next character without consuming it, when the read buffer already
+ * holds one; getc/ungetc only when the buffer must be filled or is EOF. */
+static int g2m_peekc(FILE *fp)
+{
+	size_t n = 0;
+	const char *p = __freadptr(fp, &n);
+
+	if (p && n)
+		return (unsigned char)*p;
+	{
+		int c = getc(fp);
+
+		if (c != EOF)
+			ungetc(c, fp);
+		return c;
+	}
+}
+
 G2M_EXPORT void _IO_flockfile(FILE *fp) { flockfile(fp); }
 G2M_EXPORT void _IO_funlockfile(FILE *fp) { funlockfile(fp); }
 G2M_EXPORT int _IO_ftrylockfile(FILE *fp) { return ftrylockfile(fp); }
@@ -29,8 +51,7 @@ G2M_EXPORT int _IO_peekc_locked(FILE *fp)
 	int c;
 
 	flockfile(fp);
-	c = getc(fp);
-	if (c != EOF) ungetc(c, fp);
+	c = g2m_peekc(fp);
 	funlockfile(fp);
 	return c;
 }
@@ -49,7 +70,5 @@ G2M_EXPORT int __overflow(FILE *fp, int c)
 
 G2M_EXPORT int __underflow(FILE *fp)
 {
-	int c = getc(fp);
-	if (c != EOF) ungetc(c, fp);
-	return c;
+	return g2m_peekc(fp);
 }

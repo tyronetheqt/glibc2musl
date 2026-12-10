@@ -60,8 +60,9 @@
  *   prog: file:line: function: Assertion `expr' failed.
  * with the program-name and function parts omitted when empty.
  */
-G2M_EXPORT void __assert(const char *assertion, const char *file, int line,
-			 const char *function)
+G2M_EXPORT __attribute__((noreturn)) void
+__assert(const char *assertion, const char *file, int line,
+	 const char *function)
 {
 	const char *prog = program_invocation_short_name;
 
@@ -639,6 +640,8 @@ static int g2m_idna_encode_label(struct g2m_idna_buf *b, const char *label,
 	char *enc;
 	int ret = -1;
 
+	if (len > SIZE_MAX / sizeof(*cp))
+		return -2;
 	cp = malloc(len * sizeof(*cp));
 	if (cp == NULL)
 		return -2;
@@ -684,6 +687,8 @@ static int g2m_idna_decode_label(struct g2m_idna_buf *b, const char *label,
 
 	if (len == 0)
 		return -1;
+	if (len > SIZE_MAX / sizeof(*cp))
+		return -2;
 	cp = malloc(len * sizeof(*cp));
 	if (cp == NULL)
 		return -2;
@@ -985,11 +990,12 @@ G2M_EXPORT int __libc_ns_makecanon(const char *src, char *dst,
 {
 	size_t n = strlen(src);
 
-	if (n + sizeof "." > dstsize) { /* sizeof "." == 2 */
+	/* Room for the name, one appended dot and the terminator.  */
+	if (dstsize < 2 || n > dstsize - 2) {
 		errno = EMSGSIZE;
 		return -1;
 	}
-	strcpy(dst, src);
+	memcpy(dst, src, n + 1);
 	while (n >= 1U && dst[n - 1] == '.') {
 		if (n >= 2U && dst[n - 2] == '\\'
 		    && (n < 3U || dst[n - 3] != '\\'))

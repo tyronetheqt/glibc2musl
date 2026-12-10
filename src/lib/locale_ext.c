@@ -345,19 +345,33 @@ G2M_EXPORT ssize_t __strfmon_l(char *s, size_t maxsize, locale_t loc,
 	n = g2m_strfmon_conversions(format, &has_L);
 	va_start(ap, format);
 	if (n == 0) {
+		size_t i = 0;
+		const char *p = format;
+
 		va_end(ap);
-		return strfmon(s, maxsize, format);
+		/* With no conversions the only strfmon processing left
+		 * is "%%" -> "%", so do it here instead of passing a
+		 * non-literal format with no arguments.  */
+		while (i < maxsize && *p) {
+			if (p[0] == '%' && p[1] == '%')
+				p++;
+			s[i++] = *p++;
+		}
+		return (ssize_t)i;
 	}
 	if (n == 1) {
 		if (has_L) {
 			long double v = va_arg(ap, long double);
 
 			va_end(ap);
+			/* Exactly one conversion, consumed as long double
+			 * because of the L modifier counted above.  */
 			return strfmon(s, maxsize, format, v);
 		} else {
 			double v = va_arg(ap, double);
 
 			va_end(ap);
+			/* Exactly one conversion, consumed as double.  */
 			return strfmon(s, maxsize, format, v);
 		}
 	}
@@ -433,6 +447,9 @@ static int g2m_strfrom_format(const char *format, char *out, int want_ld)
 	return 0;
 }
 
+/* The format handed to snprintf below is not the caller's string: it is
+ * g2m_strfrom_format's output, which contains exactly one float conversion
+ * and no length modifier, so the double/long double argument always matches. */
 G2M_EXPORT int strfromd(char *s, size_t n, const char *format, double fp)
 {
 	char *fmt;
@@ -604,6 +621,14 @@ static const char *g2m_nan_scan(const char *p)
 	return p;
 }
 
+/* The strto* ABI takes char **endptr even though the input string is const;
+ * the returned pointer stays inside the caller-owned string. */
+static void g2m_set_endptr(char **endptr, const char *p)
+{
+	if (endptr)
+		*endptr = (char *)p;
+}
+
 /* Parse the payload if the sequence is terminated by c.  Returns the
  * end position, and stores 1 in ok when a payload was parsed. */
 static const char *g2m_nan_payload(const char *nptr, char c,
@@ -629,8 +654,7 @@ G2M_EXPORT double __strtod_nan(const char *nptr, char **endptr, char c)
 	int ok;
 	const char *p = g2m_nan_payload(nptr, c, &payload, &ok);
 
-	if (endptr)
-		*endptr = (char *)p;
+	g2m_set_endptr(endptr, p);
 	if (!ok)
 		return NAN;
 	{
@@ -651,8 +675,7 @@ G2M_EXPORT float __strtof_nan(const char *nptr, char **endptr, char c)
 	int ok;
 	const char *p = g2m_nan_payload(nptr, c, &payload, &ok);
 
-	if (endptr)
-		*endptr = (char *)p;
+	g2m_set_endptr(endptr, p);
 	if (!ok)
 		return NAN;
 	{
@@ -680,8 +703,7 @@ G2M_EXPORT long double __strtold_nan(const char *nptr, char **endptr, char c)
 		} w;
 	} u;
 
-	if (endptr)
-		*endptr = (char *)p;
+	g2m_set_endptr(endptr, p);
 	if (!ok)
 		return NAN;
 	u.w.sig = 0xc000000000000000ULL |

@@ -1158,6 +1158,120 @@ static void test_many_objects(void)
 
 
 /*
+ * Concurrent registry churn: every thread owns a disjoint set of shadowed
+ * (recursive) mutexes and repeatedly inserts, locks and tombstones them
+ * while the other threads do the same.  This exercises the registry lock,
+ * the lock-free slot probes and tombstone reuse under contention.
+ */
+#define CHURN_THREADS 8
+#define CHURN_OBJECTS 16
+#define CHURN_ROUNDS 200
+
+struct churn_ctx {
+	int bad;
+};
+
+static void *churn_worker(void *arg)
+{
+	struct churn_ctx *c = arg;
+	int round, i;
+
+	for (round = 0; round < CHURN_ROUNDS; round++) {
+		pthread_mutex_t m[CHURN_OBJECTS];
+
+		for (i = 0; i < CHURN_OBJECTS; i++) {
+			m[i] = (pthread_mutex_t)
+				PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+			if (pthread_mutex_lock(&m[i]) != 0)
+				c->bad++;
+			if (pthread_mutex_lock(&m[i]) != 0)
+				c->bad++;
+			if (pthread_mutex_unlock(&m[i]) != 0)
+				c->bad++;
+			if (pthread_mutex_unlock(&m[i]) != 0)
+				c->bad++;
+			if (pthread_mutex_destroy(&m[i]) != 0)
+				c->bad++;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Distinct call instructions into pthread_mutex_lock.  The caller cache is
+ * keyed by return address, so these populate different keys (and collide in
+ * the set-associative cache); several threads hammering them at once is
+ * what exercises the per-slot seqlock.
+ */
+#define G2M_LOCK_SITE(n)						\
+	static __attribute__((noinline)) int lock_site##n(pthread_mutex_t *m) \
+	{								\
+		int e = pthread_mutex_lock(m);				\
+		if (e == 0)						\
+			e = pthread_mutex_unlock(m);			\
+		return e;						\
+	}
+G2M_LOCK_SITE(0)
+G2M_LOCK_SITE(1)
+G2M_LOCK_SITE(2)
+G2M_LOCK_SITE(3)
+G2M_LOCK_SITE(4)
+G2M_LOCK_SITE(5)
+G2M_LOCK_SITE(6)
+G2M_LOCK_SITE(7)
+
+static int (*const lock_sites[])(pthread_mutex_t *) = {
+	lock_site0, lock_site1, lock_site2, lock_site3,
+	lock_site4, lock_site5, lock_site6, lock_site7,
+};
+
+#define CLASS_THREADS 8
+#define CLASS_ROUNDS 1000
+
+static void *class_worker(void *arg)
+{
+	struct churn_ctx *c = arg;
+	pthread_mutex_t m = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+	size_t s;
+	int round;
+
+	for (round = 0; round < CLASS_ROUNDS; round++)
+		for (s = 0; s < sizeof lock_sites / sizeof lock_sites[0]; s++)
+			if (lock_sites[s](&m) != 0)
+				c->bad++;
+	pthread_mutex_destroy(&m);
+	return NULL;
+}
+
+static void test_concurrent_registry(void)
+{
+	pthread_t churn[CHURN_THREADS];
+	pthread_t class[CLASS_THREADS];
+	struct churn_ctx cc[CHURN_THREADS];
+	struct churn_ctx lc[CLASS_THREADS];
+	int i;
+
+	note("test_concurrent_registry");
+	memset(cc, 0, sizeof cc);
+	memset(lc, 0, sizeof lc);
+	for (i = 0; i < CHURN_THREADS; i++)
+		CHECK(pthread_create(&churn[i], NULL, churn_worker,
+				     &cc[i]) == 0);
+	for (i = 0; i < CLASS_THREADS; i++)
+		CHECK(pthread_create(&class[i], NULL, class_worker,
+				     &lc[i]) == 0);
+	for (i = 0; i < CHURN_THREADS; i++) {
+		CHECK(pthread_join(churn[i], NULL) == 0);
+		CHECK(cc[i].bad == 0);
+	}
+	for (i = 0; i < CLASS_THREADS; i++) {
+		CHECK(pthread_join(class[i], NULL) == 0);
+		CHECK(lc[i].bad == 0);
+	}
+}
+
+
+/*
  * These symbols are GLIBC_PRIVATE or carry only a non-default symbol
  * version in glibc, so the test cannot link against them directly.  Resolve
  * them at run time instead: the preloaded shim provides them unversioned,
@@ -1468,6 +1582,7 @@ int main(void)
 	test_destroy();
 	test_pshared_rejected();
 	test_robust();
+	test_concurrent_registry();
 	test_fork_tid();
 	test_many_objects();
 	test_internal_mutex();

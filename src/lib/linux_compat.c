@@ -193,8 +193,9 @@ typedef unsigned __int128 g2m_u128;
 
 #define G2M_ATOMIC_LOCKS 64
 
-/* One futex word per lock; statically zero, i.e. unlocked. */
-static volatile int g2m_atomic_locks[G2M_ATOMIC_LOCKS];
+/* One futex word per lock; statically zero, i.e. unlocked.  The atomics
+ * below provide the ordering, so the words do not need to be volatile. */
+static int g2m_atomic_locks[G2M_ATOMIC_LOCKS];
 
 static int g2m_atomic_lock_index(const volatile void *p)
 {
@@ -207,13 +208,13 @@ static int g2m_atomic_lock_index(const volatile void *p)
 
 static void g2m_atomic_lock(const volatile void *p)
 {
-	volatile int *lock = &g2m_atomic_locks[g2m_atomic_lock_index(p)];
+	int *lock = &g2m_atomic_locks[g2m_atomic_lock_index(p)];
 
 	if (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) == 0)
 		return;
 	for (;;) {
 		while (__atomic_load_n(lock, __ATOMIC_RELAXED))
-			syscall(SYS_futex, (void *)lock, G2M_FUTEX_WAIT, 1,
+			syscall(SYS_futex, lock, G2M_FUTEX_WAIT, 1,
 				NULL, NULL, 0);
 		if (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) == 0)
 			return;
@@ -222,10 +223,10 @@ static void g2m_atomic_lock(const volatile void *p)
 
 static void g2m_atomic_unlock(const volatile void *p)
 {
-	volatile int *lock = &g2m_atomic_locks[g2m_atomic_lock_index(p)];
+	int *lock = &g2m_atomic_locks[g2m_atomic_lock_index(p)];
 
 	__atomic_store_n(lock, 0, __ATOMIC_RELEASE);
-	syscall(SYS_futex, (void *)lock, G2M_FUTEX_WAKE, 1, NULL, NULL, 0);
+	syscall(SYS_futex, lock, G2M_FUTEX_WAKE, 1, NULL, NULL, 0);
 }
 
 /*
@@ -233,17 +234,19 @@ static void g2m_atomic_unlock(const volatile void *p)
  * unaligned SSE move, never to an aligned 16-byte move that would fault on
  * the unaligned objects the lock path exists to support.
  */
-static g2m_u128 g2m_load16(const void *p)
+static g2m_u128 g2m_load16(const volatile void *p)
 {
 	g2m_u128 v;
 
-	memcpy(&v, p, sizeof v);
+	/* The atomic ABI takes volatile pointers; the byte copy does not
+	 * need volatile accesses, so drop the qualifier once here.  */
+	memcpy(&v, (const void *)p, sizeof v);
 	return v;
 }
 
-static void g2m_store16(void *p, g2m_u128 v)
+static void g2m_store16(volatile void *p, g2m_u128 v)
 {
-	memcpy(p, &v, sizeof v);
+	memcpy((void *)p, &v, sizeof v);
 }
 
 /*
@@ -264,7 +267,7 @@ G2M_EXPORT g2m_u128 g2m_atomic_load_16(const volatile void *mem, int model)
 
 	(void)model;
 	g2m_atomic_lock(mem);
-	v = g2m_load16((const void *)mem);
+	v = g2m_load16(mem);
 	g2m_atomic_unlock(mem);
 	return v;
 }
@@ -278,7 +281,7 @@ G2M_EXPORT void g2m_atomic_store_16(volatile void *mem, g2m_u128 value,
 {
 	(void)model;
 	g2m_atomic_lock(mem);
-	g2m_store16((void *)mem, value);
+	g2m_store16(mem, value);
 	g2m_atomic_unlock(mem);
 }
 
@@ -293,8 +296,8 @@ G2M_EXPORT g2m_u128 g2m_atomic_exchange_16(volatile void *mem,
 
 	(void)model;
 	g2m_atomic_lock(mem);
-	old = g2m_load16((const void *)mem);
-	g2m_store16((void *)mem, value);
+	old = g2m_load16(mem);
+	g2m_store16(mem, value);
 	g2m_atomic_unlock(mem);
 	return old;
 }
@@ -318,9 +321,9 @@ G2M_EXPORT int g2m_atomic_compare_exchange_16(volatile void *mem,
 	(void)success_model;
 	(void)failure_model;
 	g2m_atomic_lock(mem);
-	cur = g2m_load16((const void *)mem);
+	cur = g2m_load16(mem);
 	if (cur == exp) {
-		g2m_store16((void *)mem, desired);
+		g2m_store16(mem, desired);
 		ok = 1;
 	} else {
 		g2m_store16(expected, cur);
@@ -423,7 +426,8 @@ G2M_EXPORT void __pthread_unregister_cancel(struct g2m_unwind_buf *buf)
  * unwinding to the previous buffer.  Re-entering pthread_exit instead of
  * resuming the bridge keeps the suspended frame suspended forever.
  */
-G2M_EXPORT void __pthread_unwind_next(struct g2m_unwind_buf *buf)
+G2M_EXPORT __attribute__((noreturn)) void
+__pthread_unwind_next(struct g2m_unwind_buf *buf)
 {
 	struct g2m_cancel_node *node = G2M_CANCEL_NODE(buf);
 	void *result;
@@ -440,10 +444,7 @@ G2M_EXPORT void __pthread_unwind_next(struct g2m_unwind_buf *buf)
  * pthread_exit interposer: remember the caller's result so the re-entrant
  * exit from __pthread_unwind_next keeps pthread_join's return value.
  */
-G2M_EXPORT void pthread_exit(void *result)
-	__attribute__((__noreturn__));
-
-G2M_EXPORT void pthread_exit(void *result)
+G2M_EXPORT __attribute__((__noreturn__)) void pthread_exit(void *result)
 {
 	static void (*real_exit)(void *);
 	void (*p)(void *);

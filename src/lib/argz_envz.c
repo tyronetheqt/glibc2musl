@@ -29,8 +29,11 @@ G2M_EXPORT char *__argz_next(const char *argz, size_t argz_len,
 	if (entry) {
 		if (entry < argz + argz_len)
 			entry = strchr(entry, '\0') + 1;
+		/* The argz ABI takes const input but returns char *: the
+		 * vector is caller-owned and writable.  */
 		return entry >= argz + argz_len ? NULL : (char *)entry;
 	}
+	/* Same ABI concession for the first entry.  */
 	return argz_len > 0 ? (char *)argz : NULL;
 }
 

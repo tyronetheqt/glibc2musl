@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,8 +16,8 @@
 #include <argp.h>
 #include "g2m.h"
 
-/* Provided by musl (as a weak alias) and by the shim's start module. */
-extern char *program_invocation_short_name;
+/* program_invocation_short_name comes from <errno.h> (musl provides it as
+ * a weak alias) and from the shim's start module. */
 
 /* Exit status used for command line errors (EX_USAGE). */
 #define ARGP_EX_USAGE 64
@@ -25,6 +26,10 @@ extern char *program_invocation_short_name;
 #define OPT_PROGNAME	(-2)
 #define OPT_USAGE	(-3)
 #define OPT_HANG	(-4)
+
+/* The glibc ABI stores these strings as char *, but they are never
+   modified.  Cast through uintptr_t to keep the const intent visible. */
+#define G2M_STR_MUTABLE(s) ((char *)(uintptr_t)(s))
 
 
 G2M_EXPORT G2M_WEAK const char *argp_program_version;
@@ -85,7 +90,7 @@ static error_t default_parser(int key, char *arg, struct argp_state *state)
 				ARGP_HELP_USAGE | ARGP_HELP_EXIT_OK);
 		break;
 	case OPT_PROGNAME:
-		state->name = (char *)base_name(arg);
+		state->name = G2M_STR_MUTABLE(base_name(arg));
 		if ((state->flags & (ARGP_PARSE_ARGV0 | ARGP_NO_ERRS)) ==
 		    ARGP_PARSE_ARGV0)
 			state->argv[0] = arg;
@@ -172,11 +177,9 @@ enum ordering {
 };
 
 struct parser {
-	const struct argp *argp;
 	struct group *groups;
 	size_t ngroups;
 	void **child_inputs;
-	size_t nchild_inputs;
 
 	struct short_opt *short_opts;
 	size_t nshort;
@@ -201,7 +204,6 @@ struct parser {
 	int long_option;
 	struct group *opt_group;
 	int opt_key;
-	int initialized;
 };
 
 static size_t count_tree(const struct argp *argp, size_t *nslots)
@@ -227,6 +229,10 @@ static struct group *fill_groups(const struct argp *argp,
 {
 	const struct argp_child *child = argp->children;
 
+	/* COUNT_TREE guarantees one slot per group; stay defensive anyway. */
+	if (g == NULL)
+		return NULL;
+
 	if (argp->options || argp->parser) {
 		g->argp = argp;
 		g->parser = argp->parser;
@@ -240,8 +246,8 @@ static struct group *fill_groups(const struct argp *argp,
 			size_t nchildren = 0;
 			while (child[nchildren].argp)
 				nchildren++;
+			/* CHILD_INPUTS came from calloc(): already zeroed. */
 			g->child_inputs = *child_slot;
-			memset(*child_slot, 0, nchildren * sizeof(void *));
 			*child_slot += nchildren;
 		}
 		parent = g;
@@ -299,10 +305,14 @@ static void build_options(struct parser *p)
 	p->nshort = 0;
 	p->nlong = 0;
 	p->short_chars[p->nshort] = '\0';
+	if (p->ngroups == 0)
+		return;
 
 	for (g = p->groups; g < p->groups + p->ngroups; g++) {
 		const struct argp_option *opt, *real;
 
+		if (!g->argp)
+			continue;
 		if (!g->argp->options)
 			continue;
 		real = g->argp->options;
@@ -405,7 +415,13 @@ static int scan_next(struct parser *p)
 	p->opt_group = NULL;
 	p->long_option = 0;
 
-	if (p->optind == 0) {
+	/*
+	 * OPTIND 0 is the "getopt not initialized" sentinel, but with
+	 * ARGP_PARSE_ARGV0 the scan starts at argv[0] and OPTIND legitimately
+	 * stays 0 until a short-option cluster has been consumed.  Only
+	 * reinitialize when no cluster is in progress.
+	 */
+	if (p->optind == 0 && p->nextchar == NULL) {
 		p->optind = p->start_optind;
 		p->first_nonopt = p->last_nonopt = p->optind;
 		p->nextchar = NULL;
@@ -753,10 +769,7 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 
 	memset(p, 0, sizeof(*p));
 
-	p->argp = argp;
-	if (argp)
-		p->ngroups = count_tree(argp, &nslots);
-	p->nchild_inputs = nslots;
+	p->ngroups = argp ? count_tree(argp, &nslots) : 0;
 
 	if (p->ngroups) {
 		p->groups = calloc(p->ngroups, sizeof(*p->groups));
@@ -772,6 +785,10 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 	}
 
 	maxopts = argp ? count_options(argp) : 0;
+	if (maxopts == SIZE_MAX) {
+		parser_free(p);
+		return ENOMEM;
+	}
 	p->short_opts = calloc(maxopts + 1, sizeof(*p->short_opts));
 	p->long_opts = calloc(maxopts + 1, sizeof(*p->long_opts));
 	p->short_chars = calloc(maxopts + 1, 1);
@@ -794,13 +811,16 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 	p->state.out_stream = stdout;
 	p->state.next = 0;
 	p->state.pstate = p;
-	p->state.name = argv && argv[0] ? (char *)base_name(argv[0])
-				       : (char *)short_program_name();
+	p->state.name = argv && argv[0] ? G2M_STR_MUTABLE(base_name(argv[0]))
+				       : G2M_STR_MUTABLE(short_program_name());
 
 	p->start_optind = 1;
 	if ((flags & (ARGP_PARSE_ARGV0 | ARGP_NO_ERRS)) ==
 	    (ARGP_PARSE_ARGV0 | ARGP_NO_ERRS))
 		p->start_optind = 0;
+	/* argc == 0 has no argv[0] to skip; never start past the vector.  */
+	if (p->start_optind > argc)
+		p->start_optind = argc;
 
 	if (flags & ARGP_IN_ORDER)
 		p->ordering = ORDER_RETURN;
@@ -816,11 +836,11 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 
 	if (p->ngroups)
 		p->groups[0].input = input;
-	for (g = p->groups; g < p->groups + p->ngroups &&
+	for (g = p->groups; p->ngroups && g < p->groups + p->ngroups &&
 	     (!err || err == ARGP_ERR_UNKNOWN); g++) {
 		if (g->parent)
 			g->input = g->parent->child_inputs[g->parent_index];
-		if (!g->parser && g->argp->children &&
+		if (!g->parser && g->argp && g->argp->children &&
 		    g->argp->children->argp)
 			g->child_inputs[0] = g->input;
 		err = group_parse(g, &p->state, ARGP_KEY_INIT, NULL);
@@ -996,6 +1016,8 @@ static int hlist_grow(struct hlist *h)
 	if (h->n < h->cap)
 		return 0;
 	cap = h->cap ? h->cap * 2 : 16;
+	if (cap < h->cap || cap > SIZE_MAX / sizeof(*e))
+		return -1;
 	e = realloc(h->entries, cap * sizeof(*e));
 	if (!e)
 		return -1;
@@ -1017,7 +1039,11 @@ static int add_long_used(struct hlist *h, const char *name)
 {
 	if (h->nlong == h->caplong) {
 		size_t cap = h->caplong ? h->caplong * 2 : 16;
-		const char **n = realloc(h->long_used, cap * sizeof(*n));
+		const char **n;
+
+		if (cap < h->caplong || cap > SIZE_MAX / sizeof(*n))
+			return -1;
+		n = realloc(h->long_used, cap * sizeof(*n));
 		if (!n)
 			return -1;
 		h->long_used = n;
@@ -1062,8 +1088,12 @@ static int hlist_add(struct hlist *h, const struct argp_option *opt,
 			e->short_ok[i] = 1;
 		}
 		if (o->name && !long_used(h, o->name)) {
-			if (add_long_used(h, o->name))
+			if (add_long_used(h, o->name)) {
+				free(e->short_ok);
+				free(e->long_ok);
+				e->short_ok = e->long_ok = NULL;
 				return -1;
+			}
 			e->long_ok[i] = 1;
 		}
 	}
@@ -1143,6 +1173,18 @@ static unsigned char entry_first(const struct hentry *e)
 		    !(e->opt[i].flags & OPTION_HIDDEN))
 			return (unsigned char)e->opt[i].name[0];
 	return 0;
+}
+
+/* The non-alias option governing entry J; aliases inherit its values. */
+static const struct argp_option *real_option(const struct hentry *e, unsigned j)
+{
+	const struct argp_option *real = e->opt;
+	unsigned k;
+
+	for (k = 0; k <= j; k++)
+		if (!(e->opt[k].flags & OPTION_ALIAS))
+			real = &e->opt[k];
+	return real;
 }
 
 static int entry_cmp(const void *av, const void *bv)
@@ -1258,11 +1300,22 @@ struct strbuf {
 
 static int sb_add(struct strbuf *b, const char *s, size_t n)
 {
-	if (b->len + n + 1 > b->cap) {
+	size_t need;
+
+	if (__builtin_add_overflow(b->len, n, &need) ||
+	    __builtin_add_overflow(need, (size_t)1, &need))
+		return -1;
+	if (need > b->cap) {
 		size_t cap = b->cap ? b->cap : 64;
 		char *p;
-		while (cap < b->len + n + 1)
+
+		while (cap < need) {
+			if (cap > SIZE_MAX / 2) {
+				cap = need;
+				break;
+			}
 			cap *= 2;
+		}
 		p = realloc(b->s, cap);
 		if (!p)
 			return -1;
@@ -1270,7 +1323,7 @@ static int sb_add(struct strbuf *b, const char *s, size_t n)
 		b->cap = cap;
 	}
 	memcpy(b->s + b->len, s, n);
-	b->len += n;
+	b->len = need - 1;
 	b->s[b->len] = '\0';
 	return 0;
 }
@@ -1338,7 +1391,6 @@ static void print_help_options(FILE *stream, struct hlist *h,
 
 	for (i = 0; i < h->n; i++) {
 		struct hentry *e = &h->entries[i];
-		const struct argp_option *real = e->opt;
 		unsigned j;
 		int have_long_opt = 0;
 		struct strbuf left = { NULL, 0, 0 };
@@ -1361,7 +1413,7 @@ static void print_help_options(FILE *stream, struct hlist *h,
 				prev_group = e->group;
 			}
 			if (allocated)
-				free((char *)f);
+				free(G2M_STR_MUTABLE(f));
 			prev_cluster = e->cluster_index;
 		}
 
@@ -1381,7 +1433,7 @@ static void print_help_options(FILE *stream, struct hlist *h,
 					printed_any = 1;
 				}
 				if (allocated)
-					free((char *)f);
+					free(G2M_STR_MUTABLE(f));
 			}
 			prev_group = e->group;
 			continue;
@@ -1394,8 +1446,7 @@ static void print_help_options(FILE *stream, struct hlist *h,
 
 		for (j = 0; j < e->num; j++) {
 			const struct argp_option *o = &e->opt[j];
-			if (!(o->flags & OPTION_ALIAS))
-				real = o;
+			const struct argp_option *real = real_option(e, j);
 			if (!e->short_ok[j] || !option_is_short(o) ||
 			    (o->flags & OPTION_HIDDEN))
 				continue;
@@ -1411,8 +1462,6 @@ static void print_help_options(FILE *stream, struct hlist *h,
 		if (e->opt->flags & OPTION_DOC) {
 			for (j = 0; j < e->num; j++) {
 				const struct argp_option *o = &e->opt[j];
-				if (!(o->flags & OPTION_ALIAS))
-					real = o;
 				if (!o->name || (o->flags & OPTION_HIDDEN) ||
 				    !e->long_ok[j])
 					continue;
@@ -1422,8 +1471,7 @@ static void print_help_options(FILE *stream, struct hlist *h,
 		} else {
 			for (j = 0; j < e->num; j++) {
 				const struct argp_option *o = &e->opt[j];
-				if (!(o->flags & OPTION_ALIAS))
-					real = o;
+				const struct argp_option *real = real_option(e, j);
 				if (!o->name || (o->flags & OPTION_HIDDEN) ||
 				    !e->long_ok[j])
 					continue;
@@ -1466,7 +1514,7 @@ static void print_help_options(FILE *stream, struct hlist *h,
 			}
 			fputc('\n', stream);
 			if (allocated)
-				free((char *)f);
+				free(G2M_STR_MUTABLE(f));
 		}
 
 		free(left.s);
@@ -1513,15 +1561,12 @@ static void print_usage_options(struct lineout *out, struct hlist *h)
 		struct hentry *e = &h->entries[i];
 		for (j = 0; j < e->num; j++) {
 			const struct argp_option *o = &e->opt[j];
-			const struct argp_option *real = e->opt;
+			const struct argp_option *real;
 			int flags;
 			if (!e->short_ok[j] || !option_is_short(o) ||
 			    (o->flags & OPTION_HIDDEN))
 				continue;
-			unsigned k;
-			for (k = 0; k <= j; k++)
-				if (!(e->opt[k].flags & OPTION_ALIAS))
-					real = &e->opt[k];
+			real = real_option(e, j);
 			flags = o->flags | real->flags;
 			if (flags & OPTION_NO_USAGE)
 				continue;
@@ -1549,17 +1594,14 @@ static void print_usage_options(struct lineout *out, struct hlist *h)
 		struct hentry *e = &h->entries[i];
 		for (j = 0; j < e->num; j++) {
 			const struct argp_option *o = &e->opt[j];
-			const struct argp_option *real = e->opt;
+			const struct argp_option *real;
 			const char *arg;
 			int flags;
 			char buf[512];
 			if (!e->short_ok[j] || !option_is_short(o) ||
 			    (o->flags & OPTION_HIDDEN))
 				continue;
-			unsigned k;
-			for (k = 0; k <= j; k++)
-				if (!(e->opt[k].flags & OPTION_ALIAS))
-					real = &e->opt[k];
+			real = real_option(e, j);
 			flags = o->flags | real->flags;
 			arg = o->arg ? o->arg : real->arg;
 			if (!arg || (flags & OPTION_NO_USAGE))
@@ -1578,17 +1620,14 @@ static void print_usage_options(struct lineout *out, struct hlist *h)
 		struct hentry *e = &h->entries[i];
 		for (j = 0; j < e->num; j++) {
 			const struct argp_option *o = &e->opt[j];
-			const struct argp_option *real = e->opt;
+			const struct argp_option *real;
 			const char *arg;
 			int flags;
 			char buf[512];
 			if (!o->name || (o->flags & OPTION_HIDDEN) ||
 			    !e->long_ok[j])
 				continue;
-			unsigned k;
-			for (k = 0; k <= j; k++)
-				if (!(e->opt[k].flags & OPTION_ALIAS))
-					real = &e->opt[k];
+			real = real_option(e, j);
 			flags = o->flags | real->flags;
 			arg = o->arg ? o->arg : real->arg;
 			if (flags & OPTION_NO_USAGE)
@@ -1670,7 +1709,7 @@ static void print_args_pattern(FILE *stream, const struct argp *argp,
 			print_arg_line(stream, f, n ? pattern % n : 0);
 		}
 		if (allocated)
-			free((char *)f);
+			free(G2M_STR_MUTABLE(f));
 	}
 	if (argp->children)
 		for (child = argp->children; child->argp; child++)
@@ -1684,7 +1723,11 @@ static int print_docs(FILE *stream, const struct argp *argp,
 		      int anything)
 {
 	const struct argp_child *child;
-	const char *doc = argp->doc;
+	const char *doc;
+
+	if (!argp)
+		return anything;
+	doc = argp->doc;
 
 	if (doc) {
 		const char *vt = strchr(doc, '\v');
@@ -1727,7 +1770,7 @@ static int print_docs(FILE *stream, const struct argp *argp,
 		/* The filter may hand back COPY itself; free each owned
 		   buffer exactly once. */
 		if (text && allocated && text != copy)
-			free((char *)text);
+			free(G2M_STR_MUTABLE(text));
 		free(copy);
 	}
 
@@ -1763,8 +1806,6 @@ static void help(const struct argp *argp, const struct argp_state *state,
 
 	if (!stream)
 		return;
-	if (!prog)
-		prog = "";
 
 	memset(&h, 0, sizeof(h));
 	if (argp)

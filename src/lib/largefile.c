@@ -20,6 +20,7 @@
 #include <glob.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,9 +38,6 @@
 #include <wchar.h>
 
 typedef long long g2m_off64_t;
-
-ssize_t preadv(int, const struct iovec *, int, off_t);
-ssize_t pwritev(int, const struct iovec *, int, off_t);
 
 #if defined(__LP64__) || defined(_LP64)
 #define G2M_LP64 1
@@ -500,12 +498,21 @@ G2M_EXPORT g2m_off64_t __ftello64(FILE *f)
 	return (g2m_off64_t)ftello(f);
 }
 
+/*
+ * glibc's fpos64_t is 16 bytes on x86-64 (off64_t plus mbstate_t).  musl's
+ * fpos_t must fit in it: fgetpos64 zero-fills the remainder and fsetpos64
+ * reads exactly sizeof (fpos_t) back.
+ */
+#define G2M_FPOS64_SIZE 16
+_Static_assert(sizeof(fpos_t) <= G2M_FPOS64_SIZE,
+	       "musl fpos_t does not fit glibc's fpos64_t");
+
 G2M_EXPORT int fgetpos64(FILE *f, void *pos)
 {
 	fpos_t p;
 	int r = fgetpos(f, &p);
 	if (!r && pos) {
-		memset(pos, 0, 16);
+		memset(pos, 0, G2M_FPOS64_SIZE);
 		memcpy(pos, &p, sizeof p);
 	}
 	return r;
@@ -560,13 +567,19 @@ static int g2m_scandir_dir(DIR *d, void ***namelist,
 		void *copy;
 		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
 		namelen = strlen(e->d_name) + 1;
-		sz = sizeof(struct dirent) - sizeof(e->d_name) + namelen;
+		if (__builtin_add_overflow(sizeof(struct dirent) - sizeof(e->d_name),
+					  namelen, &sz))
+			goto fail;
 		copy = malloc(sz);
 		if (!copy) goto fail;
 		memcpy(copy, e, sz);
 		if (filter && !filter(copy)) { free(copy); continue; }
 		if (n == cap) {
 			void **nl;
+			if (cap > SIZE_MAX / 2 / sizeof *list) {
+				free(copy);
+				goto fail;
+			}
 			cap *= 2;
 			nl = realloc(list, cap * sizeof *list);
 			if (!nl) { free(copy); goto fail; }
@@ -589,8 +602,10 @@ G2M_EXPORT int scandir64(const char *path, void ***namelist,
 			 int (*filter)(const void *),
 			 int (*compar)(const void **, const void **))
 {
-	DIR *d = opendir(path);
+	DIR *d;
 	int r;
+	if (!path) { errno = EFAULT; return -1; }
+	d = opendir(path);
 	if (!d) return -1;
 	r = g2m_scandir_dir(d, namelist, filter, compar);
 	closedir(d);

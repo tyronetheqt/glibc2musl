@@ -895,6 +895,7 @@ G2M_EXPORT wchar_t *wcschrnul(const wchar_t *s, wchar_t wc)
 {
 	while (*s && *s != wc)
 		s++;
+	/* glibc's ABI returns wchar_t * for a const input string.  */
 	return (wchar_t *)s;
 }
 
@@ -1084,6 +1085,13 @@ G2M_EXPORT size_t c8rtomb(char *s, unsigned char c8, mbstate_t *ps)
 			return (size_t)-1;
 		}
 		count = p[3];
+		/* The pending count lives in caller-owned mbstate_t; never
+		 * trust it as a length into the four-byte sequence. */
+		if (count < 1 || count > 3) {
+			memset(ps, 0, sizeof *ps);
+			errno = EILSEQ;
+			return (size_t)-1;
+		}
 		seq[0] = p[4];
 		for (i = 1; i < count; i++)
 			seq[i] = p[4 + i];

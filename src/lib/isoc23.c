@@ -27,6 +27,20 @@ static int g2m_base_ok(int base)
 	return base == 0 || (base >= 2 && base <= 36);
 }
 
+/* The strto* ABI takes char **endptr even though the input string is const;
+ * the returned pointer stays inside the caller-owned string. */
+static void g2m_set_end(char **end, const char *p)
+{
+	if (end)
+		*end = (char *)p;
+}
+
+static void g2m_set_wend(wchar_t **end, const wchar_t *p)
+{
+	if (end)
+		*end = (wchar_t *)p;
+}
+
 /* Fold one binary digit into V, saturating once the magnitude would exceed
  * LIMIT.  Returns nonzero when the magnitude no longer fits. */
 static int g2m_bin_digit(unsigned long long *v, unsigned long long limit,
@@ -154,8 +168,7 @@ static long g2m_strtol_c23(const char *s, char **end, int base)
 			 &mag, &ovf);
 	if (!e)
 		return strtol(s, end, base);
-	if (end)
-		*end = (char *)e;
+	g2m_set_end(end, e);
 	return (long)g2m_signed_value(mag, neg, ovf, LONG_MAX);
 }
 
@@ -173,8 +186,7 @@ static unsigned long g2m_strtoul_c23(const char *s, char **end, int base)
 			 &mag, &ovf);
 	if (!e)
 		return strtoul(s, end, base);
-	if (end)
-		*end = (char *)e;
+	g2m_set_end(end, e);
 	return (unsigned long)g2m_unsigned_value(mag, neg, ovf, ULONG_MAX);
 }
 
@@ -192,8 +204,7 @@ static long long g2m_strtoll_c23(const char *s, char **end, int base)
 			 (unsigned long long)LLONG_MAX + 1, &mag, &ovf);
 	if (!e)
 		return strtoll(s, end, base);
-	if (end)
-		*end = (char *)e;
+	g2m_set_end(end, e);
 	return g2m_signed_value(mag, neg, ovf, LLONG_MAX);
 }
 
@@ -210,8 +221,7 @@ static unsigned long long g2m_strtoull_c23(const char *s, char **end, int base)
 	e = g2m_scan_bin(s, base, &neg, ULLONG_MAX, &mag, &ovf);
 	if (!e)
 		return strtoull(s, end, base);
-	if (end)
-		*end = (char *)e;
+	g2m_set_end(end, e);
 	return g2m_unsigned_value(mag, neg, ovf, ULLONG_MAX);
 }
 
@@ -229,8 +239,7 @@ static long g2m_wcstol_c23(const wchar_t *s, wchar_t **end, int base)
 			  &mag, &ovf);
 	if (!e)
 		return wcstol(s, end, base);
-	if (end)
-		*end = (wchar_t *)e;
+	g2m_set_wend(end, e);
 	return (long)g2m_signed_value(mag, neg, ovf, LONG_MAX);
 }
 
@@ -248,8 +257,7 @@ static unsigned long g2m_wcstoul_c23(const wchar_t *s, wchar_t **end, int base)
 			  &mag, &ovf);
 	if (!e)
 		return wcstoul(s, end, base);
-	if (end)
-		*end = (wchar_t *)e;
+	g2m_set_wend(end, e);
 	return (unsigned long)g2m_unsigned_value(mag, neg, ovf, ULONG_MAX);
 }
 
@@ -267,8 +275,7 @@ static long long g2m_wcstoll_c23(const wchar_t *s, wchar_t **end, int base)
 			  (unsigned long long)LLONG_MAX + 1, &mag, &ovf);
 	if (!e)
 		return wcstoll(s, end, base);
-	if (end)
-		*end = (wchar_t *)e;
+	g2m_set_wend(end, e);
 	return g2m_signed_value(mag, neg, ovf, LLONG_MAX);
 }
 
@@ -286,8 +293,7 @@ static unsigned long long g2m_wcstoull_c23(const wchar_t *s, wchar_t **end,
 	e = g2m_wscan_bin(s, base, &neg, ULLONG_MAX, &mag, &ovf);
 	if (!e)
 		return wcstoull(s, end, base);
-	if (end)
-		*end = (wchar_t *)e;
+	g2m_set_wend(end, e);
 	return g2m_unsigned_value(mag, neg, ovf, ULLONG_MAX);
 }
 

@@ -444,6 +444,11 @@ g2m_ns_name_unpack(const unsigned char *msg, const unsigned char *eom,
 	checked = 0;
 	dstp = dst;
 	srcp = src;
+	if (dstsiz == 0) {
+		/* The root label still writes its terminating NUL.  */
+		errno = EMSGSIZE;
+		return -1;
+	}
 	dstlim = dst + dstsiz;
 	if (srcp < msg || srcp >= eom) {
 		errno = EMSGSIZE;
@@ -1267,6 +1272,8 @@ G2M_EXPORT int
 __dn_comp(const char *src, unsigned char *dst, int dstsiz,
 	  unsigned char **dnptrs, unsigned char **lastdnptr)
 {
+	/* The packer only appends pointers to the array, and the ABI of
+	 * __dn_comp hands it unsigned char ** rather than const ones.  */
 	return g2m_ns_name_compress(src, dst, (size_t)dstsiz,
 				   (const unsigned char **)dnptrs,
 				   (const unsigned char **)lastdnptr);

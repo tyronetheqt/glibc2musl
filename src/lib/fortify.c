@@ -25,8 +25,8 @@
 #include <unistd.h>
 #include <wchar.h>
 
-G2M_EXPORT void __chk_fail(void);
-G2M_EXPORT void __fortify_fail(const char *msg);
+G2M_EXPORT void __chk_fail(void) __attribute__((noreturn));
+G2M_EXPORT void __fortify_fail(const char *msg) __attribute__((noreturn));
 
 G2M_EXPORT void __chk_fail(void)
 {
@@ -240,7 +240,7 @@ static char *g2m_fgets_chk(char *buf, size_t size, int n, FILE *fp, int locked)
 {
 	size_t count = 0;
 	size_t limit;
-	char *result;
+	char *result = NULL;
 	int had_error;
 	int c;
 
@@ -462,7 +462,7 @@ G2M_EXPORT void __explicit_bzero_chk(void *dst, size_t len, size_t dstlen)
 	explicit_bzero(dst, len);
 }
 
-G2M_EXPORT void __longjmp_chk(jmp_buf env, int val)
+G2M_EXPORT __attribute__((noreturn)) void __longjmp_chk(jmp_buf env, int val)
 {
 	longjmp(env, val);
 }

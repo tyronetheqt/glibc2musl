@@ -479,10 +479,12 @@ static void g2m_probe_sysfs(void)
 	for (index = 0; index < 16; index++) {
 		char buf[128];
 		unsigned long level, size, linesize, assoc;
-		int type;
+		int type, fd;
 
-		if (g2m_sysfs_open(index, "level") < 0)
+		fd = g2m_sysfs_open(index, "level");
+		if (fd < 0)
 			break;
+		close(fd);
 		if (g2m_sysfs_read(index, "level", buf, sizeof buf) < 0)
 			continue;
 		level = g2m_parse_ul(buf);

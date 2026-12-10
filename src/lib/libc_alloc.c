@@ -311,7 +311,7 @@ alloc_buffer_alloc_bytes (struct alloc_buffer *buf, size_t length)
 	return NULL;
 }
 
-G2M_EXPORT void
+G2M_EXPORT __attribute__ ((noreturn)) void
 __libc_alloc_buffer_create_failure (void *start, size_t size)
 {
 	char message[200];
@@ -470,10 +470,14 @@ __libc_dynarray_resize_clear (struct dynarray_header *list, size_t size,
 
 	if (!__libc_dynarray_resize (list, size, scratch, element_size))
 		return false;
-	/* __libc_dynarray_resize already checked for overflow.  */
-	array = list->array;
-	memset (array + old_size * element_size, 0,
-		(size - old_size) * element_size);
+	/* __libc_dynarray_resize already checked for overflow.  A shrink
+	   must not clear anything: SIZE - OLD_SIZE would wrap.  */
+	if (size > old_size)
+		{
+			array = list->array;
+			memset (array + old_size * element_size, 0,
+				(size - old_size) * element_size);
+		}
 	return true;
 }
 
@@ -732,7 +736,10 @@ __netlink_assert_response (int fd, ssize_t result)
 			int error_code = errno;
 			int ack_error;
 
-			if (error_code == EAGAIN || error_code == EWOULDBLOCK)
+			/* EAGAIN and EWOULDBLOCK can be the same value; guard
+			   the second comparison so -Wlogical-op stays quiet.  */
+			if (error_code == EAGAIN ||
+			    (EWOULDBLOCK != EAGAIN && error_code == EWOULDBLOCK))
 				{
 					/* A non-blocking socket which is not
 					   ours also reports EAGAIN.  */

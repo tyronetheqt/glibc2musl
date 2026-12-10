@@ -1351,6 +1351,18 @@ static void test_rpcsvc_xdr(void)
 		}
 	}
 
+	/* A non-empty gid array without storage cannot be encoded; this
+	 * used to pass NULL down to xdr_u_int. */
+	{
+		struct unixcred u;
+
+		memset(&u, 0, sizeof u);
+		u.gids.gids_len = 1;
+		u.gids.gids_val = NULL;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(!p_xdr_unixcred(&x, &u));
+	}
+
 	{
 		u_int gids[2] = { 5, 6 };
 		struct getcredres g, g2;
@@ -1477,6 +1489,19 @@ static void test_rpcsvc_xdr(void)
 		CHECK(p_xdr_rmtcallres(&x, &r2));
 		CHECK(port2 == 4321);
 		CHECK(res2 == 999);
+	}
+
+	/* Encoding without a port pointer fails instead of handing NULL to
+	 * xdr_u_long through xdr_reference. */
+	{
+		struct rmtcallres r;
+		int res = 0;
+
+		memset(&r, 0, sizeof r);
+		r.results_ptr = (caddr_t)&res;
+		r.xdr_results = (xdrproc_t)p_xdr_int;
+		mem_create(&x, buf, sizeof buf, XDR_ENCODE);
+		CHECK(!p_xdr_rmtcallres(&x, &r));
 	}
 
 	/* A failed decode after xdr_reference allocated the port must

@@ -46,8 +46,10 @@ static int interposer_seen;
 
 static void on_alarm(int sig)
 {
+	static const char msg[] = "clone_compat: alarm (deadlock?)\n";
+
 	(void)sig;
-	write(2, "clone_compat: alarm (deadlock?)\n", 31);
+	write(2, msg, sizeof msg - 1);
 	_exit(3);
 }
 

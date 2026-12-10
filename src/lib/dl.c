@@ -8,8 +8,10 @@
 #include <errno.h>
 #include <limits.h>
 #include <link.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -81,6 +83,8 @@ struct g2m_link_map {
 
 struct g2m_find_ctx {
 	uintptr_t address;
+	uintptr_t hit_start;
+	uintptr_t hit_end;
 	struct g2m_dl_find_object *result;
 	struct g2m_link_map *link_map;
 	char *name;
@@ -98,24 +102,38 @@ static int g2m_find_object(struct dl_phdr_info *info, size_t size, void *data)
 
 	for (int i = 0; i < info->dlpi_phnum; i++) {
 		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-		if (ph->p_type == PT_GNU_EH_FRAME)
-			eh_frame = (void *)(info->dlpi_addr + ph->p_vaddr);
+		uintptr_t start, end;
+
 		if (ph->p_type != PT_LOAD) continue;
-		uintptr_t start = info->dlpi_addr + ph->p_vaddr;
-		uintptr_t end = start + ph->p_memsz;
+		start = info->dlpi_addr + ph->p_vaddr;
+		end = start + ph->p_memsz;
 		if (start < lo) lo = start;
 		if (end > hi) hi = end;
-		if (ctx->address >= start && ctx->address < end)
+		if (ctx->address >= start && ctx->address < end) {
 			in_object = 1;
+			ctx->hit_start = start;
+			ctx->hit_end = end;
+		}
 	}
 	if (!in_object) return 0;
 
+	for (int i = 0; i < info->dlpi_phnum; i++)
+		if (info->dlpi_phdr[i].p_type == PT_GNU_EH_FRAME) {
+			eh_frame = (void *)(info->dlpi_addr
+					    + info->dlpi_phdr[i].p_vaddr);
+			break;
+		}
 	ctx->result->dlfo_flags = 0;
 	ctx->result->dlfo_map_start = (void *)lo;
 	ctx->result->dlfo_map_end = (void *)hi;
 	ctx->link_map->l_addr = info->dlpi_addr;
-	snprintf(ctx->name, ctx->name_size, "%s",
-		 info->dlpi_name ? info->dlpi_name : "");
+	{
+		const char *src = info->dlpi_name ? info->dlpi_name : "";
+		size_t len = strnlen(src, ctx->name_size - 1);
+
+		memcpy(ctx->name, src, len);
+		ctx->name[len] = 0;
+	}
 	ctx->link_map->l_name = ctx->name;
 	ctx->link_map->l_ld = NULL;
 	ctx->link_map->l_next = NULL;
@@ -126,6 +144,25 @@ static int g2m_find_object(struct dl_phdr_info *info, size_t size, void *data)
 	ctx->found = 1;
 	return 1;
 }
+
+/*
+ * Unwinders call this repeatedly for addresses inside the same object.  The
+ * per-object answer is immutable (the musl loader never unmaps objects), so
+ * the last answer is kept per thread, keyed by the exact PT_LOAD segment it
+ * was derived from: an address in a gap between segments must still miss.
+ * Cache entries are heap objects that are published once and never
+ * overwritten, because a caller may keep the returned link map while making
+ * the next call; only the thread-local pointer to the newest entry changes.
+ */
+struct g2m_find_entry {
+	struct g2m_dl_find_object result;
+	struct g2m_link_map map;
+	uintptr_t start;
+	uintptr_t end;
+	char name[];
+};
+
+static _Thread_local struct g2m_find_entry *g2m_find_cache;
 
 G2M_EXPORT int _dl_find_object(void *address, void *result)
 {
@@ -140,13 +177,36 @@ G2M_EXPORT int _dl_find_object(void *address, void *result)
 		.name_size = sizeof name,
 		.found = 0,
 	};
+	struct g2m_find_entry *e = g2m_find_cache;
 
 	if (!address || !result) return -1;
 	if (!r) return -1;
+	if (e && ctx.address >= e->start && ctx.address < e->end) {
+		*r = e->result;
+		r->dlfo_link_map = (struct link_map *)&e->map;
+		return 0;
+	}
 	dl_iterate_phdr(g2m_find_object, &ctx);
-	return ctx.found ? 0 : -1;
-}
+	if (!ctx.found)
+		return -1;
+	{
+		size_t len = strnlen(ctx.name, sizeof name);
+		struct g2m_find_entry *n = malloc(sizeof *n + len + 1);
 
+		if (!n)
+			return 0;
+		n->result = *r;
+		n->map = *ctx.link_map;
+		memcpy(n->name, ctx.name, len);
+		n->name[len] = 0;
+		n->map.l_name = n->name;
+		n->result.dlfo_link_map = (struct link_map *)&n->map;
+		n->start = ctx.hit_start;
+		n->end = ctx.hit_end;
+		g2m_find_cache = n;
+	}
+	return 0;
+}
 
 struct g2m_object {
 	uintptr_t base;
@@ -227,6 +287,61 @@ static void g2m_map_from_object(struct g2m_object *o)
 }
 
 /*
+ * RTLD_DEFAULT always names the first object in the namespace, so its
+ * link_map never changes.  Cache an immutable copy: dlinfo(RTLD_DI_LINKMAP)
+ * and every request derived from that map (ORIGIN, LMID, ...) then cost a
+ * pointer load instead of a dl_iterate_phdr walk.  Entries are published
+ * once and never freed (musl never unmaps objects), so a returned map stays
+ * valid for the process lifetime.  Compare-exchange publication is safe for
+ * the same reason as in misc.c's link-map snapshots: the list only grows.
+ */
+struct g2m_default_map {
+	struct g2m_link_map map;
+	char name[];
+};
+
+static _Atomic(struct g2m_default_map *) g2m_default_map;
+
+static struct g2m_link_map *g2m_default_link_map(void)
+{
+	struct g2m_default_map *e, *n, *expected;
+	struct g2m_object o;
+	size_t len;
+
+	e = atomic_load_explicit(&g2m_default_map, memory_order_acquire);
+	if (e)
+		return &e->map;
+
+	memset(&o, 0, sizeof o);
+	o.first = 1;
+	if (g2m_lookup_object(&o))
+		return NULL;
+	len = strlen(o.name);
+	n = malloc(sizeof *n + len + 1);
+	if (!n) {
+		/* Keep the uncached behaviour when memory is exhausted. */
+		g2m_map_from_object(&o);
+		return &g2m_dlinfo_map;
+	}
+	memcpy(n->name, o.name, len + 1);
+	n->map.l_addr = o.base;
+	n->map.l_name = n->name;
+	n->map.l_ld = o.dynamic;
+	n->map.l_next = NULL;
+	n->map.l_prev = NULL;
+
+	expected = NULL;
+	if (atomic_compare_exchange_strong_explicit(&g2m_default_map,
+						   &expected, n,
+						   memory_order_acq_rel,
+						   memory_order_acquire))
+		return &n->map;
+	/* Another thread published first; its entry is equivalent. */
+	free(n);
+	return &expected->map;
+}
+
+/*
  * RTLD_NEXT skips this shim, so this is the loader's own dlinfo.  Pointer
  * stores are idempotent and a resolved slot is never cleared, so concurrent
  * first calls are safe.
@@ -258,14 +373,13 @@ static int g2m_map_for_handle(void *handle, void *caller,
 	int (*real)(void *, int, void *);
 
 	if (handle == RTLD_DEFAULT) {
-		memset(&o, 0, sizeof o);
-		o.first = 1;
-		if (g2m_lookup_object(&o)) {
+		struct g2m_link_map *map = g2m_default_link_map();
+
+		if (!map) {
 			errno = EINVAL;
 			return -1;
 		}
-		g2m_map_from_object(&o);
-		*out = &g2m_dlinfo_map;
+		*out = map;
 		return 0;
 	}
 	if (handle == RTLD_NEXT) {
@@ -367,15 +481,20 @@ G2M_EXPORT int dlinfo(void *handle, int request, void *arg)
 		/* There is only one (the base) namespace on musl. */
 		*(long *)arg = LM_ID_BASE;
 		return 0;
-	case RTLD_DI_ORIGIN:
+	case RTLD_DI_ORIGIN: {
+		size_t len;
+
 		g2m_origin_of(map->l_name, origin, sizeof origin);
 		/*
 		 * The glibc API has no size argument, so the caller is
 		 * expected to pass a PATH_MAX buffer; truncate there.
 		 */
-		strncpy((char *)arg, origin, PATH_MAX - 1);
-		((char *)arg)[PATH_MAX - 1] = 0;
+		len = strlen(origin);
+		if (len > PATH_MAX - 1) len = PATH_MAX - 1;
+		memcpy(arg, origin, len);
+		((char *)arg)[len] = 0;
 		return 0;
+	}
 	case RTLD_DI_SERINFOSIZE: {
 		struct g2m_dl_serinfo *si = arg;
 		size_t nlen;

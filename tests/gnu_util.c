@@ -345,6 +345,31 @@ static void test_argz(void)
 		argz_delete(&argz, &len, entry);
 	check_ptr("argz_delete all argz", argz, NULL);
 	check_int("argz_delete all len", (long long)len, 0);
+
+	/* Inserting before a middle entry rewrites the same vector (the
+	 * buffer may move in realloc), keeping every neighbour intact. */
+	argz = NULL;
+	len = 0;
+	check_int("argz_create_sep mid rc",
+		  argz_create_sep("aa:bb:cc", ':', &argz, &len), 0);
+	entry = argz_next(argz, len, NULL);
+	entry = argz_next(argz, len, entry);
+	check_int("argz_insert middle rc",
+		  argz_insert(&argz, &len, entry, "mid"), 0);
+	{
+		const char *const want_mid[] = { "aa", "mid", "bb", "cc", NULL };
+		check_argz("argz_insert middle", argz, len, want_mid);
+	}
+	free(argz);
+	argz = NULL;
+	len = 0;
+
+	/* NULL vectors and entries are ignored, not dereferenced. */
+	argz_delete(&argz, &len, NULL);
+	argz_delete(NULL, NULL, NULL);
+	check_ptr("argz_delete NULL vector", argz, NULL);
+	check_int("argz_insert NULL vector",
+		  argz_insert(NULL, &len, (char *)"x", "y"), EINVAL);
 }
 
 static void test_envz(void)
@@ -361,6 +386,8 @@ static void test_envz(void)
 	check_str("envz_get B", envz_get(envz, len, "B"), "");
 	check_ptr("envz_get C", envz_get(envz, len, "C"), NULL);
 	check_ptr("envz_entry missing", envz_entry(envz, len, "D"), NULL);
+	check_ptr("envz_entry NULL vector", envz_entry(NULL, 0, "A"), NULL);
+	check_ptr("envz_entry NULL name", envz_entry(envz, len, NULL), NULL);
 	/* NAME=... only compares the part before '='. */
 	check_str("envz_entry with value", envz_entry(envz, len, "A=zzz"),
 		  "A=1");

@@ -543,8 +543,10 @@ G2M_EXPORT int getaddrinfo_a(int mode, struct gaicb *list[], int ent,
 		batch->notify = 1;
 		batch->sigev = *sig;
 	} else {
+		memset(&waitbatch, 0, sizeof waitbatch);
 		waitbatch.pending = 0;
 		waitbatch.notify = 0;
+		waitbatch.sigev.sigev_notify = SIGEV_NONE;
 		batch = &waitbatch;
 	}
 

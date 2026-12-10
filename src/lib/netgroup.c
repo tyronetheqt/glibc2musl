@@ -38,6 +38,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <pwd.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,12 +108,24 @@ static char *g2m_ng_line(FILE *fp)
 			phys[--n] = '\0';
 			cont = 1;
 		}
+		if ((size_t)n > SIZE_MAX - out_len - 2) {
+			free(out);
+			out = NULL;
+			out_len = 0;
+			break;
+		}
 		if (out_len + (size_t)n + 2 > out_cap) {
+			size_t want = out_len + (size_t)n + 2;
 			size_t ncap = out_cap ? out_cap : 128;
 			char *tmp;
 
-			while (ncap < out_len + (size_t)n + 2)
+			while (ncap < want) {
+				if (ncap > SIZE_MAX / 2) {
+					ncap = want;
+					break;
+				}
 				ncap *= 2;
+			}
 			tmp = realloc(out, ncap);
 			if (!tmp) {
 				free(out);
@@ -162,7 +175,7 @@ static char *g2m_ng_trim(char *s, char *end)
  * Parse "(host,user,domain)" at P.  On success *endp points just past ')'.
  * Returns 0 for a malformed triple.
  */
-static int g2m_ng_triple(const char *p, char **field, char **endp)
+static int g2m_ng_triple(char *p, char **field, char **endp)
 {
 	char *buf = strdup(p);
 	char *q, *start;
@@ -194,7 +207,7 @@ static int g2m_ng_triple(const char *p, char **field, char **endp)
 		if (!field[i])
 			goto fail;
 	}
-	*endp = (char *)p + (q - buf);
+	*endp = p + (q - buf);
 	free(buf);
 	return 1;
 fail:
@@ -212,9 +225,11 @@ static int g2m_ng_add(struct __netgrent *out, char *const field[3])
 
 	if (out->count == out->cap) {
 		size_t ncap = out->cap ? out->cap * 2 : 16;
-		struct g2m_ng_triple *tmp =
-			realloc(out->items, ncap * sizeof(*tmp));
+		struct g2m_ng_triple *tmp;
 
+		if (ncap < out->cap || ncap > SIZE_MAX / sizeof(*tmp))
+			return 0;
+		tmp = realloc(out->items, ncap * sizeof(*tmp));
 		if (!tmp)
 			return 0;
 		out->items = tmp;
@@ -227,8 +242,11 @@ static int g2m_ng_add(struct __netgrent *out, char *const field[3])
 	if ((field[0][0] && !t->host) || (field[1][0] && !t->user)
 	    || (field[2][0] && !t->domain)) {
 		free(t->host);
+		t->host = NULL;
 		free(t->user);
+		t->user = NULL;
 		free(t->domain);
+		t->domain = NULL;
 		return 0;
 	}
 	out->count++;
@@ -545,8 +563,25 @@ G2M_EXPORT int user2netname(char netname[MAXNETNAMELEN + 1],
 	if (strlen(dfltdom) + sizeof(G2M_OPSYS) + 3 + 11 >
 	    MAXNETNAMELEN)
 		return 0;
-	snprintf(netname, MAXNETNAMELEN + 1, "%s.%d@%s",
-		 G2M_OPSYS, (int)uid, dfltdom);
+	{
+		char uidbuf[12];
+		int ulen = snprintf(uidbuf, sizeof uidbuf, "%d", (int)uid);
+		size_t opsys_len = sizeof(G2M_OPSYS) - 1;
+		size_t dom_len = strlen(dfltdom);
+		char *q = netname;
+
+		if (ulen < 0 || (size_t)ulen >= sizeof uidbuf)
+			return 0;
+		memcpy(q, G2M_OPSYS, opsys_len);
+		q += opsys_len;
+		*q++ = '.';
+		memcpy(q, uidbuf, (size_t)ulen);
+		q += ulen;
+		*q++ = '@';
+		memcpy(q, dfltdom, dom_len);
+		q += dom_len;
+		*q = '\0';
+	}
 	i = strlen(netname);
 	if (i > 0 && netname[i - 1] == '.')
 		netname[i - 1] = '\0';
@@ -649,7 +684,7 @@ static int g2m_check_stream(FILE *fp, const char *host, const char *numeric,
 	int ret = -1;
 
 	while (getline(&line, &cap, fp) > 0) {
-		char *tok[3];
+		char *tok[3] = { NULL, NULL, NULL };
 		char *p = line, *hash;
 		int nt = 0;
 

@@ -90,7 +90,7 @@ extern __typeof__(fts_set) fts64_set
 
 /* Length of the current path, ignoring a trailing slash. */
 #define G2M_NAPPEND(p) \
-	((p)->fts_path[(p)->fts_pathlen - 1] == '/' \
+	((p)->fts_pathlen > 0 && (p)->fts_path[(p)->fts_pathlen - 1] == '/' \
 	 ? (p)->fts_pathlen - 1 : (p)->fts_pathlen)
 
 #define G2M_ISSET(sp, opt) ((sp)->fts_options & (opt))
@@ -123,7 +123,14 @@ fts_alloc (FTS *sp, const char *name, size_t namelen)
 	FTSENT *p;
 
 	if (!G2M_ISSET (sp, FTS_NOSTAT))
-		len += sizeof (struct stat) + align - 1;
+		{
+			if (len > SIZE_MAX - sizeof (struct stat) - align + 1)
+				{
+					errno = ENAMETOOLONG;
+					return NULL;
+				}
+			len += sizeof (struct stat) + align - 1;
+		}
 
 	p = malloc (len);
 	if (p == NULL)
@@ -229,6 +236,11 @@ fts_stat (FTS *sp, FTSENT *p, int follow)
 	struct stat sb;
 	struct stat *sbp = G2M_ISSET (sp, FTS_NOSTAT) ? &sb : p->fts_statp;
 
+	/* FTS_NOSTAT entries carry no stat buffer; the option is fixed for
+	   the lifetime of SP, but stay safe for hand-built entries.  */
+	if (sbp == NULL)
+		sbp = &sb;
+
 	if (G2M_ISSET (sp, FTS_LOGICAL) || follow)
 		{
 			if (stat (p->fts_accpath, sbp) != 0)
@@ -320,8 +332,14 @@ fts_sort (FTS *sp, FTSENT *head, int nitems)
 	if ((unsigned int) nitems > sp->fts_nitems)
 		{
 			unsigned int want = (unsigned int) nitems + 40;
-			FTSENT **a = realloc (sp->fts_array,
-					     want * sizeof (FTSENT *));
+			FTSENT **a;
+			size_t bytes;
+
+			if (__builtin_mul_overflow((size_t) want,
+						   sizeof (FTSENT *),
+						   &bytes))
+				return head;
+			a = realloc (sp->fts_array, bytes);
 			if (a == NULL)
 				return head;
 			sp->fts_array = a;
@@ -357,8 +375,16 @@ fts_safe_changedir (FTS *sp, FTSENT *p, int fd, const char *path)
 		return 0;
 
 	newfd = fd;
-	if (fd < 0 && (newfd = open (path, O_RDONLY)) < 0)
-		return -1;
+	if (fd < 0)
+		{
+			if (path == NULL)
+				{
+					errno = EFAULT;
+					return -1;
+				}
+			if ((newfd = open (path, O_RDONLY)) < 0)
+				return -1;
+		}
 	if (fstat (newfd, &sb) != 0)
 		{
 			ret = -1;
@@ -421,7 +447,6 @@ fts_build (FTS *sp, int type)
 	DIR *dirp;
 	struct dirent *dp;
 	int nitems = 0;
-	int cderrno = 0;
 	int descend = 0;
 	int nlinks;
 	int nostat;
@@ -429,7 +454,6 @@ fts_build (FTS *sp, int type)
 	int doadjust = 0;
 	size_t len;
 	size_t maxlen;
-	char *cp = NULL;
 
 	if ((dirp = opendir (cur->fts_accpath)) == NULL)
 		{
@@ -468,21 +492,16 @@ fts_build (FTS *sp, int type)
 						cur->fts_errno = errno;
 					cur->fts_flags |= FTS_DONTCHDIR;
 					descend = 0;
-					cderrno = errno;
 					closedir (dirp);
 					dirp = NULL;
 				}
 			else
 				descend = 1;
 		}
-	(void) cderrno;
 
 	len = G2M_NAPPEND (cur);
 	if (G2M_ISSET (sp, FTS_NOCHDIR))
-		{
-			cp = sp->fts_path + len;
-			*cp++ = '/';
-		}
+		sp->fts_path[len] = '/';
 	len++;
 	maxlen = sp->fts_pathlen - len;
 	level = cur->fts_level + 1;
@@ -509,11 +528,7 @@ fts_build (FTS *sp, int type)
 							goto memfail;
 						}
 					if (old != sp->fts_path)
-						{
-							doadjust = 1;
-							if (G2M_ISSET (sp, FTS_NOCHDIR))
-								cp = sp->fts_path + len;
-						}
+						doadjust = 1;
 					/* P was allocated before the realloc and
 					   still points at the old buffer; fix it
 					   before it is used below.  The older
@@ -545,7 +560,8 @@ fts_build (FTS *sp, int type)
 					if (G2M_ISSET (sp, FTS_NOCHDIR))
 						{
 							p->fts_accpath = p->fts_path;
-							memmove (cp, p->fts_name,
+							memmove (sp->fts_path + len,
+								 p->fts_name,
 								 p->fts_namelen + 1);
 						}
 					else
@@ -579,9 +595,11 @@ fts_build (FTS *sp, int type)
 
 	if (G2M_ISSET (sp, FTS_NOCHDIR))
 		{
+			char *end = sp->fts_path + len;
+
 			if (len == sp->fts_pathlen || nitems == 0)
-				--cp;
-			*cp = '\0';
+				--end;
+			*end = '\0';
 		}
 
 	/* If we entered the directory but will not hand out its entries,
@@ -844,17 +862,22 @@ fts_read (FTS *sp)
 
 			if (sp->fts_child != NULL)
 				{
+					FTSENT *child = sp->fts_child;
+
 					if (fts_safe_changedir (sp, p, -1,
 							       p->fts_accpath))
 						{
 							p->fts_errno = errno;
 							p->fts_flags |= FTS_DONTCHDIR;
-							for (p = sp->fts_child;
-							     p != NULL;
+							for (p = child; p != NULL;
 							     p = p->fts_link)
 								p->fts_accpath =
 									p->fts_parent->fts_accpath;
 						}
+					sp->fts_child = NULL;
+					sp->fts_cur = child;
+					p = child;
+					goto name;
 				}
 			else if ((sp->fts_child = fts_build (sp, FTS_BUILD_READ))
 				 == NULL)
@@ -918,8 +941,15 @@ name:
 
 	/* Move up to the parent. */
 	p = tmp->fts_parent;
-	sp->fts_cur = p;
 	free (tmp);
+	sp->fts_cur = p;
+
+	/* An empty argv leaves the initial entry without a parent.  */
+	if (p == NULL)
+		{
+			errno = 0;
+			return NULL;
+		}
 
 	if (p->fts_level == FTS_ROOTPARENTLEVEL)
 		{
@@ -978,7 +1008,7 @@ fts_children (FTS *sp, int instr)
 	p = sp->fts_cur;
 	errno = 0;
 
-	if (G2M_ISSET (sp, FTS_STOP))
+	if (p == NULL || G2M_ISSET (sp, FTS_STOP))
 		return NULL;
 
 	if (p->fts_info == FTS_INIT)
@@ -988,7 +1018,12 @@ fts_children (FTS *sp, int instr)
 		return NULL;
 
 	if (sp->fts_child != NULL)
-		fts_lfree (sp->fts_child);
+		{
+			fts_lfree (sp->fts_child);
+			/* fts_padjust() walks this list during the build;
+			   a freed list must not stay reachable.  */
+			sp->fts_child = NULL;
+		}
 
 	if (instr == FTS_NAMEONLY)
 		{

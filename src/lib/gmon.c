@@ -209,9 +209,19 @@ static void gmon_startup(unsigned long lowpc, unsigned long highpc)
 		return;
 	}
 
-	/* Keep text addresses and histogram indices aligned. */
+	/* Keep text addresses and histogram indices aligned.  Refuse a
+	 * range whose rounded end would wrap around. */
+	if (highpc > (unsigned long)-1
+		     - (HISTFRACTION * sizeof(HISTCOUNTER) - 1)) {
+		p->state = GMON_PROF_ERROR;
+		return;
+	}
 	lowpc = ROUNDDOWN(lowpc, HISTFRACTION * sizeof(HISTCOUNTER));
 	highpc = ROUNDUP(highpc, HISTFRACTION * sizeof(HISTCOUNTER));
+	if (highpc <= lowpc) {
+		p->state = GMON_PROF_ERROR;
+		return;
+	}
 	p->lowpc = lowpc;
 	p->highpc = highpc;
 	p->textsize = highpc - lowpc;
@@ -269,9 +279,11 @@ static int gmon_fd_write(int fd, const void *buf, size_t len)
 	while (len > 0) {
 		ssize_t n = write(fd, p, len);
 
-		if (n < 0) {
-			if (errno == EINTR)
+		if (n <= 0) {
+			if (n < 0 && errno == EINTR)
 				continue;
+			if (n == 0)
+				errno = EIO;	/* no progress: never spin */
 			return -1;
 		}
 		p += n;

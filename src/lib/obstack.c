@@ -162,8 +162,16 @@ G2M_EXPORT void _obstack_newchunk (struct obstack *h, size_t length)
 	size_t new_size;
 
 	/* Grow geometrically-ish: enough for the pending request plus a
-	   little slack, and never smaller than the preferred chunk size. */
-	new_size = obj_size + length + (obj_size >> 3) + h->alignment_mask + 100;
+	   little slack, and never smaller than the preferred chunk size.
+	   Refuse a size that would wrap: the memcpy below trusts it. */
+	if (__builtin_add_overflow (obj_size, length, &new_size)
+	    || __builtin_add_overflow (new_size, obj_size >> 3, &new_size)
+	    || __builtin_add_overflow (new_size, h->alignment_mask, &new_size)
+	    || __builtin_add_overflow (new_size, 100, &new_size))
+		{
+			g2m_out_of_memory ();
+			return;
+		}
 	if (new_size < h->chunk_size)
 		new_size = h->chunk_size;
 
@@ -305,7 +313,14 @@ G2M_EXPORT void obstack_grow (struct obstack *h, const void *where,
 G2M_EXPORT void obstack_grow0 (struct obstack *h, const void *where,
 			       size_t length)
 {
-	g2m_ensure_room (h, length + 1);
+	size_t room;
+
+	if (__builtin_add_overflow (length, 1, &room))
+		{
+			g2m_out_of_memory ();
+			return;
+		}
+	g2m_ensure_room (h, room);
 	memcpy (h->next_free, where, length);
 	h->next_free += length;
 	*h->next_free++ = '\0';

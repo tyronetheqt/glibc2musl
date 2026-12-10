@@ -60,6 +60,32 @@ static __attribute__((noinline)) int classify_caller(void)
 	return classify(__builtin_return_address(0));
 }
 
+/*
+ * Distinct call instructions into the classifier.  The cache is keyed by
+ * return address, so these populate different keys (and, spread over the
+ * text, collide in the set-associative cache); hammering them from several
+ * threads at once is what exercises the per-entry seqlock.
+ */
+#define G2M_CLASSIFY_SITE(n)						\
+	static __attribute__((noinline)) int classify_site##n(void)	\
+	{								\
+		return classify(__builtin_return_address(0));		\
+	}
+G2M_CLASSIFY_SITE(0)
+G2M_CLASSIFY_SITE(1)
+G2M_CLASSIFY_SITE(2)
+G2M_CLASSIFY_SITE(3)
+G2M_CLASSIFY_SITE(4)
+G2M_CLASSIFY_SITE(5)
+G2M_CLASSIFY_SITE(6)
+G2M_CLASSIFY_SITE(7)
+
+static int (*const classify_sites[])(void) = {
+	classify_site0, classify_site1, classify_site2, classify_site3,
+	classify_site4, classify_site5, classify_site6, classify_site7,
+};
+#define CLASSIFY_SITES (sizeof classify_sites / sizeof classify_sites[0])
+
 static void test_glibc_caller(void)
 {
 	CHECK(classify_caller() == G2M_CALLER_GLIBC);
@@ -316,10 +342,14 @@ static void *worker_main(void *arg)
 {
 	struct worker *w = arg;
 	int i;
+	size_t s;
 
 	for (i = 0; i < WORKER_ITERS; i++) {
 		if (classify_caller() != G2M_CALLER_GLIBC)
 			w->bad++;
+		for (s = 0; s < CLASSIFY_SITES; s++)
+			if (classify_sites[s]() != G2M_CALLER_GLIBC)
+				w->bad++;
 		if (classify(shim_code) != G2M_CALLER_MUSL)
 			w->bad++;
 		if (classify(NULL) != G2M_CALLER_UNKNOWN)

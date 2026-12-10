@@ -86,6 +86,174 @@ static void *g2m_next_sym(void *volatile *slot, const char *name)
 
 #define G2M_MAPS_LINE 512
 #define G2M_MAPS_PATH 192
+/* Keep the per-thread snapshot buffer bounded; absurd maps files stream. */
+#define G2M_MAPS_SNAPSHOT_MAX (1024 * 1024)
+
+/*
+ * One caller classification probes /proc/self/maps several times (address
+ * mapping, dynamic section, string table).  Reading the file costs a kernel
+ * walk of the address space, so the first probe of a classification reads it
+ * once into a thread-local snapshot and the remaining probes parse that.
+ * The snapshot lives only while the outermost probe runs; a file that cannot
+ * be read falls back to the streaming reader.  Parsing is unchanged: each
+ * line is handed over NUL-terminated and truncated like before.
+ */
+struct g2m_maps {
+	const char *data;	/* snapshot, or NULL for streaming */
+	size_t len;
+	size_t pos;
+	int fd;
+	char rbuf[4096];
+	ssize_t rn;
+	ssize_t ri;
+	char line[G2M_MAPS_LINE];
+	size_t linelen;
+};
+
+static _Thread_local char *g2m_maps_buf;
+static _Thread_local size_t g2m_maps_cap;
+static _Thread_local size_t g2m_maps_len;
+static _Thread_local int g2m_maps_state;	/* 0 idle, 1 ready, -1 failed */
+static _Thread_local unsigned g2m_maps_depth;
+
+static int g2m_maps_load(void)
+{
+	int fd;
+	size_t len = 0;
+
+	fd = open("/proc/self/maps", O_RDONLY);
+	if (fd < 0)
+		return 0;
+	for (;;) {
+		ssize_t n;
+
+		if (len == g2m_maps_cap) {
+			size_t ncap = g2m_maps_cap ? g2m_maps_cap * 2 : 8192;
+			char *nb;
+
+			if (ncap > G2M_MAPS_SNAPSHOT_MAX) {
+				close(fd);
+				return 0;
+			}
+			nb = realloc(g2m_maps_buf, ncap);
+			if (!nb) {
+				close(fd);
+				return 0;
+			}
+			g2m_maps_buf = nb;
+			g2m_maps_cap = ncap;
+		}
+		n = read(fd, g2m_maps_buf + len, g2m_maps_cap - len);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return 0;
+		}
+		if (n == 0)
+			break;
+		len += (size_t)n;
+	}
+	close(fd);
+	g2m_maps_len = len;
+	return 1;
+}
+
+static void g2m_maps_enter(void)
+{
+	if (g2m_maps_depth++ == 0)
+		g2m_maps_state = g2m_maps_load() ? 1 : -1;
+}
+
+static void g2m_maps_leave(void)
+{
+	if (--g2m_maps_depth == 0)
+		g2m_maps_state = 0;
+}
+
+static void g2m_maps_open(struct g2m_maps *m)
+{
+	m->data = NULL;
+	m->len = 0;
+	m->pos = 0;
+	m->fd = -1;
+	m->rn = 0;
+	m->ri = 0;
+	m->linelen = 0;
+	if (g2m_maps_state > 0) {
+		m->data = g2m_maps_buf;
+		m->len = g2m_maps_len;
+		return;
+	}
+	m->fd = open("/proc/self/maps", O_RDONLY);
+}
+
+static void g2m_maps_rewind(struct g2m_maps *m)
+{
+	if (m->data) {
+		m->pos = 0;
+		return;
+	}
+	if (m->fd >= 0)
+		lseek(m->fd, 0, SEEK_SET);
+	m->rn = m->ri = 0;
+	m->linelen = 0;
+}
+
+static void g2m_maps_close(struct g2m_maps *m)
+{
+	if (m->fd >= 0)
+		close(m->fd);
+	m->fd = -1;
+}
+
+/* Next line without its newline, NUL-terminated in m->line.  */
+static int g2m_maps_next(struct g2m_maps *m, const char **line)
+{
+	if (m->data) {
+		const char *nl, *src = m->data + m->pos;
+		size_t raw, n;
+
+		if (m->pos >= m->len)
+			return 0;
+		nl = memchr(src, '\n', m->len - m->pos);
+		raw = nl ? (size_t)(nl - src) : m->len - m->pos;
+		n = raw > sizeof m->line - 1 ? sizeof m->line - 1 : raw;
+		memcpy(m->line, src, n);
+		m->line[n] = 0;
+		m->pos += raw + (nl != NULL);
+		*line = m->line;
+		return 1;
+	}
+	if (m->fd < 0)
+		return 0;
+	for (;;) {
+		char c;
+
+		if (m->ri == m->rn) {
+			m->rn = read(m->fd, m->rbuf, sizeof m->rbuf);
+			m->ri = 0;
+			if (m->rn <= 0) {
+				if (m->linelen) {
+					m->line[m->linelen] = 0;
+					m->linelen = 0;
+					*line = m->line;
+					return 1;
+				}
+				return 0;
+			}
+		}
+		c = m->rbuf[m->ri++];
+		if (c == '\n') {
+			m->line[m->linelen] = 0;
+			m->linelen = 0;
+			*line = m->line;
+			return 1;
+		}
+		if (m->linelen + 1 < sizeof m->line)
+			m->line[m->linelen++] = c;
+	}
+}
 
 static int g2m_parse_hex(const char **pp, uintptr_t *out)
 {
@@ -167,67 +335,49 @@ static int g2m_parse_maps_line(const char *line, uintptr_t *start,
 static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out,
 			   uintptr_t *end_out)
 {
-	int fd;
-	char buf[4096];
-	char line[G2M_MAPS_LINE];
-	size_t linelen = 0;
+	struct g2m_maps m;
 	uintptr_t hit_start = 0, hit_off = 0;
 	uintptr_t fallback = 0, fallback_end = 0;
 	char hit_path[G2M_MAPS_PATH] = "";
 	int have = 0, have_fallback = 0, pass;
 
-	fd = open("/proc/self/maps", O_RDONLY);
-	if (fd < 0)
-		return 0;
+	g2m_maps_open(&m);
 	for (pass = 0; pass < 2; pass++) {
-		ssize_t n;
+		const char *line;
 
-		lseek(fd, 0, SEEK_SET);
-		linelen = 0;
-		while ((n = read(fd, buf, sizeof buf)) > 0) {
-			ssize_t i;
+		g2m_maps_rewind(&m);
+		while (g2m_maps_next(&m, &line)) {
+			uintptr_t start, end, off;
+			int readable;
+			char path[G2M_MAPS_PATH];
 
-			for (i = 0; i < n; i++) {
-				char c = buf[i];
-				uintptr_t start, end, off;
-				int readable;
-				char path[G2M_MAPS_PATH];
+			if (!g2m_parse_maps_line(line, &start, &end,
+						&off, &readable, path,
+						sizeof path))
+				continue;
+			if (pass == 0) {
+				if (addr >= start && addr < end) {
+					size_t plen = strlen(path);
 
-				if (c != '\n') {
-					if (linelen + 1 < sizeof line)
-						line[linelen++] = c;
-					continue;
+					hit_start = start;
+					hit_off = off;
+					if (plen >= sizeof hit_path)
+						plen = sizeof hit_path - 1;
+					memcpy(hit_path, path, plen);
+					hit_path[plen] = 0;
+					have = 1;
 				}
-				line[linelen] = 0;
-				linelen = 0;
-				if (!g2m_parse_maps_line(line, &start, &end,
-							&off, &readable, path,
-							sizeof path))
-					continue;
-				if (pass == 0) {
-					if (addr >= start && addr < end) {
-						size_t plen = strlen(path);
-
-						hit_start = start;
-						hit_off = off;
-						if (plen >= sizeof hit_path)
-							plen = sizeof hit_path - 1;
-						memcpy(hit_path, path, plen);
-						hit_path[plen] = 0;
-						have = 1;
-					}
-				} else if (have && readable && off == 0
-					   && strcmp(path, hit_path) == 0) {
-					*base_out = start;
-					*end_out = end;
-					close(fd);
-					return 1;
-				} else if (have && fallback
-					   && fallback >= start
-					   && fallback < end) {
-					fallback_end = end;
-					have_fallback = readable;
-				}
+			} else if (have && readable && off == 0
+				   && strcmp(path, hit_path) == 0) {
+				*base_out = start;
+				*end_out = end;
+				g2m_maps_close(&m);
+				return 1;
+			} else if (have && fallback
+				   && fallback >= start
+				   && fallback < end) {
+				fallback_end = end;
+				have_fallback = readable;
 			}
 		}
 		if (pass == 0) {
@@ -239,7 +389,7 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out,
 				fallback = hit_start - hit_off;
 		}
 	}
-	close(fd);
+	g2m_maps_close(&m);
 	if (have && fallback && have_fallback) {
 		*base_out = fallback;
 		*end_out = fallback_end;
@@ -255,36 +405,22 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out,
  */
 static int g2m_range_readable(uintptr_t addr, size_t len, uintptr_t *end_out)
 {
-	int fd;
-	char buf[4096];
-	char line[G2M_MAPS_LINE];
-	size_t linelen = 0;
+	struct g2m_maps m;
 	int found = 0;
 
 	if (addr + len < addr)
 		return 0;
-	fd = open("/proc/self/maps", O_RDONLY);
-	if (fd < 0)
-		return 0;
+	g2m_maps_open(&m);
 	while (!found) {
-		ssize_t n = read(fd, buf, sizeof buf);
-		ssize_t i;
+		const char *line;
 
-		if (n <= 0)
+		if (!g2m_maps_next(&m, &line))
 			break;
-		for (i = 0; i < n && !found; i++) {
-			char c = buf[i];
+		{
 			uintptr_t start, end, off;
 			int readable;
 			char path[G2M_MAPS_PATH];
 
-			if (c != '\n') {
-				if (linelen + 1 < sizeof line)
-					line[linelen++] = c;
-				continue;
-			}
-			line[linelen] = 0;
-			linelen = 0;
 			if (!g2m_parse_maps_line(line, &start, &end, &off,
 						&readable, path,
 						sizeof path))
@@ -298,7 +434,7 @@ static int g2m_range_readable(uintptr_t addr, size_t len, uintptr_t *end_out)
 			found = 1;
 		}
 	}
-	close(fd);
+	g2m_maps_close(&m);
 	return found;
 }
 
@@ -330,7 +466,7 @@ static int g2m_name_is_libc(const char *p, uintptr_t limit)
  * the program header table and every address derived from them are checked
  * against mapped memory before being dereferenced.
  */
-static int g2m_object_needs_glibc(uintptr_t base, uintptr_t base_end)
+static int g2m_object_needs_glibc_impl(uintptr_t base, uintptr_t base_end)
 {
 	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
 	const Elf64_Phdr *ph;
@@ -460,15 +596,29 @@ static int g2m_object_needs_glibc(uintptr_t base, uintptr_t base_end)
 	return 0;
 }
 
+/* Every probe of one classification shares a single maps snapshot. */
+static int g2m_object_needs_glibc(uintptr_t base, uintptr_t base_end)
+{
+	int r;
+
+	g2m_maps_enter();
+	r = g2m_object_needs_glibc_impl(base, base_end);
+	g2m_maps_leave();
+	return r;
+}
+
 static int g2m_caller_is_glibc(uintptr_t address)
 {
 	uintptr_t base, end;
+	int r;
 
 	if (!address)
 		return 0;
-	if (!g2m_mapping_for(address, &base, &end))
-		return 0;
-	return g2m_object_needs_glibc(base, end);
+	g2m_maps_enter();
+	r = g2m_mapping_for(address, &base, &end)
+		&& g2m_object_needs_glibc(base, end);
+	g2m_maps_leave();
+	return r;
 }
 
 /*

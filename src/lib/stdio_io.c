@@ -23,6 +23,32 @@
 /* Opaque glibc stream type used by the list-management entry points. */
 struct _IO_FILE_plus;
 
+/*
+ * musl's stdio_ext read-buffer introspection (stdio_ext.h is not installed
+ * in the musl sysroot; the ABI is the one musl exports).
+ */
+extern const char *__freadptr(FILE *, size_t *);
+extern void __freadptrinc(FILE *, size_t);
+
+/* The next character without consuming it, when the read buffer already
+ * holds one.  Falls back to getc/ungetc only when the buffer must be filled
+ * or is at EOF. */
+static int g2m_peekc(FILE *fp)
+{
+	size_t n = 0;
+	const char *p = __freadptr(fp, &n);
+
+	if (p && n)
+		return (unsigned char)*p;
+	{
+		int c = getc(fp);
+
+		if (c != EOF)
+			ungetc(c, fp);
+		return c;
+	}
+}
+
 G2M_EXPORT int _IO_fclose(FILE *fp)
 {
 	return fclose(fp);
@@ -199,6 +225,12 @@ G2M_EXPORT size_t _IO_sgetn(FILE *fp, void *data, size_t n)
  * extract_delim < 0: leave the delimiter in the stream.
  * Returns the number of characters stored (never includes a pushed-back
  * delimiter).  Does not NUL-terminate.
+ *
+ * The stream is not locked here: like glibc's _IO_getline_info this is an
+ * internal primitive whose caller owns the stream lock.  Buffered data is
+ * scanned with memchr and copied in bulk instead of one getc() per
+ * character; getc is used only when the read buffer is empty (refill or
+ * EOF).
  */
 G2M_EXPORT size_t _IO_getline_info(FILE *fp, char *buf, size_t n, int delim,
 				  int extract_delim, int *eof)
@@ -207,23 +239,61 @@ G2M_EXPORT size_t _IO_getline_info(FILE *fp, char *buf, size_t n, int delim,
 
 	if (eof)
 		*eof = 0;
-
 	while (count < n) {
-		int c = getc(fp);
+		size_t avail = 0;
+		const char *p = __freadptr(fp, &avail);
 
-		if (c == EOF) {
-			if (eof)
-				*eof = EOF;
+		if (p && avail) {
+			size_t want = n - count;
+			const char *d;
+
+			if (want > avail)
+				want = avail;
+			/* getc() yields an unsigned char or EOF; a delimiter
+			 * outside that range can never match. */
+			d = (delim >= 0 && delim <= UCHAR_MAX)
+				? memchr(p, delim, want) : NULL;
+			if (!d) {
+				memcpy(buf + count, p, want);
+				count += want;
+				__freadptrinc(fp, want);
+				continue;
+			}
+			{
+				size_t take = (size_t)(d - p);
+
+				memcpy(buf + count, p, take);
+				count += take;
+				if (extract_delim > 0) {
+					buf[count++] = (char)delim;
+					take++;
+				} else if (extract_delim < 0) {
+					/* Leave the delimiter for the next
+					 * read. */
+				} else {
+					take++;
+				}
+				__freadptrinc(fp, take);
+			}
 			break;
 		}
-		if (c == delim) {
-			if (extract_delim > 0)
-				buf[count++] = (char)c;
-			else if (extract_delim < 0)
-				ungetc(c, fp);
-			break;
+		{
+			int c = getc(fp);
+
+			if (c == EOF) {
+				if (eof)
+					*eof = EOF;
+				break;
+			}
+			if (c == delim) {
+				if (extract_delim > 0)
+					buf[count++] = (char)c;
+				else if (extract_delim < 0)
+					ungetc(c, fp);
+				break;
+			}
+			buf[count++] = (char)c;
 		}
-		buf[count++] = (char)c;
 	}
 	return count;
 }
@@ -256,7 +326,7 @@ G2M_EXPORT char *_IO_gets(char *buf)
 /* Write count copies of pad.  Returns the number actually written. */
 G2M_EXPORT ssize_t _IO_padn(FILE *fp, int pad, ssize_t count)
 {
-	char chunk[16];
+	char chunk[256];
 	ssize_t written = 0;
 
 	memset(chunk, pad, sizeof chunk);
@@ -664,11 +734,7 @@ G2M_EXPORT int _IO_file_overflow(FILE *fp, int ch)
  */
 G2M_EXPORT int _IO_file_underflow(FILE *fp)
 {
-	int c = fgetc(fp);
-
-	if (c != EOF)
-		ungetc(c, fp);
-	return c;
+	return g2m_peekc(fp);
 }
 
 G2M_EXPORT size_t _IO_file_xsputn(FILE *fp, const void *data, size_t n)
@@ -988,11 +1054,7 @@ G2M_EXPORT int _IO_str_overflow(FILE *fp, int c)
 
 G2M_EXPORT int _IO_str_underflow(FILE *fp)
 {
-	int c = fgetc(fp);
-
-	if (c != EOF)
-		ungetc(c, fp);
-	return c;
+	return g2m_peekc(fp);
 }
 
 G2M_EXPORT int _IO_str_pbackfail(FILE *fp, int c)

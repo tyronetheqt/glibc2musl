@@ -37,33 +37,14 @@ extern int g2m_musl_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
 				  const struct timespec *ts)
 	__attribute__((visibility("hidden")));
 
-static int g2m_to_realtime(clockid_t clock, const struct timespec *abs,
-			   struct timespec *out)
-{
-	struct timespec now, base;
-	int64_t sec, nsec;
-
-	if (clock == CLOCK_REALTIME) {
-		*out = *abs;
-		return 0;
-	}
-	if (clock_gettime(clock, &now)) return errno;
-	if (clock_gettime(CLOCK_REALTIME, &base)) return errno;
-	sec = (int64_t)abs->tv_sec - now.tv_sec;
-	nsec = (int64_t)abs->tv_nsec - now.tv_nsec;
-	if (nsec < 0) { nsec += 1000000000; sec--; }
-	sec += base.tv_sec;
-	nsec += base.tv_nsec;
-	if (nsec >= 1000000000) { nsec -= 1000000000; sec++; }
-	if (sec < 0) sec = 0;
-	out->tv_sec = (time_t)sec;
-	out->tv_nsec = (long)nsec;
-	return 0;
-}
-
-/* Convert an absolute deadline between two clocks. */
-static int g2m_convert_clock(clockid_t from, clockid_t to,
-			    const struct timespec *abs, struct timespec *out)
+/*
+ * Convert an absolute deadline from one clock to another.  A deadline that
+ * is already on the target clock is copied unchanged.  Shared with
+ * pthread_ext.c (pthread_clockjoin_np).
+ */
+__attribute__((visibility("hidden")))
+int g2m_deadline_convert(clockid_t from, clockid_t to,
+			const struct timespec *abs, struct timespec *out)
 {
 	struct timespec now_from, now_to;
 	int64_t sec, nsec;
@@ -88,6 +69,12 @@ static int g2m_convert_clock(clockid_t from, clockid_t to,
 	out->tv_sec = (time_t)sec;
 	out->tv_nsec = (long)nsec;
 	return 0;
+}
+
+static int g2m_to_realtime(clockid_t clock, const struct timespec *abs,
+			   struct timespec *out)
+{
+	return g2m_deadline_convert(clock, CLOCK_REALTIME, abs, out);
 }
 
 G2M_EXPORT int pthread_cond_clockwait(pthread_cond_t *cond,
@@ -115,7 +102,7 @@ G2M_EXPORT int pthread_cond_clockwait(pthread_cond_t *cond,
 		return g2m_musl_cond_wait(cond, backing);
 
 	cond_clock = g2m_cond_clock(cond);
-	err = g2m_convert_clock(clock, cond_clock, abs, &converted);
+	err = g2m_deadline_convert(clock, cond_clock, abs, &converted);
 	if (err)
 		return err;
 	return g2m_musl_cond_timedwait(cond, backing, &converted);

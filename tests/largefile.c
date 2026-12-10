@@ -358,6 +358,12 @@ static int check_lfs_extras(const char *path)
 	for (i = 0; i < nent; i++) free(list[i]);
 	free(list);
 
+	/* A NULL path fails cleanly instead of reaching opendir(NULL). */
+	errno = 0;
+	if (scandir64(NULL, &list, NULL, alphasort64) != -1 ||
+	    errno != EFAULT)
+		return fail("scandir64 NULL", 144);
+
 	/* scandirat64 through a dirfd takes the openat/fdopendir branch. */
 	dirfd = open(dir, O_RDONLY | O_DIRECTORY);
 	if (dirfd < 0) return fail("open scandirat dir", 141);

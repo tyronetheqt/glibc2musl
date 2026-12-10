@@ -9,7 +9,7 @@
  *
  * This is a compatibility implementation, not glibc's vector math: each
  * lane is dispatched to musl's scalar function.  Only the unmasked SSE
- * baseline is provided; AVX/AVX2/AVX-512 variants, masked (vv) forms and
+ * baseline is provided; AVX/AVX2/AVX-512 variants, masked (M) forms and
  * the _finite entry points are intentionally absent.  Callers that want a
  * symbol we do not export fail at load time instead of getting a wrong
  * result silently.

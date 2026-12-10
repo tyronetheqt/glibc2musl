@@ -191,6 +191,35 @@ cleanup:
 	return status;
 }
 
+/* An empty argv is outside the documented contract, but it must not
+ * crash: fts_read() ends the walk and fts_children() has nothing to
+ * report once the cursor is gone. */
+static int test_empty_argv(void)
+{
+	char *empty[] = { NULL };
+	FTS *ftsp = fts_open(empty, FTS_PHYSICAL, NULL);
+
+	if (!ftsp) {
+		perror("fts_open empty");
+		return 1;
+	}
+	if (fts_read(ftsp) != NULL) {
+		fprintf(stderr, "fts_read on empty argv returned an entry\n");
+		fts_close(ftsp);
+		return 1;
+	}
+	if (fts_children(ftsp, 0) != NULL) {
+		fprintf(stderr, "fts_children after end returned an entry\n");
+		fts_close(ftsp);
+		return 1;
+	}
+	if (fts_close(ftsp) != 0) {
+		perror("fts_close empty");
+		return 1;
+	}
+	return 0;
+}
+
 int main(void)
 {
 	char root[] = "/tmp/g2m-fts.XXXXXX";
@@ -249,6 +278,8 @@ cleanup:
 	rmdir(root);
 	if (status == 0)
 		status = test_logical_deep();
+	if (status == 0)
+		status = test_empty_argv();
 	if (status == 0)
 		puts("fts OK");
 	return status;

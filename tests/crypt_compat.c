@@ -23,6 +23,7 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -164,14 +165,29 @@ int main(void)
 	p = crypt_p("password", "$9$nosuchmethod$");
 	CHECK(p == NULL || p[0] == '*');
 
-	/* The DES entry points either work or fail cleanly; never crash. */
+	/*
+	 * The DES entry points either work or fail cleanly; never crash.
+	 * setkey() consumes a 64-byte key array and encrypt() a 64-byte
+	 * block, so both buffers are exactly that size.
+	 */
 	if (setkey_p && encrypt_p) {
 		char block[64];
+		char key[64];
 
 		memset(block, 0, sizeof block);
 		memcpy(block, "01234567", 8);
-		setkey_p("0123456789abcdef");
+		memset(key, 0, sizeof key);
+		memcpy(key, "0123456789abcdef", 16);
+		errno = 0;
+		setkey_p(key);
 		encrypt_p(block, 0);
+		/*
+		 * When an implementation is forwarded to, the block must be
+		 * transformed; a shim that silently resolved its own symbol
+		 * would leave errno at ENOSYS.
+		 */
+		if (errno != ENOSYS)
+			CHECK(memcmp(block, "01234567", 8) != 0);
 	}
 
 	if (crypt_gensalt_p) {

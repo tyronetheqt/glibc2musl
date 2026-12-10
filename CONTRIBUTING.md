@@ -39,6 +39,9 @@ A glibc container can supply fixtures, but build and run the shim with musl.
 `make check-userland` boots a Debian-ish userland in bwrap and runs journald,
 systemd clients, a glibc bash ticker, coreutils, git and sqlite3 through the
 shim; it needs `G2M_ROOTFS`, `G2M_APP_LIBS`, `G2M_GLIBC_RUNTIME` and skips otherwise.
+`tests/bigapp-workflows.sh` does the same for complete applications (chromium,
+ffmpeg, ghostscript, gimp, vlc and language runtimes) and compares every case
+with a real glibc runtime; it takes the same three fixtures and skips without them.
 
 ## Patches
 

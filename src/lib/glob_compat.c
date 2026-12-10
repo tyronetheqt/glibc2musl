@@ -515,7 +515,6 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 		return GLOB_NOSYS;
 	}
 
-	rc = 0;
 	if (flags & G2M_GLOB_BRACE) {
 		rc = g2m_brace_expand(pattern, !!(flags & GLOB_NOESCAPE),
 				      &patterns, &pattern_bytes, 0,

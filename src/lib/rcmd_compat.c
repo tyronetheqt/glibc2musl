@@ -184,7 +184,7 @@ static int g2m_set_canon(char **ahost, const char *canon, char **buf)
 static int g2m_rcmd_local(char **ahost, const char *locuser,
 			 const char *cmd, int *fd2p)
 {
-	const char *rest = *ahost + 1;
+	char *rest = *ahost + 1;
 	const char *shcmd = *rest ? rest : (cmd ? cmd : "");
 	int sv[2];
 	pid_t pid;
@@ -542,7 +542,7 @@ next:
 		switch (t) {
 		case G2M_NETRC_DEFAULT:
 			usedefault = 1;
-			/* fall through */
+			__attribute__((fallthrough));
 		case G2M_NETRC_MACHINE:
 			if (!usedefault) {
 				if (g2m_netrc_next() != G2M_NETRC_ID)
@@ -638,8 +638,8 @@ G2M_EXPORT int rexec_af(char **ahost, int rport, const char *name,
 	struct addrinfo hints, *res0, *ai;
 	const char *orig_name = name;
 	const char *orig_pass = pass;
-	char *nm = (char *)name;
-	char *pw = (char *)pass;
+	char *nm = (char *)(uintptr_t)name;
+	char *pw = (char *)(uintptr_t)pass;
 	char servbuff[NI_MAXSERV];
 	char num[32];
 	char c;
@@ -711,7 +711,6 @@ G2M_EXPORT int rexec_af(char **ahost, int rport, const char *name,
 
 	if (fd2p == NULL) {
 		(void)g2m_write_all(s, "", 1);
-		port = 0;
 	} else {
 		socklen_t len;
 		int lport = IPPORT_RESERVED - 1;
@@ -747,10 +746,8 @@ G2M_EXPORT int rexec_af(char **ahost, int rport, const char *name,
 			s3 = accept(s2, (struct sockaddr *)&from, &fromlen);
 		} while (s3 < 0 && errno == EINTR);
 		close(s2);
-		if (s3 < 0) {
-			port = 0;
+		if (s3 < 0)
 			goto bad;
-		}
 		*fd2p = s3;
 		have_fd2p = 1;
 	}

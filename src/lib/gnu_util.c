@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <langinfo.h>
 #include <regex.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
@@ -27,7 +28,7 @@ G2M_EXPORT void *rawmemchr(const void *s, int c)
 	/* The caller guarantees that c occurs somewhere in the object. */
 	while (*p != uc)
 		p++;
-	return (void *)p;
+	return (void *)(uintptr_t)p;
 }
 
 
@@ -107,10 +108,10 @@ G2M_EXPORT char *basename(const char *filename)
 	/* Only the mutating POSIX variant may write, and only for a caller
 	 * that brought a mutable buffer: musl-native code. */
 	if (g2m_caller_is_glibc(__builtin_return_address(0)) == G2M_CALLER_MUSL)
-		return g2m_posix_basename_get()((char *)filename);
+		return g2m_posix_basename_get()((char *)(uintptr_t)filename);
 
 	slash = strrchr(filename, '/');
-	return (char *)(slash ? slash + 1 : filename);
+	return (char *)(uintptr_t)(slash ? slash + 1 : filename);
 }
 
 
@@ -238,6 +239,8 @@ G2M_EXPORT int group_member(gid_t gid)
 	n = getgroups(0, NULL);
 	if (n <= 0)
 		return 0;
+	if ((size_t)n > SIZE_MAX / sizeof *groups)
+		return 0;
 	groups = malloc((size_t)n * sizeof *groups);
 	if (!groups)
 		return 0;
@@ -342,6 +345,8 @@ G2M_EXPORT int argz_create_sep(const char *string, int sep, char **argz,
 		*argz_len = 0;
 		return 0;
 	}
+	if (slen == SIZE_MAX)
+		return ENOMEM;
 	p = malloc(slen + 1);
 	if (!p)
 		return ENOMEM;
@@ -383,7 +388,9 @@ G2M_EXPORT size_t argz_count(const char *argz, size_t len)
 	size_t count = 0;
 
 	while (len > 0) {
-		size_t l = strlen(argz);
+		/* strnlen: a malformed vector without a terminator must not
+		   be read past LEN.  */
+		size_t l = strnlen(argz, len);
 
 		if (l + 1 > len)
 			break;
@@ -397,9 +404,9 @@ G2M_EXPORT size_t argz_count(const char *argz, size_t len)
 G2M_EXPORT void argz_extract(const char *argz, size_t len, char **argv)
 {
 	while (len > 0) {
-		size_t l = strlen(argz);
+		size_t l = strnlen(argz, len);
 
-		*argv++ = (char *)argz;
+		*argv++ = (char *)(uintptr_t)argz;
 		if (l + 1 > len)
 			break;
 		argz += l + 1;
@@ -428,18 +435,21 @@ G2M_EXPORT char *argz_next(const char *argz, size_t argz_len,
 	if (entry) {
 		if (entry < argz + argz_len)
 			entry = strchr(entry, '\0') + 1;
-		return entry >= argz + argz_len ? NULL : (char *)entry;
+		return entry >= argz + argz_len ? NULL : (char *)(uintptr_t)entry;
 	}
-	return argz_len > 0 ? (char *)argz : NULL;
+	return argz_len > 0 ? (char *)(uintptr_t)argz : NULL;
 }
 
 G2M_EXPORT void argz_delete(char **argz, size_t *argz_len, char *entry)
 {
 	size_t entry_len;
 
-	if (!entry)
+	if (!entry || !argz || !*argz || !argz_len)
 		return;
 	entry_len = strlen(entry) + 1;
+	if (entry_len > *argz_len
+	    || entry < *argz || (size_t)(entry - *argz) > *argz_len - entry_len)
+		return;
 	*argz_len -= entry_len;
 	memmove(entry, entry + entry_len,
 		*argz_len - (size_t)(entry - *argz));
@@ -452,17 +462,20 @@ G2M_EXPORT void argz_delete(char **argz, size_t *argz_len, char *entry)
 G2M_EXPORT int argz_insert(char **argz, size_t *argz_len, char *before,
 			   const char *entry)
 {
-	size_t entry_len, after_before, new_len;
+	size_t entry_len, after_before, new_len, before_off;
 	char *p;
 
 	if (!before)
 		return argz_add(argz, argz_len, entry);
+	if (!argz || !*argz || !argz_len)
+		return EINVAL;
 	if (before < *argz || before >= *argz + *argz_len)
 		return EINVAL;
 	if (before > *argz)
 		while (before[-1])
 			before--;	/* start of the entry */
-	after_before = *argz_len - (size_t)(before - *argz);
+	before_off = (size_t)(before - *argz);
+	after_before = *argz_len - before_off;
 	entry_len = strlen(entry) + 1;
 	if (entry_len > (size_t)-1 - *argz_len)
 		return ENOMEM;
@@ -470,7 +483,7 @@ G2M_EXPORT int argz_insert(char **argz, size_t *argz_len, char *before,
 	p = realloc(*argz, new_len);
 	if (!p)
 		return ENOMEM;
-	before = p + (before - *argz);
+	before = p + before_off;
 	memmove(before + entry_len, before, after_before);
 	memmove(before, entry, entry_len);
 	*argz = p;
@@ -482,10 +495,12 @@ G2M_EXPORT int argz_insert(char **argz, size_t *argz_len, char *before,
 static int g2m_argz_buf_append(char **buf, size_t *len, const char *s, size_t n)
 {
 	char *p;
+	size_t need;
 
-	if (n > (size_t)-1 - *len - 1)
+	if (__builtin_add_overflow(*len, n, &need) ||
+	    __builtin_add_overflow(need, (size_t)1, &need))
 		return ENOMEM;
-	p = realloc(*buf, *len + n + 1);
+	p = realloc(*buf, need);
 	if (!p)
 		return ENOMEM;
 	memcpy(p + *len, s, n);
@@ -574,6 +589,8 @@ G2M_EXPORT int argz_replace(char **argz, size_t *argz_len, const char *str,
 G2M_EXPORT char *envz_entry(const char *envz, size_t envz_len,
 			    const char *name)
 {
+	if (!envz || !name)
+		return NULL;
 	while (envz_len) {
 		const char *p = name;
 		const char *entry = envz;
@@ -582,7 +599,7 @@ G2M_EXPORT char *envz_entry(const char *envz, size_t envz_len,
 			p++, envz++, envz_len--;
 		if ((*envz == '\0' || *envz == G2M_ENVZ_SEP)
 		    && (*p == '\0' || *p == G2M_ENVZ_SEP))
-			return (char *)entry;
+			return (char *)(uintptr_t)entry;
 		while (envz_len && *envz)
 			envz++, envz_len--;
 		if (envz_len)
@@ -626,8 +643,10 @@ G2M_EXPORT int envz_add(char **envz, size_t *envz_len, const char *name,
 	name_len = strlen(name);
 	value_len = strlen(value);
 	old_len = *envz_len;
-	added = name_len + 1 + value_len + 1;
-	if (added > (size_t)-1 - old_len)
+	if (__builtin_add_overflow(name_len, (size_t)1, &added) ||
+	    __builtin_add_overflow(added, value_len, &added) ||
+	    __builtin_add_overflow(added, (size_t)1, &added) ||
+	    added > (size_t)-1 - old_len)
 		return ENOMEM;
 	p = realloc(*envz, old_len + added);
 	if (!p)
@@ -649,6 +668,8 @@ G2M_EXPORT int envz_merge(char **envz, size_t *envz_len, const char *envz2,
 		char *old = envz_entry(*envz, *envz_len, envz2);
 		size_t l = strlen(envz2) + 1;
 
+		if (l > envz2_len)
+			break;
 		if (!old) {
 			rc = argz_append(envz, envz_len, envz2, l);
 		} else if (override) {
@@ -669,6 +690,8 @@ G2M_EXPORT void envz_strip(char **envz, size_t *envz_len)
 	while (left) {
 		size_t entry_len = strlen(entry) + 1;
 
+		if (entry_len > left)
+			break;
 		left -= entry_len;
 		if (!strchr(entry, G2M_ENVZ_SEP))
 			memmove(entry, entry + entry_len, left);

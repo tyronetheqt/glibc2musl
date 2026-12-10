@@ -130,8 +130,11 @@ struct g2m_fn_comp {
  */
 static void *g2m_fn_alloc(struct g2m_fn_comp *c, size_t size)
 {
-	size_t aligned = (size + 15) & ~(size_t)15;
+	size_t aligned;
 
+	if (size > (size_t)-1 - 15)
+		return NULL;
+	aligned = (size + 15) & ~(size_t)15;
 	if (c->arena && aligned <= c->arena_cap - c->arena_used) {
 		void *p = c->arena + c->arena_used;
 
@@ -155,8 +158,11 @@ static void g2m_fn_release(struct g2m_fn_comp *c, void *p)
 
 static char *g2m_fn_strndup(struct g2m_fn_comp *c, const char *s, size_t n)
 {
-	char *d = g2m_fn_alloc(c, n + 1);
+	char *d;
 
+	if (n == (size_t)-1)
+		return NULL;
+	d = g2m_fn_alloc(c, n + 1);
 	if (!d)
 		return NULL;
 	memcpy(d, s, n);
@@ -164,21 +170,28 @@ static char *g2m_fn_strndup(struct g2m_fn_comp *c, const char *s, size_t n)
 	return d;
 }
 
-/* Heap-only growth, for parser temporaries outside the arena. */
-static int g2m_fn_grow_raw(void **ptr, size_t *cap, size_t need, size_t size)
+/*
+ * Heap-only growth, for parser temporaries outside the arena.  PTRP is the
+ * address of a pointer of some element type; it is accessed through memcpy
+ * so growing a `struct foo *` array does not type-pun it through `void **`.
+ */
+static int g2m_fn_grow_raw(void *ptrp, size_t *cap, size_t need, size_t size)
 {
 	size_t ncap = *cap ? *cap : 8;
-	void *np;
+	void *ptr, *np;
 
+	memcpy(&ptr, ptrp, sizeof ptr);
 	while (ncap < need) {
 		if (ncap > ((size_t)-1) / 2)
 			return -1;
 		ncap *= 2;
 	}
-	np = realloc(*ptr, ncap * size);
+	if (size != 0 && ncap > ((size_t)-1) / size)
+		return -1;
+	np = realloc(ptr, ncap * size);
 	if (!np)
 		return -1;
-	*ptr = np;
+	memcpy(ptrp, &np, sizeof np);
 	*cap = ncap;
 	return 0;
 }
@@ -188,24 +201,27 @@ static int g2m_fn_grow_raw(void **ptr, size_t *cap, size_t need, size_t size)
  * copied to fresh space (arena or heap) because the arena never relocates
  * and its old space is simply abandoned until the call returns.
  */
-static int g2m_fn_grow(struct g2m_fn_comp *c, void **ptr, size_t *cap,
+static int g2m_fn_grow(struct g2m_fn_comp *c, void *ptrp, size_t *cap,
 		       size_t need, size_t size)
 {
 	size_t ncap = *cap ? *cap : 8;
-	void *np;
+	void *ptr, *np;
 
-	if (!*ptr || !g2m_fn_in_arena(c, *ptr))
-		return g2m_fn_grow_raw(ptr, cap, need, size);
+	memcpy(&ptr, ptrp, sizeof ptr);
+	if (!ptr || !g2m_fn_in_arena(c, ptr))
+		return g2m_fn_grow_raw(ptrp, cap, need, size);
 	while (ncap < need) {
 		if (ncap > ((size_t)-1) / 2)
 			return -1;
 		ncap *= 2;
 	}
+	if (size != 0 && ncap > ((size_t)-1) / size)
+		return -1;
 	np = g2m_fn_alloc(c, ncap * size);
 	if (!np)
 		return -1;
-	memcpy(np, *ptr, *cap * size);
-	*ptr = np;
+	memcpy(np, ptr, *cap * size);
+	memcpy(ptrp, &np, sizeof np);
 	*cap = ncap;
 	return 0;
 }
@@ -215,7 +231,7 @@ static size_t g2m_fn_new_node(struct g2m_fn_comp *c)
 	struct g2m_fn_node *n;
 
 	if (c->nnodes == c->capnodes &&
-	    g2m_fn_grow(c, (void **)&c->nodes, &c->capnodes, c->nnodes + 1,
+	    g2m_fn_grow(c, &c->nodes, &c->capnodes, c->nnodes + 1,
 			sizeof(*c->nodes)))
 		return G2M_FN_NONE;
 	n = &c->nodes[c->nnodes];
@@ -227,7 +243,7 @@ static size_t g2m_fn_new_node(struct g2m_fn_comp *c)
 static size_t g2m_fn_new_seq(struct g2m_fn_comp *c, size_t first)
 {
 	if (c->nseqs == c->capseqs &&
-	    g2m_fn_grow(c, (void **)&c->seqs, &c->capseqs, c->nseqs + 1,
+	    g2m_fn_grow(c, &c->seqs, &c->capseqs, c->nseqs + 1,
 			sizeof(*c->seqs)))
 		return G2M_FN_NONE;
 	c->seqs[c->nseqs] = first;
@@ -237,7 +253,7 @@ static size_t g2m_fn_new_seq(struct g2m_fn_comp *c, size_t first)
 static int g2m_fn_add_alt(struct g2m_fn_comp *c, size_t seq)
 {
 	if (c->nalts == c->capalts &&
-	    g2m_fn_grow(c, (void **)&c->alts, &c->capalts, c->nalts + 1,
+	    g2m_fn_grow(c, &c->alts, &c->capalts, c->nalts + 1,
 			sizeof(*c->alts)))
 		return -1;
 	c->alts[c->nalts++] = seq;
@@ -348,7 +364,7 @@ static int g2m_fn_build_pairs(struct g2m_fn_comp *c, const char *pat,
 		}
 		if (g2m_fn_is_opener(pat + q, pat + len)) {
 			if (nstack == capstack
-			    && g2m_fn_grow_raw((void **)&stack, &capstack,
+			    && g2m_fn_grow_raw(&stack, &capstack,
 					   nstack + 1, sizeof(*stack)))
 				goto out;
 			stack[nstack++] = q;
@@ -359,7 +375,7 @@ static int g2m_fn_build_pairs(struct g2m_fn_comp *c, const char *pat,
 			struct g2m_fn_pair *pr;
 
 			if (c->npairs == c->cappairs
-			    && g2m_fn_grow(c, (void **)&c->pairs, &c->cappairs,
+			    && g2m_fn_grow(c, &c->pairs, &c->cappairs,
 					   c->npairs + 1, sizeof(*c->pairs)))
 				goto out;
 			pr = &c->pairs[c->npairs++];
@@ -368,7 +384,9 @@ static int g2m_fn_build_pairs(struct g2m_fn_comp *c, const char *pat,
 		}
 		q++;
 	}
-	qsort(c->pairs, c->npairs, sizeof(*c->pairs), g2m_fn_pair_cmp);
+	if (c->npairs > 1)
+		qsort(c->pairs, c->npairs, sizeof(*c->pairs),
+		      g2m_fn_pair_cmp);
 	rc = 0;
 out:
 	free(stack);
@@ -457,7 +475,7 @@ static size_t g2m_fn_parse_group(struct g2m_fn_comp *c, char op,
 			 * between, so keep ours aside until all segments
 			 * have been parsed. */
 			if (nmine == capmine &&
-			    g2m_fn_grow_raw((void **)&mine, &capmine, nmine + 1,
+			    g2m_fn_grow_raw(&mine, &capmine, nmine + 1,
 					sizeof(*mine)))
 				goto oom;
 			mine[nmine++] = seq;
@@ -917,7 +935,7 @@ static int g2m_fn_match_group(struct g2m_fn_match *m,
 	case '?':
 		if (g2m_fn_rest(m, node, pos, end))
 			return 1;
-		/* FALLTHROUGH */
+		__attribute__((fallthrough));
 	case '@':
 		for (i = 0; i < node->alt_count; i++) {
 			size_t seq = m->comp->alts[node->alt_first + i];

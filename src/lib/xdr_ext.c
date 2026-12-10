@@ -213,7 +213,7 @@ static void g2m_mem_destroy(XDR *xdrs)
 	(void)xdrs;
 }
 
-static const struct xdr_ops g2m_mem_ops = {
+static struct xdr_ops g2m_mem_ops = {
 	g2m_mem_getlong,
 	g2m_mem_putlong,
 	g2m_mem_getbytes,
@@ -230,7 +230,7 @@ G2M_EXPORT void xdrmem_create(XDR *xdrs, const caddr_t addr,
 			     u_int size, enum xdr_op op)
 {
 	xdrs->x_op = op;
-	xdrs->x_ops = (struct xdr_ops *)&g2m_mem_ops;
+	xdrs->x_ops = &g2m_mem_ops;
 	xdrs->x_public = NULL;
 	xdrs->x_private = xdrs->x_base = addr;
 	xdrs->x_handy = size;
@@ -311,7 +311,7 @@ static void g2m_stdio_destroy(XDR *xdrs)
 	(void)fflush((FILE *)xdrs->x_private);
 }
 
-static const struct xdr_ops g2m_stdio_ops = {
+static struct xdr_ops g2m_stdio_ops = {
 	g2m_stdio_getlong,
 	g2m_stdio_putlong,
 	g2m_stdio_getbytes,
@@ -327,7 +327,7 @@ static const struct xdr_ops g2m_stdio_ops = {
 G2M_EXPORT void xdrstdio_create(XDR *xdrs, FILE *file, enum xdr_op op)
 {
 	xdrs->x_op = op;
-	xdrs->x_ops = (struct xdr_ops *)&g2m_stdio_ops;
+	xdrs->x_ops = &g2m_stdio_ops;
 	xdrs->x_public = NULL;
 	xdrs->x_private = (char *)file;
 	xdrs->x_base = NULL;
@@ -363,6 +363,9 @@ static u_int g2m_rec_fix_buf_size(u_int s)
 {
 	if (s < 100)
 		s = 4000;
+	/* Keep RNDUP below from wrapping around for huge caller sizes.  */
+	if (s > UINT_MAX - (BYTES_PER_XDR_UNIT - 1))
+		s = UINT_MAX - (BYTES_PER_XDR_UNIT - 1);
 	return RNDUP(s);
 }
 
@@ -613,7 +616,7 @@ static bool_t g2m_rec_putint32(XDR *xdrs, const int32_t *ip)
 	return g2m_rec_putlong(xdrs, &l);
 }
 
-static const struct xdr_ops g2m_rec_ops = {
+static struct xdr_ops g2m_rec_ops = {
 	g2m_rec_getlong,
 	g2m_rec_putlong,
 	g2m_rec_getbytes,
@@ -653,7 +656,7 @@ G2M_EXPORT void xdrrec_create(XDR *xdrs, u_int sendsize, u_int recvsize,
 	rstrm->out_base = tmp;
 	rstrm->in_base = tmp + sendsize;
 
-	xdrs->x_ops = (struct xdr_ops *)&g2m_rec_ops;
+	xdrs->x_ops = &g2m_rec_ops;
 	xdrs->x_public = NULL;
 	xdrs->x_private = (char *)rstrm;
 	xdrs->x_base = NULL;
@@ -739,7 +742,7 @@ G2M_EXPORT bool_t xdr_int(XDR *xdrs, int *ip)
 		if (!XDR_GETLONG(xdrs, &l))
 			return FALSE;
 		*ip = (int)l;
-		/* fall through */
+		__attribute__((fallthrough));
 	case XDR_FREE:
 		return TRUE;
 	}
@@ -758,7 +761,7 @@ G2M_EXPORT bool_t xdr_u_int(XDR *xdrs, u_int *up)
 		if (!XDR_GETLONG(xdrs, &l))
 			return FALSE;
 		*up = (u_int)(u_long)l;
-		/* fall through */
+		__attribute__((fallthrough));
 	case XDR_FREE:
 		return TRUE;
 	}
@@ -948,7 +951,7 @@ G2M_EXPORT bool_t xdr_enum(XDR *xdrs, enum_t *ep)
 		if (!XDR_GETLONG(xdrs, &l))
 			return FALSE;
 		*ep = (enum_t)l;
-		/* fall through */
+		__attribute__((fallthrough));
 	case XDR_FREE:
 		return TRUE;
 	}
@@ -978,7 +981,7 @@ G2M_EXPORT bool_t xdr_opaque(XDR *xdrs, caddr_t cp, u_int cnt)
 			return FALSE;
 		if (rndup == 0)
 			return TRUE;
-		return XDR_PUTBYTES(xdrs, (char *)g2m_xdr_zero, rndup);
+		return XDR_PUTBYTES(xdrs, g2m_xdr_zero, rndup);
 	case XDR_FREE:
 		return TRUE;
 	}
@@ -1005,7 +1008,7 @@ G2M_EXPORT bool_t xdr_bytes(XDR *xdrs, char **cpp, u_int *sizep,
 			*cpp = sp = malloc(nodesize);
 		if (sp == NULL)
 			return FALSE;
-		/* fall through */
+		__attribute__((fallthrough));
 	case XDR_ENCODE:
 		return xdr_opaque(xdrs, sp, nodesize);
 	case XDR_FREE:
@@ -1028,7 +1031,7 @@ G2M_EXPORT bool_t xdr_string(XDR *xdrs, char **cpp, u_int maxsize)
 	case XDR_FREE:
 		if (sp == NULL)
 			return TRUE;
-		/* fall through */
+		__attribute__((fallthrough));
 	case XDR_ENCODE:
 		if (sp == NULL)
 			return FALSE;
@@ -1052,7 +1055,7 @@ G2M_EXPORT bool_t xdr_string(XDR *xdrs, char **cpp, u_int maxsize)
 		if (sp == NULL)
 			return FALSE;
 		sp[size] = 0;
-		/* fall through */
+		__attribute__((fallthrough));
 	case XDR_ENCODE:
 		return xdr_opaque(xdrs, sp, size);
 	case XDR_FREE:
@@ -1098,6 +1101,10 @@ G2M_EXPORT bool_t xdr_array(XDR *xdrs, caddr_t *addrp, u_int *sizep,
 			break;
 		}
 	}
+	/* Encoding needs storage for every element; passing a NULL target
+	   to the element XDR routine would dereference it.  */
+	if (target == NULL && c != 0 && xdrs->x_op == XDR_ENCODE)
+		return FALSE;
 
 	for (i = 0; i < c && stat; i++) {
 		stat = (*elproc)(xdrs, target, LASTUNSIGNED);
@@ -1759,15 +1766,23 @@ G2M_EXPORT bool_t xdr_callmsg(XDR *xdrs, struct rpc_msg *cmsg)
 G2M_EXPORT bool_t xdr_authunix_parms(XDR *xdrs,
 				    struct authunix_parms *p)
 {
-	if (xdr_u_long(xdrs, &p->aup_time)
-	    && xdr_string(xdrs, &p->aup_machname, MAX_MACHINE_NAME)
-	    && xdr_u_int(xdrs, &p->aup_uid)
-	    && xdr_u_int(xdrs, &p->aup_gid)
-	    && xdr_array(xdrs, (caddr_t *)&p->aup_gids, &p->aup_len, NGRPS,
-			 (u_int)sizeof(unsigned int),
-			 (xdrproc_t)xdr_u_int))
-		return TRUE;
-	return FALSE;
+	u_int *gids = p->aup_gids;
+	caddr_t gids_arg;
+	bool_t ok;
+
+	if (!xdr_u_long(xdrs, &p->aup_time)
+	    || !xdr_string(xdrs, &p->aup_machname, MAX_MACHINE_NAME)
+	    || !xdr_u_int(xdrs, &p->aup_uid)
+	    || !xdr_u_int(xdrs, &p->aup_gid))
+		return FALSE;
+	/* xdr_array takes caddr_t *; convert the u_int * through memcpy
+	   instead of punning the field's address. */
+	memcpy(&gids_arg, &gids, sizeof gids_arg);
+	ok = xdr_array(xdrs, &gids_arg, &p->aup_len, NGRPS,
+		       (u_int)sizeof(unsigned int), (xdrproc_t)xdr_u_int);
+	memcpy(&gids, &gids_arg, sizeof gids);
+	p->aup_gids = gids;
+	return ok;
 }
 
 /*
@@ -1997,10 +2012,26 @@ G2M_EXPORT bool_t xdr_unixcred(XDR *xdrs, struct unixcred *objp)
 		return FALSE;
 	if (!xdr_u_int(xdrs, &objp->gid))
 		return FALSE;
-	if (!xdr_array(xdrs, (caddr_t *)&objp->gids.gids_val,
-		       &objp->gids.gids_len, MAXGIDS,
-		       (u_int)sizeof(u_int), (xdrproc_t)xdr_u_int))
+	/* xdr_array cannot encode a non-empty array without storage.  */
+	if (xdrs->x_op == XDR_ENCODE && objp->gids.gids_val == NULL
+	    && objp->gids.gids_len != 0)
 		return FALSE;
+	/* xdr_array takes caddr_t *; convert the u_int * through memcpy
+	   instead of punning the field's address. */
+	{
+		u_int *val = objp->gids.gids_val;
+		caddr_t val_arg;
+		bool_t ok;
+
+		memcpy(&val_arg, &val, sizeof val_arg);
+		ok = xdr_array(xdrs, &val_arg, &objp->gids.gids_len,
+			       MAXGIDS, (u_int)sizeof(u_int),
+			       (xdrproc_t)xdr_u_int);
+		memcpy(&val, &val_arg, sizeof val);
+		objp->gids.gids_val = val;
+		if (!ok)
+			return FALSE;
+	}
 	return TRUE;
 }
 
@@ -2077,6 +2108,10 @@ G2M_EXPORT bool_t xdr_rmtcallres(XDR *xdrs, struct rmtcallres *crp)
 	bool_t allocated = (port_ptr == NULL && xdrs->x_op == XDR_DECODE);
 	bool_t ok;
 
+	/* Encoding a result needs a port to read from; a NULL pointer would
+	   be passed through xdr_reference to xdr_u_long.  */
+	if (port_ptr == NULL && xdrs->x_op == XDR_ENCODE)
+		return FALSE;
 	ok = xdr_reference(xdrs, &port_ptr, (u_int)sizeof(u_long),
 			   (xdrproc_t)xdr_u_long);
 	if (ok) {

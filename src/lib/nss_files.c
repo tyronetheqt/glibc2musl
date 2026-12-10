@@ -666,7 +666,9 @@ g2m_fgetent_r(FILE *fp, void *result, char *buffer, size_t buflen,
 
 		n = getline(&line, &cap, fp);
 		if (n < 0) {
-			ret = feof(fp) ? ENOENT : errno;
+			/* getline may fail without setting errno; never
+			   report success for a failed read.  */
+			ret = feof(fp) ? ENOENT : (errno != 0 ? errno : EIO);
 			break;
 		}
 		p = line;
@@ -770,7 +772,8 @@ sgetspent_r(const char *string, struct spwd *result_buf, char *buffer,
 		if (buffer[buflen - 1] != '\0')
 			return ERANGE;
 	} else {
-		sp = (char *)string;
+		/* The parser splits the line in place, as glibc does.  */
+		sp = (char *)(uintptr_t)string;
 	}
 
 	parse_result = _nss_files_parse_spent(sp, result_buf, buffer, buflen,
@@ -902,12 +905,16 @@ static pthread_mutex_t g2m_sgent_lock = PTHREAD_MUTEX_INITIALIZER;
 G2M_EXPORT void
 setsgent(void)
 {
+	int save;
+
 	pthread_mutex_lock(&g2m_sgent_lock);
 	if (g2m_sgent_fp == NULL)
 		g2m_sgent_fp = fopen("/etc/gshadow", "r");
 	else
 		rewind(g2m_sgent_fp);
+	save = errno;
 	pthread_mutex_unlock(&g2m_sgent_lock);
+	errno = save;
 }
 
 G2M_EXPORT void
@@ -1187,12 +1194,16 @@ static pthread_mutex_t g2m_alias_lock = PTHREAD_MUTEX_INITIALIZER;
 G2M_EXPORT void
 setaliasent(void)
 {
+	int save;
+
 	pthread_mutex_lock(&g2m_alias_lock);
 	if (g2m_alias_fp == NULL)
 		g2m_alias_fp = fopen("/etc/aliases", "r");
 	else
 		rewind(g2m_alias_fp);
+	save = errno;
 	pthread_mutex_unlock(&g2m_alias_lock);
+	errno = save;
 }
 
 G2M_EXPORT void
@@ -1277,9 +1288,12 @@ g2m_alias_next(FILE *fp, struct aliasent *result, char *buffer,
 			out[len] = '\0';
 			if (nmem == memcap) {
 				size_t ncap = memcap ? memcap * 2 : 16;
-				char **nm = realloc(members,
-						    ncap * sizeof(*nm));
+				char **nm;
 
+				if (ncap < memcap
+				    || ncap > SIZE_MAX / sizeof(*nm))
+					goto range;
+				nm = realloc(members, ncap * sizeof(*nm));
 				if (nm == NULL)
 					goto range;
 				members = nm;
@@ -1314,7 +1328,8 @@ g2m_alias_next(FILE *fp, struct aliasent *result, char *buffer,
 		if ((uintptr_t)out >= (uintptr_t)(buffer + buflen))
 			goto range;
 		avail = (size_t)((buffer + buflen) - out);
-		if ((nmem + 1) * sizeof(char *) > avail)
+		if (nmem >= SIZE_MAX / sizeof(char *)
+		    || (nmem + 1) * sizeof(char *) > avail)
 			goto range;
 		vec = (char **)out;
 		memcpy(vec, members, nmem * sizeof(char *));
@@ -1481,13 +1496,17 @@ static pthread_mutex_t g2m_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
 G2M_EXPORT void
 setrpcent(int stayopen)
 {
+	int save;
+
 	(void)stayopen;
 	pthread_mutex_lock(&g2m_rpc_lock);
 	if (g2m_rpc_fp == NULL)
 		g2m_rpc_fp = fopen("/etc/rpc", "r");
 	else
 		rewind(g2m_rpc_fp);
+	save = errno;
 	pthread_mutex_unlock(&g2m_rpc_lock);
+	errno = save;
 }
 
 G2M_EXPORT void
@@ -1658,8 +1677,11 @@ g2m_fs_init(int rewind_stream)
 			return 0;
 	}
 	if (g2m_fs_fp != NULL) {
-		if (rewind_stream)
-			rewind(g2m_fs_fp);
+		if (rewind_stream) {
+			if (fseeko(g2m_fs_fp, 0, SEEK_SET) != 0)
+				return 0;
+			clearerr(g2m_fs_fp);
+		}
 	} else {
 		g2m_fs_fp = setmntent(G2M_FSTAB_PATH, "r");
 		if (g2m_fs_fp == NULL)
@@ -1703,7 +1725,12 @@ setfsent(void)
 
 	pthread_mutex_lock(&g2m_fs_lock);
 	r = g2m_fs_init(1);
-	pthread_mutex_unlock(&g2m_fs_lock);
+	{
+		int save = errno;
+
+		pthread_mutex_unlock(&g2m_fs_lock);
+		errno = save;
+	}
 	return r;
 }
 

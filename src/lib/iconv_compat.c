@@ -225,7 +225,7 @@ static char *g2m_find_suffix(char *code)
 		switch (code[i]) {
 		case '/':
 			slash_count++;
-			/* fall through */
+			__attribute__((fallthrough));
 		case ',':
 			suffix = &code[i];
 			break;

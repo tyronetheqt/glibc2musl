@@ -249,6 +249,36 @@ int main(void)
 	check(dlinfo(RTLD_DEFAULT, RTLD_DI_LINKMAP, &lm) == 0 && lm
 	      && lm->l_name,
 	      "dlinfo(RTLD_DEFAULT, RTLD_DI_LINKMAP)");
+	/* The RTLD_DEFAULT map is cached and immutable: repeated calls return
+	 * the same entry with the same name pointer. */
+	{
+		struct link_map *a = 0, *b = 0, *c = 0;
+		char *name;
+
+		check(dlinfo(RTLD_DEFAULT, RTLD_DI_LINKMAP, &a) == 0 && a,
+		      "dlinfo(RTLD_DEFAULT) cached map");
+		check(dlinfo(RTLD_DEFAULT, RTLD_DI_LINKMAP, &b) == 0 && b,
+		      "dlinfo(RTLD_DEFAULT) second lookup");
+		check(a && a == b, "dlinfo(RTLD_DEFAULT) map is stable");
+		if (a && b) {
+			name = a->l_name;
+			check(dlinfo(RTLD_DEFAULT, RTLD_DI_ORIGIN, origin) == 0,
+			      "dlinfo(RTLD_DEFAULT, RTLD_DI_ORIGIN)");
+			check(dlinfo(RTLD_DEFAULT, RTLD_DI_LINKMAP, &c) == 0
+			      && c == a && c->l_name == name,
+			      "dlinfo(RTLD_DEFAULT) name is not overwritten");
+		}
+	}
+	/* ORIGIN writes a bounded, NUL-terminated string. */
+	{
+		char full[PATH_MAX];
+
+		memset(full, 'X', sizeof full);
+		check(dlinfo(RTLD_DEFAULT, RTLD_DI_ORIGIN, full) == 0,
+		      "dlinfo(RTLD_DEFAULT, RTLD_DI_ORIGIN) into PATH_MAX");
+		check(memchr(full, 0, sizeof full) != 0,
+		      "dlinfo(RTLD_DI_ORIGIN) is NUL-terminated");
+	}
 	lm = 0;
 	check(dlinfo(RTLD_NEXT, RTLD_DI_LINKMAP, &lm) == 0 && lm
 	      && lm->l_name,

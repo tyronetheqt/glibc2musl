@@ -94,7 +94,9 @@ G2M_EXPORT void *__rawmemchr(const void *s, int c)
 	/* rawmemchr assumes the byte is present, exactly like glibc. */
 	while (*p != uc)
 		p++;
-	return (void *)p;
+	/* The const belongs to the read-only input contract; the glibc
+	 * prototype returns a writable pointer into the caller's buffer. */
+	return (void *)(uintptr_t)p;
 }
 
 G2M_EXPORT int __ffs(int i)
@@ -240,7 +242,7 @@ G2M_EXPORT char *__strpbrk_c2(const char *s, int c1, int c2)
 		int ch = (int)(signed char)*s;
 
 		if (ch == c1 || ch == c2)
-			return (char *)s;
+			return (char *)(uintptr_t)s;
 		s++;
 	}
 	return NULL;
@@ -252,7 +254,7 @@ G2M_EXPORT char *__strpbrk_c3(const char *s, int c1, int c2, int c3)
 		int ch = (int)(signed char)*s;
 
 		if (ch == c1 || ch == c2 || ch == c3)
-			return (char *)s;
+			return (char *)(uintptr_t)s;
 		s++;
 	}
 	return NULL;
@@ -466,6 +468,16 @@ G2M_EXPORT pid_t __fork(void)
 	return fork();
 }
 
+/*
+ * glibc-internal alias of vfork(2), including its suspend-the-parent
+ * semantics.  The child runs in the caller's address space until it execs
+ * or _exits, so the caller's child-side code must not return into ordinary
+ * parent code, touch shared state, or call anything except exec* or _exit.
+ * This wrapper deliberately just forwards the result: glibc does the same,
+ * and returning in the child is how the caller regains control to exec.
+ * scan-build's "return after vfork" warning describes that caller contract,
+ * not a bug here; changing this to fork() or _exit() would break the ABI.
+ */
 G2M_EXPORT pid_t __vfork(void)
 {
 	return vfork();

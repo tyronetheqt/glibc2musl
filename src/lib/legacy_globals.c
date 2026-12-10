@@ -225,7 +225,6 @@ G2M_EXPORT int sigvec(int sig, const struct g2m_sigvec *vec,
 {
 	struct sigaction new, old;
 	struct sigaction *np = NULL;
-	int have_old = 0;
 
 	if (vec != NULL) {
 		memset(&new, 0, sizeof new);
@@ -243,9 +242,8 @@ G2M_EXPORT int sigvec(int sig, const struct g2m_sigvec *vec,
 
 	if (sigaction(sig, np, ovec != NULL ? &old : NULL) < 0)
 		return -1;
-	have_old = ovec != NULL;
 
-	if (have_old) {
+	if (ovec != NULL) {
 		ovec->sv_handler = old.sa_handler;
 		ovec->sv_mask = (int)mask_to_int(&old.sa_mask);
 		ovec->sv_flags = 0;
@@ -397,10 +395,9 @@ G2M_EXPORT int getpw(uid_t uid, char *buf)
 	}
 	if (getpwuid_r(uid, &pw, tmp, sizeof tmp, &res) != 0 || res == NULL)
 		return -1;
-	if (sprintf(buf, "%s:%s:%lu:%lu:%s:%s:%s", pw.pw_name, pw.pw_passwd,
-		    (unsigned long)pw.pw_uid, (unsigned long)pw.pw_gid,
-		    pw.pw_gecos, pw.pw_dir, pw.pw_shell) < 0)
-		return -1;
+	sprintf(buf, "%s:%s:%lu:%lu:%s:%s:%s", pw.pw_name, pw.pw_passwd,
+		(unsigned long)pw.pw_uid, (unsigned long)pw.pw_gid,
+		pw.pw_gecos, pw.pw_dir, pw.pw_shell);
 	return 0;
 }
 

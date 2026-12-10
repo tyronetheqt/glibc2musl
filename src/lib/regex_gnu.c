@@ -128,6 +128,8 @@ struct g2m_gnu_state {
 #define G2M_FLAG_REGS_FIXED (2u << 1)
 #define G2M_FLAG_FASTMAP_ACCURATE (1u << 3)
 #define G2M_FLAG_NO_SUB (1u << 4)
+#define G2M_FLAG_NOT_BOL (1u << 5)
+#define G2M_FLAG_NOT_EOL (1u << 6)
 #define G2M_FLAG_NEWLINE_ANCHOR (1u << 7)
 
 /* The 8-byte object glibc programs read and write directly. */
@@ -796,6 +798,8 @@ static int g2m_copy_registers(struct g2m_glibc_regex *h,
 		need = nmatched;
 	if (need > (size_t)INT_MAX)
 		return -1;
+	if (need + 1 > SIZE_MAX / sizeof(int))
+		return -1;
 
 	if (alloc == 0) {
 		size_t n = need + 1;
@@ -981,10 +985,10 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 	buf[len] = '\0';
 
 	no_sub = !!(bufp->flags & G2M_FLAG_NO_SUB);
-	not_bol = !!(bufp->flags & (1u << 5));
-	not_eol = !!(bufp->flags & (1u << 6));
+	not_bol = !!(bufp->flags & G2M_FLAG_NOT_BOL);
+	not_eol = !!(bufp->flags & G2M_FLAG_NOT_EOL);
 	nmatch = state->re.re_nsub + 1;
-	if (nmatch > (size_t)INT_MAX) {
+	if (nmatch > (size_t)INT_MAX || nmatch > SIZE_MAX / sizeof(*m)) {
 		free(buf);
 		return -2;
 	}
@@ -994,11 +998,7 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 		return -2;
 	}
 
-	last = start;
-	if (range > length - start)
-		last = length;
-	else
-		last = start + range;
+	last = range > length - start ? length : start + range;
 
 	for (pos = start;; pos++) {
 		int hit = g2m_match_at(state, buf, len, (size_t)pos, m,
@@ -1066,10 +1066,10 @@ G2M_EXPORT g2m_regoff_t re_match(struct g2m_glibc_regex *bufp,
 	buf[len] = '\0';
 
 	no_sub = !!(bufp->flags & G2M_FLAG_NO_SUB);
-	not_bol = !!(bufp->flags & (1u << 5));
-	not_eol = !!(bufp->flags & (1u << 6));
+	not_bol = !!(bufp->flags & G2M_FLAG_NOT_BOL);
+	not_eol = !!(bufp->flags & G2M_FLAG_NOT_EOL);
 	nmatch = state->re.re_nsub + 1;
-	if (nmatch > (size_t)INT_MAX) {
+	if (nmatch > (size_t)INT_MAX || nmatch > SIZE_MAX / sizeof(*m)) {
 		free(buf);
 		return -2;
 	}
@@ -1113,9 +1113,23 @@ G2M_EXPORT void re_set_registers(struct g2m_glibc_regex *bufp,
 		 * reports an error rather than writing through it.
 		 */
 		if (!starts)
-			starts = malloc(num_regs * sizeof(*starts));
+			{
+				size_t bytes;
+
+				if (!__builtin_mul_overflow((size_t)num_regs,
+							   sizeof(*starts),
+							   &bytes))
+					starts = malloc(bytes);
+			}
 		if (!ends)
-			ends = malloc(num_regs * sizeof(*ends));
+			{
+				size_t bytes;
+
+				if (!__builtin_mul_overflow((size_t)num_regs,
+							   sizeof(*ends),
+							   &bytes))
+					ends = malloc(bytes);
+			}
 		bufp->flags = (bufp->flags & ~G2M_FLAG_REGS_MASK) |
 			      G2M_FLAG_REGS_REALLOCATE;
 		regs->num_regs = num_regs;
@@ -1140,6 +1154,7 @@ static char *g2m_join(const char *string1, g2m_regoff_t length1,
 		      const char *string2, g2m_regoff_t length2, size_t *total)
 {
 	size_t l1, l2;
+	size_t total_len;
 	char *buf;
 
 	if (length1 < 0 || length2 < 0)
@@ -1148,17 +1163,18 @@ static char *g2m_join(const char *string1, g2m_regoff_t length1,
 		return NULL;
 	l1 = (size_t)length1;
 	l2 = (size_t)length2;
-	if (l1 > SIZE_MAX - l2 - 1)
+	if (__builtin_add_overflow(l1, l2, &total_len) ||
+	    total_len == SIZE_MAX)
 		return NULL;
-	buf = malloc(l1 + l2 + 1);
+	buf = malloc(total_len + 1);
 	if (!buf)
 		return NULL;
 	if (l1)
 		memcpy(buf, string1, l1);
 	if (l2)
 		memcpy(buf + l1, string2, l2);
-	buf[l1 + l2] = '\0';
-	*total = l1 + l2;
+	buf[total_len] = '\0';
+	*total = total_len;
 	return buf;
 }
 
@@ -1240,7 +1256,7 @@ G2M_EXPORT char *re_comp(const char *regex)
 
 	if (!regex) {
 		if (!g2m_gnu_state(&g2m_re_comp_buf))
-			return (char *)"No previous regular expression";
+			return (char *)(uintptr_t)"No previous regular expression";
 		return NULL;
 	}
 
@@ -1248,7 +1264,7 @@ G2M_EXPORT char *re_comp(const char *regex)
 	memset(&g2m_re_comp_buf, 0, sizeof g2m_re_comp_buf);
 
 	error = re_compile_pattern(regex, strlen(regex), &g2m_re_comp_buf);
-	return (char *)error;
+	return (char *)(uintptr_t)error;
 }
 
 G2M_EXPORT int re_exec(const char *string)
@@ -1271,12 +1287,12 @@ G2M_EXPORT int re_exec(const char *string)
 		 * when registers were suppressed (RE_NO_SUB).
 		 */
 		if (regs.start && regs.end && regs.num_regs > 0) {
-			loc1 = (char *)string + regs.start[0];
-			loc2 = (char *)string + regs.end[0];
+			loc1 = (char *)(uintptr_t)string + regs.start[0];
+			loc2 = (char *)(uintptr_t)string + regs.end[0];
 		} else {
-			loc1 = loc2 = (char *)string + rc;
+			loc1 = loc2 = (char *)(uintptr_t)string + rc;
 		}
-		locs = (char *)string;
+		locs = (char *)(uintptr_t)string;
 	}
 	free(regs.start);
 	free(regs.end);
@@ -1350,8 +1366,8 @@ G2M_EXPORT int step(const char *string, const char *expbuf)
 		return 0;
 	if (g2m_expbuf_exec(string, expbuf, &so, &eo) != 0)
 		return 0;
-	loc1 = (char *)string + so;
-	loc2 = (char *)string + eo;
+	loc1 = (char *)(uintptr_t)string + so;
+	loc2 = (char *)(uintptr_t)string + eo;
 	return 1;
 }
 
@@ -1363,7 +1379,7 @@ G2M_EXPORT int advance(const char *string, const char *expbuf)
 		return 0;
 	if (g2m_expbuf_exec(string, expbuf, &so, &eo) != 0 || so != 0)
 		return 0;
-	loc2 = (char *)string + eo;
+	loc2 = (char *)(uintptr_t)string + eo;
 	return 1;
 }
 

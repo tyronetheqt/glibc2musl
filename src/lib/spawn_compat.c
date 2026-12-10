@@ -515,7 +515,8 @@ static int g2m_execvpe_mode(const char *file, char *const argv[],
 		const char *z = strchr(p, ':');
 		size_t dlen = z ? (size_t)(z - p) : strlen(p);
 
-		if (dlen + 1 + flen + 1 <= sizeof buf) {
+		if (flen + 2 <= sizeof buf
+		    && dlen <= sizeof buf - flen - 2) {
 			if (dlen == 0) {
 				memcpy(buf, file, flen + 1);
 			} else {
@@ -629,7 +630,8 @@ static int g2m_closefrom_scan(int from, int keep)
 			struct g2m_dirent64 *d = (void *)(buf + off);
 			int fd;
 
-			if (d->d_reclen == 0)
+			if (d->d_reclen == 0
+			    || (long)d->d_reclen > n - off)
 				break;
 			fd = g2m_parse_fd_name(d->d_name);
 			if (fd >= from && fd != keep && fd != dfd)

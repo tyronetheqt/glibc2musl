@@ -59,7 +59,7 @@ test_strings (void)
 	b = obstack_copy0 (&o, "world", 5);
 	CHECK (b != NULL);
 	CHECK (strcmp (b, "world") == 0);
-	CHECK (b == a + 8 || b != a);	/* distinct objects */
+	CHECK (b != a);	/* distinct objects */
 
 	obstack_grow (&o, "abc", 3);
 	obstack_1grow (&o, 'd');

@@ -316,8 +316,12 @@ __nss_files_data_open(struct nss_files_per_file_data **pdata,
 G2M_EXPORT void
 __nss_files_data_put(struct nss_files_per_file_data *data)
 {
-	if (data != NULL)
+	if (data != NULL) {
+		int save = errno;
+
 		pthread_mutex_unlock(&data->lock);
+		errno = save;
+	}
 }
 
 G2M_EXPORT enum nss_status
@@ -383,8 +387,8 @@ __nss_readline(FILE *fp, char *buf, size_t len, off_t *poffset)
 			*poffset = ftello(fp);
 
 		buf[len - 1] = (char)0xff;	/* Truncation marker. */
-		if (fgets(buf, (int)len, fp) == NULL) {
-			if (feof(fp)) {
+		if (fgets_unlocked(buf, (int)len, fp) == NULL) {
+			if (feof_unlocked(fp)) {
 				errno = ENOENT;
 				return ENOENT;
 			}
@@ -466,16 +470,16 @@ __nss_hash(const void *keyarg, size_t len)
 		switch (len & 3) {
 		case 0:
 			h = *key++;
-			/* FALLTHROUGH */
+			__attribute__((fallthrough));
 		case 3:
 			G2M_HASHC;
-			/* FALLTHROUGH */
+			__attribute__((fallthrough));
 		case 2:
 			G2M_HASHC;
-			/* FALLTHROUGH */
+			__attribute__((fallthrough));
 		case 1:
 			G2M_HASHC;
-			/* FALLTHROUGH */
+			break;
 		}
 
 		{
@@ -712,6 +716,32 @@ g2m_netgroup_path(void)
  * struct __netgrent (the ABI used by the public netgroup functions); the
  * task's shorter (host, user, domain) signature would not be ABI-compatible.
  */
+/*
+ * Grow RESULT->data by at least NEEDED bytes while keeping the cursor.
+ * Returns 0 on allocation failure; like glibc's EXPAND, the old buffer is
+ * released then so the caller can abandon the entry.
+ */
+static int g2m_netgrent_expand(struct __netgrent *result, size_t needed)
+{
+	size_t grow = needed > 512 / 2 ? 2 * needed : 512;
+	size_t old_cursor = result->cursor != NULL && result->data != NULL
+		? (size_t)(result->cursor - result->data) : 0;
+	char *old_data = result->data;
+
+	if (grow < needed || result->data_size > SIZE_MAX - grow)
+		goto fail;
+	result->data_size += grow;
+	result->data = realloc(old_data, result->data_size);
+	if (result->data == NULL)
+		goto fail;
+	result->cursor = result->data + old_cursor;
+	return 1;
+fail:
+	free(old_data);
+	result->data = NULL;
+	return 0;
+}
+
 G2M_EXPORT enum nss_status
 _nss_files_setnetgrent(const char *group, struct __netgrent *result)
 {
@@ -729,6 +759,7 @@ _nss_files_setnetgrent(const char *group, struct __netgrent *result)
 		char *line = NULL;
 		size_t line_len = 0;
 		size_t group_len = strlen(group);
+		int read_error = 0;
 
 		status = NSS_STATUS_NOTFOUND;
 		result->cursor = result->data;
@@ -748,20 +779,11 @@ _nss_files_setnetgrent(const char *group, struct __netgrent *result)
 
 			if (found) {
 				size_t needed = (size_t)curlen - group_len;
-				size_t old_cursor = (size_t)(result->cursor
-							    - result->data);
-				char *old_data = result->data;
 
-				result->data_size += needed > 512 / 2
-					? 2 * needed : 512;
-				result->data = realloc(result->data,
-						       result->data_size);
-				if (result->data == NULL) {
-					free(old_data);
+				if (!g2m_netgrent_expand(result, needed)) {
 					status = NSS_STATUS_UNAVAIL;
 					goto the_end;
 				}
-				result->cursor = result->data + old_cursor;
 				memcpy(result->cursor, &line[group_len + 1],
 				       needed);
 				result->cursor += needed - 1;
@@ -772,25 +794,19 @@ _nss_files_setnetgrent(const char *group, struct __netgrent *result)
 				if (found)
 					result->cursor -= 2;
 				curlen = getline(&line, &line_len, fp);
-				if (curlen <= 0)
+				if (curlen <= 0) {
+					if (curlen < 0 && ferror(fp))
+						read_error = 1;
 					break;
+				}
 				if (found) {
 					size_t needed = 1 + (size_t)curlen + 1;
-					size_t old_cursor = (size_t)(result->cursor
-								    - result->data);
-					char *old_data = result->data;
 
-					result->data_size += needed > 512 / 2
-						? 2 * needed : 512;
-					result->data = realloc(result->data,
-							       result->data_size);
-					if (result->data == NULL) {
-						free(old_data);
+					if (!g2m_netgrent_expand(result,
+								needed)) {
 						status = NSS_STATUS_UNAVAIL;
 						goto the_end;
 					}
-					result->cursor = result->data
-						+ old_cursor;
 					*result->cursor++ = ' ';
 					memcpy(result->cursor, line,
 					       (size_t)curlen + 1);
@@ -804,6 +820,10 @@ _nss_files_setnetgrent(const char *group, struct __netgrent *result)
 				result->first = 1;
 				break;
 			}
+			/* A read error leaves the stream position
+			   indeterminate; do not retry the read.  */
+			if (read_error)
+				break;
 		}
 the_end:
 		free(line);
@@ -1076,8 +1096,6 @@ extern int getsgent_r(struct sgrp *, char *, size_t, struct sgrp **);
 extern int getsgnam_r(const char *, struct sgrp *, char *, size_t,
 		      struct sgrp **);
 extern int getspent_r(struct spwd *, char *, size_t, struct spwd **);
-extern int getspnam_r(const char *, struct spwd *, char *, size_t,
-		      struct spwd **);
 
 static enum nss_status
 g2m_status(int rc, int *errnop)
@@ -1435,6 +1453,29 @@ g2m_parse_actions(const char *line)
 static pthread_mutex_t g2m_database_lock = PTHREAD_MUTEX_INITIALIZER;
 static nss_action_list g2m_database[NSS_DATABASE_COUNT];
 static int g2m_database_loaded;
+
+/*
+ * After fork() only the calling thread survives, so a per-file or database
+ * lock held by another thread at that moment would stay locked forever in
+ * the child.  Reset the shim's own locks to their initial state in the
+ * child; the parent's copies are untouched.  Streams are kept (their FILE
+ * locks belong to musl and are not ours to reinitialize).
+ */
+static void g2m_nss_atfork_child(void)
+{
+	int i;
+
+	for (i = 0; i < nss_file_count; i++)
+		g2m_nss_files_data[i].lock =
+			(pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+	g2m_database_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+}
+
+__attribute__((constructor))
+static void g2m_nss_atfork_init(void)
+{
+	pthread_atfork(NULL, NULL, g2m_nss_atfork_child);
+}
 
 static void
 g2m_database_load(void)

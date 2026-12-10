@@ -146,6 +146,7 @@ static long g2m_raw_openat(const char *path, int flags);
 static long g2m_raw_read(int fd, void *buf, size_t n);
 static long g2m_raw_close(int fd);
 static long g2m_raw_futex(void *addr, int op, int val);
+static int g2m_kernel_gettid(void);
 
 /* ---- caller ABI identification --------------------------------------- */
 
@@ -227,9 +228,9 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 	char buf[4096];
 	char line[G2M_MAPS_LINE];
 	size_t linelen = 0;
-	uintptr_t cstart = 0, coff = 0;
+	uintptr_t cstart = 0, coff = 0, fallback = 0;
 	char cpath[G2M_MAPS_PATH] = "";
-	int have = 0, pass;
+	int have = 0, have_fallback = 0, pass;
 
 	for (pass = 0; pass < 2; pass++) {
 		long fd, n;
@@ -270,20 +271,36 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 						cpath[plen] = 0;
 						have = 1;
 					}
-				} else if (have && off == 0
-					   && strcmp(path, cpath) == 0) {
-					*base_out = start;
-					g2m_raw_close((int)fd);
-					return 1;
+				} else if (have) {
+					if (off == 0 && strcmp(path, cpath) == 0
+					    && end - start
+					       >= sizeof(Elf64_Ehdr)) {
+						*base_out = start;
+						g2m_raw_close((int)fd);
+						return 1;
+					}
+					/* The offset-0 mapping may be absent;
+					 * only accept start - offset when
+					 * that address is itself mapped and
+					 * holds a full ELF header. */
+					if (fallback >= start && fallback < end
+					    && end - fallback
+					       >= sizeof(Elf64_Ehdr))
+						have_fallback = 1;
 				}
 			}
 		}
 		g2m_raw_close((int)fd);
-		if (pass == 0 && !have)
-			break;
+		if (pass == 0) {
+			if (!have)
+				break;
+			if (coff > cstart)
+				return 0;
+			fallback = cstart - coff;
+		}
 	}
-	if (have) {
-		*base_out = cstart - coff;
+	if (have_fallback) {
+		*base_out = fallback;
 		return 1;
 	}
 	return 0;
@@ -317,14 +334,22 @@ static int g2m_dyn_needs_glibc(uintptr_t bias, const Elf64_Dyn *dyn,
 			return 0;
 	}
 	for (d = dyn; d->d_tag != DT_NULL; d++) {
-		const char *name;
+		uintptr_t at;
+		size_t avail;
 
 		if (d->d_tag != DT_NEEDED)
 			continue;
 		if (strsz && d->d_un.d_val >= strsz)
 			continue;
-		name = (const char *)(st + d->d_un.d_val);
-		if (strcmp(name, "libc.so.6") == 0)
+		if (d->d_un.d_val > hi - st)
+			continue;
+		at = st + (uintptr_t)d->d_un.d_val;
+		/* The string must be NUL-terminated inside the object's
+		 * own load range before strcmp may read it. */
+		avail = (size_t)(hi - at);
+		if (memchr((const void *)at, 0, avail) == NULL)
+			continue;
+		if (strcmp((const char *)at, "libc.so.6") == 0)
 			return 1;
 	}
 	return 0;
@@ -391,6 +416,7 @@ static int g2m_snapshot_cb(struct dl_phdr_info *info, size_t size, void *data)
 	const Elf64_Phdr *dynph = NULL;
 	uintptr_t lo = UINTPTR_MAX, hi = 0;
 	int i;
+	int count;
 	(void)size;
 	(void)data;
 
@@ -411,25 +437,30 @@ static int g2m_snapshot_cb(struct dl_phdr_info *info, size_t size, void *data)
 			dynph = ph;
 		}
 	}
-	if (lo == UINTPTR_MAX || g2m_snapshot_count >= G2M_SNAPSHOT_RANGES)
+	count = __atomic_load_n(&g2m_snapshot_count, __ATOMIC_RELAXED);
+	if (lo == UINTPTR_MAX || count >= G2M_SNAPSHOT_RANGES)
 		return 0;
-	g2m_snapshot[g2m_snapshot_count].start = lo;
-	g2m_snapshot[g2m_snapshot_count].end = hi;
-	g2m_snapshot[g2m_snapshot_count].glibc =
+	g2m_snapshot[count].start = lo;
+	g2m_snapshot[count].end = hi;
+	g2m_snapshot[count].glibc =
 		g2m_dyn_needs_glibc((uintptr_t)info->dlpi_addr,
 				   dynph ? (const Elf64_Dyn *)((uintptr_t)info->dlpi_addr
 							      + dynph->p_vaddr)
 					 : NULL,
 				   lo, hi);
-	g2m_snapshot_count++;
+	/* Publish the fully written range before the count that covers it:
+	 * a dlopen after startup can run this constructor while other
+	 * threads are already classifying. */
+	__atomic_store_n(&g2m_snapshot_count, count + 1, __ATOMIC_RELEASE);
 	return 0;
 }
 
 static int g2m_snapshot_lookup(uintptr_t address)
 {
+	int count = __atomic_load_n(&g2m_snapshot_count, __ATOMIC_ACQUIRE);
 	int i;
 
-	for (i = 0; i < g2m_snapshot_count; i++)
+	for (i = 0; i < count; i++)
 		if (address >= g2m_snapshot[i].start
 		    && address < g2m_snapshot[i].end)
 			return g2m_snapshot[i].glibc;
@@ -450,12 +481,18 @@ static int g2m_caller_is_glibc(uintptr_t address)
 }
 
 /*
- * Call sites repeat; cache the answer by return address.  Two threads may
- * classify the same address at once and store the same result.
+ * Call sites repeat; cache the answer by return address.  Address and
+ * answer are published under a per-slot seqlock: with two independent
+ * atomics a reader could pair one writer's key with another writer's
+ * answer (both threads classify different addresses hashing to the same
+ * slot), and a wrong glibc/musl answer changes mutex dispatch.  Writers
+ * that lose the seqlock simply skip caching; the answer is still returned.
  */
 #define G2M_CLASS_CACHE 256
+#define G2M_CLASS_RETRIES 4
 
 struct g2m_class_cache {
+	unsigned version;	/* even: stable, odd: writer active */
 	uintptr_t address;
 	int glibc;
 };
@@ -467,12 +504,43 @@ static int g2m_caller_is_glibc_cached(uintptr_t address)
 	struct g2m_class_cache *slot =
 		&g2m_class_cache[(address >> 4) & (G2M_CLASS_CACHE - 1)];
 	int glibc;
+	int tries;
 
-	if (__atomic_load_n(&slot->address, __ATOMIC_ACQUIRE) == address)
-		return __atomic_load_n(&slot->glibc, __ATOMIC_RELAXED);
+	for (tries = 0; tries < G2M_CLASS_RETRIES; tries++) {
+		uintptr_t cached_address;
+		unsigned v1, v2;
+
+		v1 = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
+		if (v1 & 1)
+			continue;
+		cached_address = __atomic_load_n(&slot->address,
+						 __ATOMIC_RELAXED);
+		glibc = __atomic_load_n(&slot->glibc, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		v2 = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
+		if (v1 != v2)
+			continue;
+		if (cached_address == address)
+			return glibc;
+		break;	/* stable, but another address owns the slot */
+	}
 	glibc = g2m_caller_is_glibc(address);
-	__atomic_store_n(&slot->glibc, glibc, __ATOMIC_RELAXED);
-	__atomic_store_n(&slot->address, address, __ATOMIC_RELEASE);
+	{
+		unsigned v = __atomic_load_n(&slot->version,
+					     __ATOMIC_RELAXED);
+
+		if (!(v & 1)
+		    && __atomic_compare_exchange_n(&slot->version, &v, v + 1,
+						  0, __ATOMIC_ACQUIRE,
+						  __ATOMIC_RELAXED)) {
+			__atomic_store_n(&slot->address, address,
+					 __ATOMIC_RELAXED);
+			__atomic_store_n(&slot->glibc, glibc,
+					 __ATOMIC_RELAXED);
+			__atomic_store_n(&slot->version, v + 2,
+					 __ATOMIC_RELEASE);
+		}
+	}
 	return glibc;
 }
 
@@ -543,18 +611,27 @@ struct g2m_real_pthread {
 };
 
 static struct g2m_real_pthread g2m_real_fns;
-static int g2m_real_state; /* 0 uninitialized, 1 busy, 2 ready */
+/*
+ * 0 uninitialized, 2 ready, or (initializing thread's kernel tid << 32) | 1.
+ * The tid lets the atfork child discard an initialization that belonged to
+ * a thread which no longer exists: otherwise the child would spin forever
+ * waiting for state 2.
+ */
+static uint64_t g2m_real_state;
 
 static struct g2m_real_pthread *g2m_real(void)
 {
-	int state = __atomic_load_n(&g2m_real_state, __ATOMIC_ACQUIRE);
+	uint64_t state;
 
+retry:
+	state = __atomic_load_n(&g2m_real_state, __ATOMIC_ACQUIRE);
 	if (state == 2)
 		return &g2m_real_fns;
-	if (state == 0
-	    && __atomic_compare_exchange_n(&g2m_real_state, &state, 1, 0,
-					   __ATOMIC_ACQ_REL,
-					   __ATOMIC_ACQUIRE)) {
+	if ((state & 0xffffffffu) == 0
+	    && __atomic_compare_exchange_n(
+		   &g2m_real_state, &state,
+		   ((uint64_t)(uint32_t)g2m_kernel_gettid() << 32) | 1, 0,
+		   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		struct g2m_real_pthread *r = &g2m_real_fns;
 
 #define G2M_RESOLVE(field, name) \
@@ -630,9 +707,18 @@ static struct g2m_real_pthread *g2m_real(void)
 		__atomic_store_n(&g2m_real_state, 2, __ATOMIC_RELEASE);
 		return &g2m_real_fns;
 	}
-	while (__atomic_load_n(&g2m_real_state, __ATOMIC_ACQUIRE) != 2)
-		;
-	return &g2m_real_fns;
+	/*
+	 * Wait for the initializer.  A state of 0 means our wait was
+	 * discarded (the atfork child drops an initialization owned by a
+	 * vanished thread), so retry instead of spinning on it forever.
+	 */
+	for (;;) {
+		state = __atomic_load_n(&g2m_real_state, __ATOMIC_ACQUIRE);
+		if (state == 2)
+			return &g2m_real_fns;
+		if ((state & 0xffffffffu) == 0)
+			goto retry;
+	}
 }
 
 /* ---- registry -------------------------------------------------------- */
@@ -704,7 +790,8 @@ static struct g2m_mutex_slot *g2m_slot_insert(struct g2m_real_pthread *r,
 	size_t n;
 
 	for (n = 0; n < G2M_MUTEX_SLOTS; n++) {
-		uintptr_t a = g2m_mutex_slots[i].address;
+		uintptr_t a = __atomic_load_n(&g2m_mutex_slots[i].address,
+					      __ATOMIC_RELAXED);
 
 		if (a == address)
 			return &g2m_mutex_slots[i];
@@ -716,7 +803,9 @@ static struct g2m_mutex_slot *g2m_slot_insert(struct g2m_real_pthread *r,
 		}
 		i = (i + 1) & (G2M_MUTEX_SLOTS - 1);
 	}
-	if (n == G2M_MUTEX_SLOTS || g2m_mutex_slots[i].address != 0) {
+	if (n == G2M_MUTEX_SLOTS
+	    || __atomic_load_n(&g2m_mutex_slots[i].address,
+			       __ATOMIC_RELAXED) != 0) {
 		if (tombstone == SIZE_MAX) {
 			if (g2m_debug_enabled() && g2m_debug_take()) {
 				g2m_dbg_s("PO registry FULL addr=");
@@ -1792,7 +1881,8 @@ static struct g2m_rwlock_slot *g2m_rw_slot_insert(struct g2m_real_pthread *r,
 	int e;
 
 	for (n = 0; n < G2M_RWLOCK_SLOTS; n++) {
-		uintptr_t a = g2m_rwlock_slots[i].address;
+		uintptr_t a = __atomic_load_n(&g2m_rwlock_slots[i].address,
+					      __ATOMIC_RELAXED);
 
 		if (a == address)
 			return &g2m_rwlock_slots[i];
@@ -1804,7 +1894,9 @@ static struct g2m_rwlock_slot *g2m_rw_slot_insert(struct g2m_real_pthread *r,
 		}
 		i = (i + 1) & (G2M_RWLOCK_SLOTS - 1);
 	}
-	if (n == G2M_RWLOCK_SLOTS || g2m_rwlock_slots[i].address != 0) {
+	if (n == G2M_RWLOCK_SLOTS
+	    || __atomic_load_n(&g2m_rwlock_slots[i].address,
+			       __ATOMIC_RELAXED) != 0) {
 		if (tombstone == SIZE_MAX) {
 			*errp = ENOMEM;
 			return NULL;
@@ -2781,7 +2873,18 @@ static void g2m_atfork_parent(void)
 
 static void g2m_atfork_child(void)
 {
+	uint64_t state;
+
 	__atomic_store_n(&g2m_registry_lock_word, 0, __ATOMIC_RELEASE);
+	/*
+	 * A thread that was resolving the real entry points at fork time is
+	 * gone in the child; leaving the state busy would spin forever.
+	 * Keep it only when this thread is the initializer (it will finish).
+	 */
+	state = __atomic_load_n(&g2m_real_state, __ATOMIC_ACQUIRE);
+	if (state != 0 && state != 2
+	    && (int)(uint32_t)(state >> 32) != g2m_kernel_gettid())
+		__atomic_store_n(&g2m_real_state, 0, __ATOMIC_RELEASE);
 	g2m_tid_cache = 0;
 	g2m_tid_cache_page = 0;
 }

@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -175,7 +176,10 @@ static void test_selinux(void)
 	char *con;
 	int fd;
 
-	if (!is_selinux_enabled_fn || !getfilecon_fn)
+	if (!is_selinux_enabled_fn || !getfilecon_fn || !getfilecon_raw_fn ||
+	    !lgetfilecon_fn || !lgetfilecon_raw_fn || !fgetfilecon_fn ||
+	    !fgetfilecon_raw_fn || !freecon_fn || !setfilecon_fn ||
+	    !lsetfilecon_fn || !setfscreatecon_fn || !matchpathcon_fn)
 		return;
 	CHECK(is_selinux_enabled_fn() == 0);
 
@@ -730,11 +734,12 @@ static int open_test_tty(int *master)
 static void test_utempter(void)
 {
 	int master = -1;
-	int fd = open_test_tty(&master);
+	int fd;
 	int r;
 
-	if (!utempter_add_record_fn)
+	if (!utempter_add_record_fn || !utempter_remove_added_record_fn)
 		return;
+	fd = open_test_tty(&master);
 	CHECK(fd >= 0);
 	if (fd < 0)
 		return;
@@ -775,6 +780,49 @@ static void segv_handler(void *fault_address, int serious)
 	_exit(43);
 }
 
+/*
+ * Deliberately fault.  The volatile pointer keeps the compiler from proving
+ * the NULL dereference, which is the point of the test, so the audit
+ * warnings stay quiet.
+ */
+__attribute__((noinline)) static void trigger_segv(void)
+{
+	void *volatile p = (void *)0;
+
+	*(volatile int *)p = 1;
+}
+
+static sigjmp_buf segv_jmp;
+static volatile sig_atomic_t segv_calls;
+static volatile sig_atomic_t overflow_calls;
+
+/* First fault longjmps out; a second one must reach the handler again. */
+static void segv_longjmp_handler(void *fault_address, int serious)
+{
+	(void)fault_address;
+	(void)serious;
+	if (++segv_calls == 1)
+		siglongjmp(segv_jmp, 1);
+	_exit(44);
+}
+
+static void overflow_longjmp_handler(int emergency, void *context, void *extra)
+{
+	(void)emergency;
+	(void)context;
+	(void)extra;
+	if (++overflow_calls == 1)
+		siglongjmp(segv_jmp, 2);
+	_exit(45);
+}
+
+/* Returns without recovering: the previous disposition must take over. */
+static void segv_return_handler(void *fault_address, int serious)
+{
+	(void)fault_address;
+	(void)serious;
+}
+
 __attribute__((noinline)) static int recurse(volatile char *prev, int depth)
 {
 	volatile char frame[4096];
@@ -791,12 +839,14 @@ static void test_sigsegv(void)
 	pid_t pid;
 	int status;
 
-	if (!sigsegv_install_handler_fn)
+	if (!sigsegv_install_handler_fn || !sigsegv_deinstall_handler_fn ||
+	    !stackoverflow_install_handler_fn ||
+	    !stackoverflow_deinstall_handler_fn)
 		return;
 	CHECK(sigsegv_install_handler_fn(segv_handler) == 0);
 	pid = fork();
 	if (pid == 0) {
-		*(volatile int *)0 = 1;
+		trigger_segv();
 		_exit(99);
 	}
 	CHECK(pid > 0);
@@ -819,6 +869,63 @@ static void test_sigsegv(void)
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
 	CHECK(stackoverflow_deinstall_handler_fn() == 0);
 	printf("sigsegv: stack overflow handler ran on the alternate stack\n");
+
+	/*
+	 * A handler that longjmps out leaves the signal handler frame
+	 * behind; the next fault must still reach the handler instead of
+	 * being treated as a nested fault.
+	 */
+	CHECK(sigsegv_install_handler_fn(segv_longjmp_handler) == 0);
+	pid = fork();
+	if (pid == 0) {
+		segv_calls = 0;
+		if (sigsetjmp(segv_jmp, 1) == 0)
+			trigger_segv();
+		trigger_segv();
+		_exit(99);
+	}
+	CHECK(pid > 0);
+	status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 44);
+	CHECK(sigsegv_deinstall_handler_fn() == 0);
+	printf("sigsegv: handler runs again after longjmp recovery\n");
+
+	CHECK(stackoverflow_install_handler_fn(overflow_longjmp_handler,
+					       overflow_stack,
+					       sizeof overflow_stack) == 0);
+	pid = fork();
+	if (pid == 0) {
+		overflow_calls = 0;
+		if (sigsetjmp(segv_jmp, 1) == 0)
+			recurse(NULL, 0);
+		recurse(NULL, 0);
+		_exit(99);
+	}
+	CHECK(pid > 0);
+	status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 45);
+	CHECK(stackoverflow_deinstall_handler_fn() == 0);
+	printf("sigsegv: overflow handler runs again after longjmp recovery\n");
+
+	/*
+	 * A handler that returns without recovering must hand the fault
+	 * back to the previous disposition instead of exiting 127.
+	 */
+	pid = fork();
+	if (pid == 0) {
+		signal(SIGSEGV, SIG_DFL);
+		if (sigsegv_install_handler_fn(segv_return_handler) != 0)
+			_exit(98);
+		trigger_segv();
+		_exit(99);
+	}
+	CHECK(pid > 0);
+	status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+	printf("sigsegv: returning handler chains to the old disposition\n");
 }
 
 int main(void)

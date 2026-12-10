@@ -203,6 +203,21 @@ static void test_c8(void)
 	}
 	check_int("c8rtomb produced", (long long)no, 2);
 	check_true("c8 round trip", no == 2 && memcmp(out, src, 2) == 0);
+
+	/*
+	 * The pending count lives in the caller's mbstate_t.  A corrupted
+	 * state must be rejected, not used as a length into the 4-byte
+	 * sequence (it used to overflow the stack).
+	 */
+	memset(&st, 0, sizeof st);
+	((unsigned char *)&st)[0] = 'G';
+	((unsigned char *)&st)[1] = '8';
+	((unsigned char *)&st)[2] = 'M';
+	((unsigned char *)&st)[3] = 200;
+	errno = 0;
+	r = c8rtomb(out, 0x80, &st);
+	check_int("c8rtomb corrupt state", (long long)r, (long long)-1);
+	check_int("c8rtomb corrupt state errno", errno, EILSEQ);
 }
 
 

@@ -75,7 +75,7 @@ static size_t g2m_dynsym_count(const uint32_t *hash, const uint32_t *gnu_hash)
 	nbuckets = gnu_hash[0];
 	symoffset = gnu_hash[1];
 	bloom_size = gnu_hash[2];
-	buckets = gnu_hash + 4 + bloom_size * (sizeof(size_t) / 4);
+	buckets = gnu_hash + 4 + (size_t)bloom_size * (sizeof(size_t) / 4);
 	chain = buckets + nbuckets;
 	count = symoffset;
 	for (i = 0; i < nbuckets; i++) {

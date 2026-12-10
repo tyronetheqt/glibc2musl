@@ -500,7 +500,7 @@ static void g2m_mem_destroy(XDR *xdrs)
 	(void)xdrs;
 }
 
-static const struct xdr_ops g2m_mem_ops = {
+static struct xdr_ops g2m_mem_ops = {
 	g2m_mem_getlong,
 	g2m_mem_putlong,
 	g2m_mem_getbytes,
@@ -517,7 +517,7 @@ static void g2m_mem_xdr_create(XDR *xdrs, void *buf, unsigned int len,
 			       enum xdr_op op)
 {
 	xdrs->x_op = op;
-	xdrs->x_ops = (struct xdr_ops *)&g2m_mem_ops;
+	xdrs->x_ops = &g2m_mem_ops;
 	xdrs->x_public = NULL;
 	xdrs->x_private = xdrs->x_base = buf;
 	xdrs->x_handy = len;
@@ -528,7 +528,7 @@ static void g2m_mem_xdr_create(XDR *xdrs, void *buf, unsigned int len,
 
 static bool_t g2m_xdr_uint32(XDR *xdrs, uint32_t *up)
 {
-	long l;
+	long l = 0;
 
 	switch (xdrs->x_op) {
 	case XDR_ENCODE:
@@ -649,13 +649,26 @@ G2M_EXPORT bool_t xdr_pmaplist(XDR *xdrs, struct pmaplist **rp)
 			return G2M_TRUE;
 		if (++count > 65536) /* defensive bound on a hostile list */
 			return G2M_FALSE;
-		if (freeing)
+		if (freeing) {
+			if (*rp == NULL)
+				return G2M_FALSE;
 			next = (*rp)->pml_next;
-		if (!g2m_xdr_reference(xdrs, (char **)rp,
-				      (unsigned int)sizeof(struct pmaplist),
-				      (g2m_xdrproc_t)g2m_xdr_pmap_proc))
-			return G2M_FALSE;
-		rp = freeing ? &next : &((*rp)->pml_next);
+			if (!g2m_xdr_reference(xdrs, (char **)rp,
+					      (unsigned int)sizeof(struct pmaplist),
+					      (g2m_xdrproc_t)g2m_xdr_pmap_proc))
+				return G2M_FALSE;
+			rp = &next;
+		} else {
+			if (!g2m_xdr_reference(xdrs, (char **)rp,
+					      (unsigned int)sizeof(struct pmaplist),
+					      (g2m_xdrproc_t)g2m_xdr_pmap_proc))
+				return G2M_FALSE;
+			/* Decode allocates the node; a successful
+			   g2m_xdr_reference never leaves *rp NULL.  */
+			if (*rp == NULL)
+				return G2M_FALSE;
+			rp = &((*rp)->pml_next);
+		}
 	}
 }
 
@@ -718,7 +731,7 @@ static bool_t g2m_clnt_freeres(CLIENT *cl, g2m_xdrproc_t outproc, void *out);
 static void g2m_clnt_destroy(CLIENT *cl);
 static bool_t g2m_clnt_control(CLIENT *cl, int request, char *info);
 
-static const struct clnt_ops g2m_clnt_ops = {
+static struct clnt_ops g2m_clnt_ops = {
 	g2m_clnt_call,
 	g2m_clnt_abort,
 	g2m_clnt_geterr,
@@ -808,7 +821,7 @@ static void g2m_authnone_destroy(AUTH *auth)
 	(void)auth;
 }
 
-static const struct auth_ops g2m_authnone_ops = {
+static struct auth_ops g2m_authnone_ops = {
 	g2m_authnone_nextverf,
 	g2m_authnone_marshal,
 	g2m_authnone_validate,
@@ -824,7 +837,7 @@ G2M_EXPORT AUTH *authnone_create(void)
 	if (!initialised) {
 		auth.ah_cred = _null_auth;
 		auth.ah_verf = _null_auth;
-		auth.ah_ops = (struct auth_ops *)&g2m_authnone_ops;
+		auth.ah_ops = &g2m_authnone_ops;
 		auth.ah_private = NULL;
 		initialised = 1;
 	}
@@ -881,7 +894,7 @@ static void g2m_authunix_destroy(AUTH *auth)
 	free(auth);
 }
 
-static const struct auth_ops g2m_authunix_ops = {
+static struct auth_ops g2m_authunix_ops = {
 	g2m_authunix_nextverf,
 	g2m_authunix_marshal,
 	g2m_authunix_validate,
@@ -985,7 +998,7 @@ G2M_EXPORT AUTH *authunix_create(char *machname, unsigned int uid,
 
 	auth->ah_cred = au->au_cred;
 	auth->ah_verf = _null_auth;
-	auth->ah_ops = (struct auth_ops *)&g2m_authunix_ops;
+	auth->ah_ops = &g2m_authunix_ops;
 	auth->ah_private = (char *)au;
 	return auth;
 
@@ -1040,7 +1053,8 @@ G2M_EXPORT AUTH *authunix_create_default(void)
 static int g2m_unix_cred_ok(const struct opaque_auth *oa)
 {
 	XDR xdrs;
-	uint32_t stamp, namelen, uid, gid, ngids, tmp, i;
+	uint32_t stamp = 0, namelen = 0, uid = 0, gid = 0, ngids = 0;
+	uint32_t tmp = 0, i;
 	uint32_t padded;
 
 	if (oa == NULL || oa->oa_base == NULL)
@@ -1366,12 +1380,12 @@ static int g2m_xdr_decode_reply(XDR *xdrs, uint32_t xid,
 		return -1;
 
 	if (v == G2M_MSG_DENIED) {
-		uint32_t reject;
+		uint32_t reject = 0;
 
 		if (!g2m_xdr_uint32(xdrs, &reject))
 			return -1;
 		if (reject == 0) { /* RPC_MISMATCH */
-			uint32_t low, high;
+			uint32_t low = 0, high = 0;
 
 			if (!g2m_xdr_uint32(xdrs, &low) ||
 			    !g2m_xdr_uint32(xdrs, &high))
@@ -1383,7 +1397,7 @@ static int g2m_xdr_decode_reply(XDR *xdrs, uint32_t xid,
 			return 0;
 		}
 		if (reject == 1) { /* AUTH_ERROR */
-			uint32_t why;
+			uint32_t why = 0;
 
 			if (!g2m_xdr_uint32(xdrs, &why))
 				return -1;
@@ -1400,7 +1414,7 @@ static int g2m_xdr_decode_reply(XDR *xdrs, uint32_t xid,
 
 	/* Verifier: flavor, length, body. */
 	{
-		uint32_t flavor, len;
+		uint32_t flavor = 0, len = 0;
 
 		if (!g2m_xdr_uint32(xdrs, &flavor) ||
 		    !g2m_xdr_uint32(xdrs, &len))
@@ -1426,7 +1440,7 @@ static int g2m_xdr_decode_reply(XDR *xdrs, uint32_t xid,
 		*stat = RPC_PROGUNAVAIL;
 		break;
 	case G2M_ACCEPT_PROG_MISMATCH: {
-		uint32_t low, high;
+		uint32_t low = 0, high = 0;
 
 		if (!g2m_xdr_uint32(xdrs, &low) ||
 		    !g2m_xdr_uint32(xdrs, &high))
@@ -1532,8 +1546,11 @@ static enum clnt_stat g2m_rpc_call(CLIENT *cl, unsigned long proc,
 				if (n < 0) {
 					if (errno == EINTR)
 						continue;
-					if (errno == EAGAIN ||
-					    errno == EWOULDBLOCK) {
+					if (errno == EAGAIN
+#if EWOULDBLOCK != EAGAIN
+					    || errno == EWOULDBLOCK
+#endif
+					    ) {
 						int left = (int)(deadline - now);
 
 						if (left > 0)
@@ -1753,7 +1770,8 @@ static void g2m_set_create_error(enum clnt_stat stat, int err)
  * caller's descriptor is used as-is (and *sockp is updated when a socket
  * had to be created); otherwise a private socket is created and owned.
  */
-static CLIENT *g2m_client_make(struct sockaddr_in *addr, unsigned long prog,
+static CLIENT *g2m_client_make(const struct sockaddr_in *addr,
+			       unsigned long prog,
 			       unsigned long vers, int proto, int *sockp)
 {
 	int type = proto == IPPROTO_UDP ? SOCK_DGRAM : SOCK_STREAM;
@@ -1820,7 +1838,7 @@ static CLIENT *g2m_client_make(struct sockaddr_in *addr, unsigned long prog,
 	p->last_error.re_status = RPC_SUCCESS;
 
 	cl->cl_auth = authnone_create();
-	cl->cl_ops = (struct clnt_ops *)&g2m_clnt_ops;
+	cl->cl_ops = &g2m_clnt_ops;
 	cl->cl_private = (char *)p;
 	return cl;
 }
@@ -1829,8 +1847,7 @@ static CLIENT *g2m_rpc_client_create(const struct sockaddr_in *addr,
 				     unsigned long prog, unsigned long vers,
 				     int proto)
 {
-	return g2m_client_make((struct sockaddr_in *)addr, prog, vers, proto,
-			       NULL);
+	return g2m_client_make(addr, prog, vers, proto, NULL);
 }
 
 /* AUTH_NULL client creators over the caller's socket descriptor. */
@@ -2085,9 +2102,9 @@ G2M_EXPORT char *clnt_sperrno(enum clnt_stat stat)
 	for (i = 0; i < sizeof g2m_rpc_errlist / sizeof g2m_rpc_errlist[0];
 	     i++) {
 		if (g2m_rpc_errlist[i].status == stat)
-			return (char *)g2m_rpc_errlist[i].message;
+			return (char *)(uintptr_t)g2m_rpc_errlist[i].message;
 	}
-	return (char *)"RPC: (unknown error code)";
+	return (char *)(uintptr_t)"RPC: (unknown error code)";
 }
 
 G2M_EXPORT void clnt_perrno(enum clnt_stat num)
@@ -3328,7 +3345,7 @@ G2M_EXPORT int callrpc(const char *host, unsigned long prognum,
 	cl = clntudp_create(&server_addr, prognum, versnum, timeout, &sock);
 	if (cl == NULL)
 		return (int)rpc_createerr.cf_stat;
-	stat = g2m_clnt_call(cl, procnum, inproc, (void *)in,
+	stat = g2m_clnt_call(cl, procnum, inproc, (void *)(uintptr_t)in,
 			     outproc, out, tottimeout);
 	g2m_clnt_destroy(cl);
 	return (int)stat;
@@ -3416,6 +3433,10 @@ G2M_EXPORT enum clnt_stat clnt_broadcast(unsigned long prog,
 		goto done;
 	}
 	outlen = (int)(xdrs.x_private - xdrs.x_base);
+	if (outlen <= 0 || (size_t)outlen > sizeof outbuf) {
+		stat = RPC_CANTENCODEARGS;
+		goto done;
+	}
 
 	for (t.tv_sec = 4; t.tv_sec <= 14; t.tv_sec += 2) {
 		t.tv_usec = 0;

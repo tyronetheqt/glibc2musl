@@ -322,6 +322,12 @@ static void test_dynarray(void)
 	CHECK(((int *)h.array)[0] == 7);
 	CHECK(((int *)h.array)[1] == 8);
 
+	/* Shrinking must not clear anything: the cleared length would
+	   underflow and run far past the allocation. */
+	h.used = 20;
+	CHECK(resize_clear(&h, 4, NULL, sizeof(int)) == true);
+	CHECK(h.used == 4);
+
 	/* Overflow is rejected with ENOMEM. */
 	errno = 0;
 	CHECK(resize(&h, (size_t)-1, NULL, sizeof(int)) == false);

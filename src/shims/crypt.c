@@ -33,10 +33,10 @@
 /*
  * dlopen/dlsym are weak: musl always provides them, but a statically
  * linked program may not, and this shim must still load and fail cleanly
- * there.  The redeclaration only adds the weakness to the dlfcn.h one.
+ * there.  The weakness is applied to the <dlfcn.h> declarations directly.
  */
-extern void *dlopen(const char *, int) __attribute__((weak));
-extern void *dlsym(void *, const char *) __attribute__((weak));
+#pragma weak dlopen
+#pragma weak dlsym
 
 /* Opaque: the real struct crypt_data is defined by the caller's <crypt.h>. */
 struct crypt_data;
@@ -84,13 +84,38 @@ G2M_EXPORT void des_crypt(const char *, char *);
 G2M_EXPORT char *fcrypt(const char *, const char *);
 
 /*
+ * Non-interposable addresses of this DSO's own definitions.  A reference to
+ * an exported name can be preempted by another library (musl's libc also
+ * defines setkey and encrypt), but a hidden alias always denotes our
+ * definition, so the self-check below cannot mistake a real implementation
+ * for this shim.
+ */
+#define G2M_SELF_ALIAS(name)						\
+	extern __typeof__(name) g2m_self_##name				\
+		__attribute__((alias(#name), visibility("hidden")))
+G2M_SELF_ALIAS(crypt);
+G2M_SELF_ALIAS(crypt_r);
+G2M_SELF_ALIAS(crypt_rn);
+G2M_SELF_ALIAS(crypt_ra);
+G2M_SELF_ALIAS(crypt_gensalt);
+G2M_SELF_ALIAS(crypt_gensalt_rn);
+G2M_SELF_ALIAS(crypt_gensalt_ra);
+G2M_SELF_ALIAS(crypt_checksalt);
+G2M_SELF_ALIAS(crypt_preferred_method);
+G2M_SELF_ALIAS(encrypt);
+G2M_SELF_ALIAS(setkey);
+G2M_SELF_ALIAS(des_setkey);
+G2M_SELF_ALIAS(des_crypt);
+G2M_SELF_ALIAS(fcrypt);
+
+/*
  * musl's dlsym() can keep looking past the handle's own dependency chain
  * into the global scope.  If that finds this very shim, forwarding would
  * recurse forever, so reject a symbol that resolves back to us.
  */
 #define G2M_RESOLVE(member, name) do {					\
 	ops.member = (__typeof__(ops.member))dlsym(h, name);		\
-	if ((void *)ops.member == (void *)(member))			\
+	if ((void *)ops.member == (void *)g2m_self_##member)		\
 		ops.member = NULL;					\
 } while (0)
 
@@ -125,7 +150,12 @@ static void load_ops(void)
 
 static const struct g2m_crypt_ops *get_ops(void)
 {
+	int saved = errno;
+
+	/* The one-time dlopen/dlsym probing must not clobber the caller's
+	   errno: only the forwarded function may set it. */
 	pthread_once(&ops_once, load_ops);
+	errno = saved;
 	return &ops;
 }
 

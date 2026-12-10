@@ -755,13 +755,22 @@ G2M_EXPORT int sgetsgent_r(const char *string, struct g2m_sgrp *result,
 			return ERANGE;
 		}
 	} else {
-		line = (char *)string;
+		/* string points inside the writable buffer here.  */
+		line = buffer + (string - buffer);
 	}
 
 	buf_start = buffer;
 	if ((uintptr_t)line >= (uintptr_t)buffer
-	    && (uintptr_t)line < (uintptr_t)buf_end)
-		buf_start = strchr(line, '\0') + 1;
+	    && (uintptr_t)line < (uintptr_t)buf_end) {
+		char *nul = memchr(line, '\0', (size_t)(buf_end - line));
+
+		if (nul == NULL) {
+			errno = ERANGE;
+			*resultp = NULL;
+			return ERANGE;
+		}
+		buf_start = nul + 1;
+	}
 
 	nl = strpbrk(line, "\n");
 	if (nl != NULL)

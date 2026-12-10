@@ -19,3 +19,8 @@
   handling bugs found by static analysis. Bounded fnmatch and glob work on
   hostile input, and the caller-classification cache no longer collapses
   under many call sites.
+- Fixed memory-safety and concurrency defects found by static analysis,
+  sanitizers and fuzzing across the shim, loader and companion shims:
+  integer overflows, out-of-bounds accesses, leaks, use-after-free, data
+  races and fork deadlocks. Added allocation-failure, hostile-ELF and
+  big-application tests, and cut strict compiler warnings from 227 to 22.
