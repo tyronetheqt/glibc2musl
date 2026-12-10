@@ -6,6 +6,8 @@
  * glibc binaries built with _GNU_SOURCE call strerror_r expecting a pointer,
  * so a preloaded shim has to restore the glibc ABI.  The POSIX variant is
  * exported by glibc as __xpg_strerror_r.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 
@@ -238,6 +240,7 @@ struct g2m_object {
 	uintptr_t address;
 	uintptr_t base;
 	const ElfW(Phdr) *phdr;
+	ElfW(Half) phnum;
 	const char *name;
 	ElfW(Dyn) *dynamic;
 	int found;
@@ -254,10 +257,13 @@ static int g2m_find_object(struct dl_phdr_info *info, size_t size, void *data)
 		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
 		uintptr_t start;
 
+		if (ph->p_vaddr > UINTPTR_MAX - info->dlpi_addr)
+			continue;
 		if (ph->p_type == PT_DYNAMIC)
 			dynamic = (ElfW(Dyn) *)(info->dlpi_addr + ph->p_vaddr);
 		if (ph->p_type != PT_LOAD) continue;
 		start = info->dlpi_addr + ph->p_vaddr;
+		if (ph->p_memsz > UINTPTR_MAX - start) continue;
 		if (o->address >= start && o->address < start + ph->p_memsz)
 			in_object = 1;
 	}
@@ -265,6 +271,7 @@ static int g2m_find_object(struct dl_phdr_info *info, size_t size, void *data)
 
 	o->base = info->dlpi_addr;
 	o->phdr = info->dlpi_phdr;
+	o->phnum = info->dlpi_phnum;
 	o->name = info->dlpi_name ? info->dlpi_name : "";
 	o->dynamic = dynamic;
 	o->found = 1;
@@ -371,81 +378,236 @@ static uint32_t g2m_gnu_hash(const char *s)
 }
 
 /*
+ * The dynamic symbol tables of one object, bounded by its PT_LOAD
+ * segments.  Zeroed fields mean "not present"; malformed tables simply fail
+ * the bounds checks.
+ */
+struct g2m_dynsym {
+	const ElfW(Sym) *symtab;
+	const char *strtab;
+	size_t strsz;
+	uintptr_t symtab_end;
+	uintptr_t strtab_end;
+	uintptr_t gnu_addr;
+	uintptr_t gnu_end;
+	uintptr_t hash_addr;
+	uintptr_t hash_end;
+};
+
+static int g2m_dynsym_of(uintptr_t base, const ElfW(Phdr) *phdr,
+			ElfW(Half) phnum, struct g2m_dynsym *ds)
+{
+	const ElfW(Dyn) *dyn = NULL;
+	uintptr_t dyn_end = 0;
+	size_t i;
+
+	memset(ds, 0, sizeof *ds);
+	for (i = 0; i < phnum; i++) {
+		const ElfW(Phdr) *ph = &phdr[i];
+
+		if (ph->p_type != PT_DYNAMIC || ph->p_vaddr > UINTPTR_MAX - base)
+			continue;
+		dyn = (const ElfW(Dyn) *)(base + ph->p_vaddr);
+		if (ph->p_memsz > UINTPTR_MAX - (uintptr_t)dyn) {
+			dyn = NULL;
+			continue;
+		}
+		dyn_end = (uintptr_t)dyn + ph->p_memsz;
+		break;
+	}
+	if (!dyn)
+		return 0;
+	for (; dyn_end >= (uintptr_t)dyn
+		     && dyn_end - (uintptr_t)dyn >= sizeof *dyn
+		     && dyn->d_tag != DT_NULL; dyn++) {
+		switch (dyn->d_tag) {
+		case DT_SYMTAB:
+			if (dyn->d_un.d_ptr <= UINTPTR_MAX - base)
+				ds->symtab = (const ElfW(Sym) *)(base
+						+ dyn->d_un.d_ptr);
+			break;
+		case DT_STRTAB:
+			if (dyn->d_un.d_ptr <= UINTPTR_MAX - base)
+				ds->strtab = (const char *)(base
+						+ dyn->d_un.d_ptr);
+			break;
+		case DT_STRSZ:
+			ds->strsz = dyn->d_un.d_val;
+			break;
+		case DT_GNU_HASH:
+			if (dyn->d_un.d_ptr <= UINTPTR_MAX - base)
+				ds->gnu_addr = base + dyn->d_un.d_ptr;
+			break;
+		case DT_HASH:
+			if (dyn->d_un.d_ptr <= UINTPTR_MAX - base)
+				ds->hash_addr = base + dyn->d_un.d_ptr;
+			break;
+		}
+	}
+	if (!ds->symtab || !ds->strtab)
+		return 0;
+	for (i = 0; i < phnum; i++) {
+		const ElfW(Phdr) *ph = &phdr[i];
+		uintptr_t start, end;
+
+		if (ph->p_type != PT_LOAD) continue;
+		if (ph->p_vaddr > UINTPTR_MAX - base) continue;
+		start = base + ph->p_vaddr;
+		if (ph->p_memsz > UINTPTR_MAX - start) continue;
+		end = start + ph->p_memsz;
+		if ((uintptr_t)ds->symtab >= start && (uintptr_t)ds->symtab < end)
+			ds->symtab_end = end;
+		if ((uintptr_t)ds->strtab >= start && (uintptr_t)ds->strtab < end)
+			ds->strtab_end = end;
+		if (ds->gnu_addr >= start && ds->gnu_addr < end)
+			ds->gnu_end = end;
+		if (ds->hash_addr >= start && ds->hash_addr < end)
+			ds->hash_end = end;
+	}
+	if (!ds->symtab_end || !ds->strtab_end)
+		return 0;
+	if (ds->strsz > ds->strtab_end - (uintptr_t)ds->strtab)
+		ds->strsz = ds->strtab_end - (uintptr_t)ds->strtab;
+	return 1;
+}
+
+/* Validated layout of a DT_GNU_HASH table. */
+struct g2m_gnu {
+	const ElfW(Addr) *bloom;
+	const uint32_t *buckets;
+	const uint32_t *chain;
+	uint32_t nbuckets;
+	uint32_t symoffset;
+	uint32_t bloom_size;
+	uint32_t bloom_shift;
+};
+
+static int g2m_gnu_parse(uintptr_t gnu_addr, uintptr_t gnu_end,
+			struct g2m_gnu *g)
+{
+	const uint32_t *gnu = (const uint32_t *)gnu_addr;
+	uintptr_t p;
+
+	if (gnu_end < gnu_addr || gnu_end - gnu_addr < 4 * sizeof *gnu)
+		return 0;
+	g->nbuckets = gnu[0];
+	g->symoffset = gnu[1];
+	g->bloom_size = gnu[2];
+	g->bloom_shift = gnu[3];
+	/* The ABI requires a power-of-two bloom size; reject anything else
+	 * instead of masking incorrectly. */
+	if (!g->nbuckets || !g->bloom_size
+	    || (g->bloom_size & (g->bloom_size - 1)))
+		return 0;
+	p = gnu_addr + 4 * sizeof *gnu;
+	if (g->bloom_size > (gnu_end - p) / sizeof(ElfW(Addr)))
+		return 0;
+	g->bloom = (const ElfW(Addr) *)p;
+	p += g->bloom_size * sizeof(ElfW(Addr));
+	if (g->nbuckets > (gnu_end - p) / sizeof(uint32_t))
+		return 0;
+	g->buckets = (const uint32_t *)p;
+	p += g->nbuckets * sizeof(uint32_t);
+	g->chain = (const uint32_t *)p;
+	return 1;
+}
+
+/*
+ * Number of dynamic symbols, from the same sources musl's loader uses:
+ * DT_HASH's nchain, else the highest GNU-hash chain index, else the space up
+ * to the end of the containing segment.  Bounding by the symbol table's
+ * segment keeps every derived index inside mapped memory.
+ */
+static size_t g2m_dynsym_count(const struct g2m_dynsym *ds)
+{
+	size_t cap = (ds->symtab_end - (uintptr_t)ds->symtab) / sizeof(ElfW(Sym));
+
+	if (ds->hash_addr && ds->hash_end >= ds->hash_addr
+	    && ds->hash_end - ds->hash_addr >= 2 * sizeof(uint32_t)) {
+		uint32_t nchain = ((const uint32_t *)ds->hash_addr)[1];
+
+		return nchain < cap ? nchain : cap;
+	}
+	if (ds->gnu_addr && ds->gnu_end) {
+		struct g2m_gnu g;
+
+		if (g2m_gnu_parse(ds->gnu_addr, ds->gnu_end, &g)) {
+			const uintptr_t chain_end = (uintptr_t)g.chain
+				+ ((ds->gnu_end - (uintptr_t)g.chain)
+				   / sizeof *g.chain);
+			const uint32_t *ch;
+			uint32_t nsym = 0, b;
+
+			for (b = 0; b < g.nbuckets; b++)
+				if (g.buckets[b] > nsym)
+					nsym = g.buckets[b];
+			if (!nsym)
+				return 0;
+			if (nsym < g.symoffset)
+				return cap;
+			ch = g.chain + (nsym - g.symoffset);
+			if ((uintptr_t)ch >= chain_end)
+				return cap;
+			do {
+				nsym++;
+				if (*ch++ & 1)
+					break;
+			} while ((uintptr_t)ch < chain_end);
+			return nsym < cap ? nsym : cap;
+		}
+	}
+	return cap;
+}
+
+/*
  * Look NAME up in the GNU hash table and return the first symbol with the
  * given ST_VALUE.  The hash references only dynamic symbols from SYMOFFSET
  * on, so local entries such as STT_SECTION are never candidates; undefined
  * and absolute symbols are filtered like glibc does.  Every table access is
- * bounded by GNU_END (the end of the PT_LOAD holding the hash table) and by
- * SYMTAB_END, and malformed tables simply miss.
+ * bounded by the PT_LOAD holding the hash table and by the symbol table end,
+ * and malformed tables simply miss.
  */
 static const ElfW(Sym) *g2m_gnu_lookup(uint32_t h, const char *name,
 				       uintptr_t target,
-				       uintptr_t gnu_addr, uintptr_t gnu_end,
-				       const ElfW(Sym) *symtab,
-				       uintptr_t symtab_end,
-				       const char *strtab, size_t strsz)
+				       const struct g2m_dynsym *ds)
 {
-	const uint32_t *gnu = (const uint32_t *)gnu_addr;
-	const ElfW(Addr) *bloom;
-	const uint32_t *buckets, *chain;
-	uint32_t nbuckets, symoffset, bloom_size, bloom_shift, idx;
+	struct g2m_gnu g;
 	const size_t bits = 8 * sizeof(ElfW(Addr));
 	ElfW(Addr) word, mask;
-	uintptr_t p;
+	uint32_t idx;
 
-	if (gnu_end < gnu_addr || gnu_end - gnu_addr < 4 * sizeof *gnu)
+	if (!g2m_gnu_parse(ds->gnu_addr, ds->gnu_end, &g))
 		return NULL;
-	nbuckets = gnu[0];
-	symoffset = gnu[1];
-	bloom_size = gnu[2];
-	bloom_shift = gnu[3];
-	/* The ABI requires a power-of-two bloom size; reject anything else
-	 * instead of masking incorrectly. */
-	if (!nbuckets || !bloom_size || (bloom_size & (bloom_size - 1)))
-		return NULL;
-	p = gnu_addr + 4 * sizeof *gnu;
-	if (bloom_size > (gnu_end - p) / sizeof(ElfW(Addr)))
-		return NULL;
-	bloom = (const ElfW(Addr) *)p;
-	p += bloom_size * sizeof(ElfW(Addr));
-	if (nbuckets > (gnu_end - p) / sizeof(uint32_t))
-		return NULL;
-	buckets = (const uint32_t *)p;
-	p += nbuckets * sizeof(uint32_t);
-	chain = (const uint32_t *)p;
-
-	word = bloom[(h / bits) & (bloom_size - 1)];
+	word = g.bloom[(h / bits) & (g.bloom_size - 1)];
 	mask = (ElfW(Addr))1 << (h % bits);
-	mask |= (ElfW(Addr))1 << ((bloom_shift < 32 ? h >> bloom_shift : 0)
+	mask |= (ElfW(Addr))1 << ((g.bloom_shift < 32 ? h >> g.bloom_shift : 0)
 				 % bits);
 	if ((word & mask) != mask)
 		return NULL;
 
-	idx = buckets[h % nbuckets];
-	if (idx < symoffset)
+	idx = g.buckets[h % g.nbuckets];
+	if (idx < g.symoffset)
 		return NULL;
 	for (;;) {
-		const uint32_t *cp;
-		size_t coff = idx - symoffset;
+		size_t coff = idx - g.symoffset;
 		uint32_t ch;
 
-		if ((uintptr_t)chain > gnu_end
-		    || coff >= (gnu_end - (uintptr_t)chain) / sizeof *chain)
+		if ((uintptr_t)g.chain > ds->gnu_end
+		    || coff >= (ds->gnu_end - (uintptr_t)g.chain)
+			       / sizeof *g.chain)
 			return NULL;
-		cp = chain + coff;
-		ch = *cp;
+		ch = g.chain[coff];
 		if ((ch | 1) == (h | 1)
-		    && (uintptr_t)symtab <= symtab_end
-		    && idx < (symtab_end - (uintptr_t)symtab)
+		    && idx < (ds->symtab_end - (uintptr_t)ds->symtab)
 			     / sizeof(ElfW(Sym))) {
-			const ElfW(Sym) *s = &symtab[idx];
+			const ElfW(Sym) *s = &ds->symtab[idx];
 
 			if (s->st_value == target
 			    && s->st_shndx != SHN_ABS
 			    && !(s->st_shndx == SHN_UNDEF && s->st_value == 0)
 			    && (s->st_info & 0xf) != STT_TLS
-			    && g2m_string_eq(strtab, strsz, s->st_name,
-					     name))
+			    && g2m_string_eq(ds->strtab, ds->strsz,
+					     s->st_name, name))
 				return s;
 		}
 		if (ch & 1)
@@ -467,12 +629,8 @@ static const ElfW(Sym) *g2m_gnu_lookup(uint32_t h, const char *name,
 static int g2m_find_symbol(struct dl_phdr_info *info, size_t size, void *data)
 {
 	struct g2m_sym_ctx *ctx = data;
-	const ElfW(Sym) *symtab = NULL;
-	const char *strtab = NULL;
-	size_t strsz = 0;
+	struct g2m_dynsym ds;
 	uintptr_t base = info->dlpi_addr;
-	uintptr_t symtab_end = 0, strtab_end = 0;
-	uintptr_t gnu_addr = 0, gnu_end = 0;
 	uintptr_t target;
 	int in_object = 0;
 	size_t i, nsyms;
@@ -480,103 +638,296 @@ static int g2m_find_symbol(struct dl_phdr_info *info, size_t size, void *data)
 
 	for (i = 0; i < info->dlpi_phnum; i++) {
 		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-		uintptr_t start, end;
+		uintptr_t start;
 
 		if (ph->p_type != PT_LOAD) continue;
 		if (ph->p_vaddr > UINTPTR_MAX - base) continue;
 		start = base + ph->p_vaddr;
 		if (ph->p_memsz > UINTPTR_MAX - start) continue;
-		end = start + ph->p_memsz;
-		if (ctx->address >= start && ctx->address < end)
+		if (ctx->address >= start && ctx->address < start + ph->p_memsz)
 			in_object = 1;
 	}
 	if (!in_object) return 0;
-
-	{
-		const ElfW(Dyn) *dyn = NULL;
-		uintptr_t dyn_end = 0;
-
-		for (i = 0; i < info->dlpi_phnum; i++) {
-			const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-			if (ph->p_type != PT_DYNAMIC
-			    || ph->p_vaddr > UINTPTR_MAX - base)
-				continue;
-			dyn = (const ElfW(Dyn) *)(base + ph->p_vaddr);
-			if (ph->p_memsz > UINTPTR_MAX - (uintptr_t)dyn) {
-				dyn = NULL;
-				continue;
-			}
-			dyn_end = (uintptr_t)dyn + ph->p_memsz;
-			break;
-		}
-		if (!dyn) return 0;
-		for (; dyn_end >= (uintptr_t)dyn
-			     && dyn_end - (uintptr_t)dyn >= sizeof *dyn
-			     && dyn->d_tag != DT_NULL; dyn++) {
-			switch (dyn->d_tag) {
-			case DT_SYMTAB:
-				if (dyn->d_un.d_ptr <= UINTPTR_MAX - base)
-					symtab = (const ElfW(Sym) *)(base
-							+ dyn->d_un.d_ptr);
-				break;
-			case DT_STRTAB:
-				if (dyn->d_un.d_ptr <= UINTPTR_MAX - base)
-					strtab = (const char *)(base
-							+ dyn->d_un.d_ptr);
-				break;
-			case DT_STRSZ:
-				strsz = dyn->d_un.d_val;
-				break;
-			case DT_GNU_HASH:
-				if (dyn->d_un.d_ptr <= UINTPTR_MAX - base)
-					gnu_addr = base + dyn->d_un.d_ptr;
-				break;
-			}
-		}
-	}
-	if (!symtab || !strtab) return 0;
-
-	for (i = 0; i < info->dlpi_phnum; i++) {
-		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-		uintptr_t start, end;
-
-		if (ph->p_type != PT_LOAD) continue;
-		if (ph->p_vaddr > UINTPTR_MAX - base) continue;
-		start = base + ph->p_vaddr;
-		if (ph->p_memsz > UINTPTR_MAX - start) continue;
-		end = start + ph->p_memsz;
-		if ((uintptr_t)symtab >= start && (uintptr_t)symtab < end)
-			symtab_end = end;
-		if ((uintptr_t)strtab >= start && (uintptr_t)strtab < end)
-			strtab_end = end;
-		if (gnu_addr >= start && gnu_addr < end)
-			gnu_end = end;
-	}
-	if (!symtab_end || !strtab_end) return 0;
-	if (strsz > strtab_end - (uintptr_t)strtab)
-		strsz = strtab_end - (uintptr_t)strtab;
+	if (!g2m_dynsym_of(base, info->dlpi_phdr, info->dlpi_phnum, &ds))
+		return 0;
 
 	target = ctx->address - base;
-	if (gnu_addr && gnu_end) {
+	if (ds.gnu_addr && ds.gnu_end) {
 		const ElfW(Sym) *s = g2m_gnu_lookup(
-			g2m_gnu_hash(ctx->name), ctx->name, target,
-			gnu_addr, gnu_end, symtab, symtab_end, strtab, strsz);
+			g2m_gnu_hash(ctx->name), ctx->name, target, &ds);
 		if (s) {
 			ctx->result = s;
 			return 1;
 		}
 	}
-	nsyms = (symtab_end - (uintptr_t)symtab) / sizeof *symtab;
+	nsyms = g2m_dynsym_count(&ds);
 	for (i = 0; i < nsyms; i++) {
-		const ElfW(Sym) *s = &symtab[i];
+		const ElfW(Sym) *s = &ds.symtab[i];
 
 		if (s->st_value != target) continue;
-		if (!g2m_string_eq(strtab, strsz, s->st_name, ctx->name))
+		if (!g2m_string_eq(ds.strtab, ds.strsz, s->st_name, ctx->name))
 			continue;
 		ctx->result = s;
 		return 1;
 	}
 	return 0;
+}
+
+/* ---- dladdr ---------------------------------------------------------- */
+
+/*
+ * musl's dladdr() walks the whole dynamic symbol table on every call and
+ * keeps the best symbol with st_value <= address (the first one on ties)
+ * among symbols with a known type and a global/weak/unique binding.  That
+ * scan dominates dladdr on a large DSO.  An object's symbol table is
+ * immutable for the life of the process (musl never unmaps objects), so
+ * build a sorted index of distinct st_values once per object and binary
+ * search it afterwards.  The index is filled from the GNU hash chains when
+ * the object has them and from a linear scan otherwise.
+ */
+#define G2M_OK_TYPES (1u << STT_NOTYPE | 1u << STT_OBJECT | 1u << STT_FUNC \
+		      | 1u << STT_COMMON | 1u << STT_TLS)
+#define G2M_OK_BINDS (1u << STB_GLOBAL | 1u << STB_WEAK \
+		      | 1u << STB_GNU_UNIQUE)
+
+/* Exactly the symbols musl's dladdr() considers. */
+static int g2m_sym_candidate(const ElfW(Sym) *s)
+{
+	return s->st_value != 0
+		&& ((1u << (s->st_info & 0xf)) & G2M_OK_TYPES) != 0
+		&& ((1u << (s->st_info >> 4)) & G2M_OK_BINDS) != 0;
+}
+
+/* A distinct st_value and the lowest symtab index carrying it, which is the
+ * entry musl's scan selects. */
+struct g2m_addr_ent {
+	uintptr_t value;
+	uint32_t index;
+};
+
+struct g2m_addr_index {
+	struct g2m_addr_index *next;
+	const ElfW(Phdr) *key;
+	struct g2m_addr_ent *ents;
+	size_t count;
+};
+
+static _Atomic(struct g2m_addr_index *) g2m_addr_indexes;
+
+static int g2m_addr_ent_cmp(const void *a, const void *b)
+{
+	const struct g2m_addr_ent *x = a, *y = b;
+
+	if (x->value != y->value)
+		return x->value < y->value ? -1 : 1;
+	if (x->index != y->index)
+		return x->index < y->index ? -1 : 1;
+	return 0;
+}
+
+static size_t g2m_collect_syms(const struct g2m_dynsym *ds,
+			       struct g2m_addr_ent *ents, size_t cap)
+{
+	struct g2m_gnu g;
+	size_t n = 0, i, nsyms;
+	uint32_t b;
+
+	nsyms = g2m_dynsym_count(ds);
+	if (!nsyms)
+		return 0;
+	if (ds->gnu_addr && ds->gnu_end
+	    && g2m_gnu_parse(ds->gnu_addr, ds->gnu_end, &g)) {
+		/* Symbols below SYMOFFSET are local per the ABI, but a
+		 * malformed table could understate it; cover the prefix
+		 * linearly so the candidate set cannot shrink. */
+		for (i = 0; i < g.symoffset && i < nsyms; i++) {
+			if (!g2m_sym_candidate(&ds->symtab[i]))
+				continue;
+			if (n == cap)
+				return n;
+			ents[n].value = ds->symtab[i].st_value;
+			ents[n].index = i;
+			n++;
+		}
+		for (b = 0; b < g.nbuckets; b++) {
+			uint32_t idx = g.buckets[b];
+
+			if (idx < g.symoffset)
+				continue;
+			for (;;) {
+				size_t coff = idx - g.symoffset;
+				uint32_t ch;
+
+				if ((uintptr_t)g.chain > ds->gnu_end
+				    || coff >= (ds->gnu_end
+						- (uintptr_t)g.chain)
+					       / sizeof *g.chain)
+					break;
+				ch = g.chain[coff];
+				if (idx < nsyms
+				    && g2m_sym_candidate(&ds->symtab[idx])) {
+					if (n == cap)
+						return n;
+					ents[n].value = ds->symtab[idx].st_value;
+					ents[n].index = idx;
+					n++;
+				}
+				if (ch & 1)
+					break;
+				if (idx == UINT32_MAX)
+					break;
+				idx++;
+			}
+		}
+		return n;
+	}
+	for (i = 0; i < nsyms && n < cap; i++) {
+		if (!g2m_sym_candidate(&ds->symtab[i]))
+			continue;
+		ents[n].value = ds->symtab[i].st_value;
+		ents[n].index = i;
+		n++;
+	}
+	return n;
+}
+
+static struct g2m_addr_index *g2m_find_index(struct g2m_addr_index *head,
+					     const ElfW(Phdr) *key)
+{
+	for (; head; head = head->next)
+		if (head->key == key)
+			return head;
+	return NULL;
+}
+
+static struct g2m_addr_index *g2m_addr_index_for(const ElfW(Phdr) *key,
+						const struct g2m_dynsym *ds)
+{
+	struct g2m_addr_index *head, *e, *n, *found;
+	struct g2m_addr_ent *ents;
+	size_t cap, count, i, m;
+
+	head = atomic_load_explicit(&g2m_addr_indexes, memory_order_acquire);
+	found = g2m_find_index(head, key);
+	if (found)
+		return found;
+
+	cap = g2m_dynsym_count(ds);
+	if (!cap)
+		return NULL;
+	ents = malloc(cap * sizeof *ents);
+	if (!ents)
+		return NULL;
+	n = malloc(sizeof *n);
+	if (!n) {
+		free(ents);
+		return NULL;
+	}
+	count = g2m_collect_syms(ds, ents, cap);
+	qsort(ents, count, sizeof *ents, g2m_addr_ent_cmp);
+	/* Keep distinct values only: the first entry of each value has the
+	 * lowest index, exactly the one musl's scan keeps. */
+	m = 0;
+	for (i = 0; i < count; i++)
+		if (m == 0 || ents[i].value != ents[m - 1].value)
+			ents[m++] = ents[i];
+	n->key = key;
+	n->ents = ents;
+	n->count = m;
+
+	for (;;) {
+		n->next = head;
+		if (atomic_compare_exchange_weak_explicit(
+			    &g2m_addr_indexes, &head, n,
+			    memory_order_acq_rel, memory_order_acquire))
+			return n;
+		found = g2m_find_index(head, key);
+		if (found) {
+			/* Another thread published the same key; ours was
+			 * never visible and is still private. */
+			free(ents);
+			free(n);
+			return found;
+		}
+	}
+}
+
+/* The symbol musl's dladdr() would pick for TARGET, via the cached index. */
+static const ElfW(Sym) *g2m_addr_symbol(const ElfW(Phdr) *key,
+					const struct g2m_dynsym *ds,
+					uintptr_t target)
+{
+	struct g2m_addr_index *e = g2m_addr_index_for(key, ds);
+	const ElfW(Sym) *s;
+	size_t lo, hi;
+
+	if (!e || !e->count)
+		return NULL;
+	lo = 0;
+	hi = e->count;
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+
+		if (e->ents[mid].value <= target)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == 0)
+		return NULL;
+	s = &ds->symtab[e->ents[lo - 1].index];
+	/* musl rejects a match that reaches past st_size. */
+	if (target - e->ents[lo - 1].value > s->st_size - 1)
+		return NULL;
+	return s;
+}
+
+/* The mapping start musl reports as dli_fbase: p->map is the load bias plus
+ * the page-aligned lowest PT_LOAD address.  The shim targets x86-64, where
+ * the page size is 4096. */
+static uintptr_t g2m_map_offset(uintptr_t base, const ElfW(Phdr) *phdr,
+				ElfW(Half) phnum)
+{
+	uintptr_t min = UINTPTR_MAX;
+
+	for (ElfW(Half) i = 0; i < phnum; i++)
+		if (phdr[i].p_type == PT_LOAD && phdr[i].p_vaddr < min)
+			min = phdr[i].p_vaddr;
+	if (min == UINTPTR_MAX)
+		return base;
+	min &= ~(uintptr_t)4095;
+	if (min > UINTPTR_MAX - base)
+		return base;
+	return base + min;
+}
+
+G2M_EXPORT int dladdr(const void *addr, Dl_info *info)
+{
+	struct g2m_object o;
+	struct g2m_dynsym ds;
+	const ElfW(Sym) *s;
+
+	if (!info)
+		return 0;
+	memset(&o, 0, sizeof o);
+	o.address = (uintptr_t)addr;
+	dl_iterate_phdr(g2m_find_object, &o);
+	if (!o.found)
+		return 0;
+
+	info->dli_fname = o.name;
+	info->dli_fbase = (void *)g2m_map_offset(o.base, o.phdr, o.phnum);
+	info->dli_sname = NULL;
+	info->dli_saddr = NULL;
+
+	if (!g2m_dynsym_of(o.base, o.phdr, o.phnum, &ds))
+		return 1;
+	s = g2m_addr_symbol(o.phdr, &ds, (uintptr_t)addr - o.base);
+	if (s) {
+		info->dli_sname = ds.strtab + s->st_name;
+		info->dli_saddr = (void *)(o.base + s->st_value);
+	}
+	return 1;
 }
 
 G2M_EXPORT int dladdr1(const void *addr, Dl_info *info, void **extra, int flags)

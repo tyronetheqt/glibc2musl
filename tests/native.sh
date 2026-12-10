@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Fixture-free unit tests for the shim sources.
 #
 # Builds the *_selftest programs directly against src/lib objects, so these

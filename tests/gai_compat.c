@@ -11,6 +11,8 @@
  * sigqueue().  One deliberate difference remains: after a successful
  * gai_cancel() glibc leaves the request's __return at EAI_INPROGRESS,
  * while the shim reports EAI_CANCELED so that pollers can finish.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

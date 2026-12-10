@@ -25,6 +25,8 @@
  * netgroup.c and __rcmd_errstr in misc_internal2.c; the reserved-port
  * helper (glibc's rresvport) is private to this file because rcmd and
  * rexec are its only users here.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

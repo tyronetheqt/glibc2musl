@@ -14,6 +14,8 @@
  * The variants assume finite arguments.  The inputs below are ordinary
  * finite values, and the checks only require that the _finite entry
  * point returns exactly what the base function returns.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <math.h>

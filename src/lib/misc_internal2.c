@@ -18,6 +18,8 @@
  *   - __h_errno, __libc_dlerror_result, __call_tls_dtors, __shm_get_name,
  *     __merge_grp, __copy_grp: these need glibc loader, TLS or NSS state
  *     that musl does not expose.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

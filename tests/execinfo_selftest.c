@@ -4,6 +4,8 @@
  * Build with -rdynamic so dladdr() can resolve the test's symbols, and
  * with -lgcc_s to exercise the _Unwind_Backtrace path (build without it
  * to exercise the frame-pointer fallback).
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

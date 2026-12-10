@@ -20,6 +20,8 @@
  * leaves directly.  glibc 2.41 has known gaps (it
  * returns -1 for _SC_LEVEL1_ICACHE_ASSOC and for all _SC_LEVEL4_CACHE_*
  * names), which are tolerated when unmodified glibc answers.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

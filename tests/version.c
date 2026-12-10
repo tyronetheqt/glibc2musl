@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+
 /* glibc-linked checks for src/lib/version.c. */
 #define _GNU_SOURCE
 #include <dlfcn.h>

@@ -5,6 +5,8 @@
  * pointers) and without libgcc_s in DT_NEEDED: the shim has to load the
  * unwinder lazily.  The nested noinline functions make the expected
  * frames unambiguous.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

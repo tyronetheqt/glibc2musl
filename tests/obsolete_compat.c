@@ -15,6 +15,8 @@
  * is a shadow(5) line: glibc's sgetsgent parses gshadow lines into
  * struct sgrp, while the 9-field shadow form belongs to sgetspent.  Both
  * are checked below.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dirent.h>

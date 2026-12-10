@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """Summarize local symbol-analysis data as Markdown fragments."""
 from collections import Counter, defaultdict
 from pathlib import Path

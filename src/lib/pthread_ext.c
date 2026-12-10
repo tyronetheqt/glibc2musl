@@ -73,6 +73,8 @@
  *     pthread_getname_np/setname_np, pthread_getaffinity_np/setaffinity_np,
  *     pthread_tryjoin_np/timedjoin_np, pthread_getcpuclockid,
  *     pthread_mutex_consistent, pthread_mutexattr_getrobust/setrobust
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

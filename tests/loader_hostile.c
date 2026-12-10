@@ -13,6 +13,8 @@
  * program itself (which used to re-exec forever).
  *
  * Returns 77 when the loader stub is not built (tests/run.sh skips).
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <elf.h>

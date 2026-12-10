@@ -5,6 +5,8 @@
  * locale handle (musl has a single numeric locale), so the checks pin
  * down the conversion results, endptr and errno rather than locale
  * specific formatting.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

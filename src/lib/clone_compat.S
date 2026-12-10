@@ -13,6 +13,8 @@
  * without CLONE_VM).  As in glibc's clone.S, fn and arg are placed at the
  * top of that stack and the child calls fn(arg) before exiting with the
  * returned value.  The parent path returns the kernel's pid/-errno.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 	.text
 	.globl g2m_clone_raw

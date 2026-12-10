@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+
 /* argp -- glibc's hierarchical command line parser. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

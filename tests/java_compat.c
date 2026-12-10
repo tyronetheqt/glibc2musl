@@ -3,6 +3,8 @@
  * libgcc_s references __cpu_indicator_init and __cpu_model with a
  * non-default symbol version, which musl cannot resolve, so the shim
  * exports them unversioned.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <cpuid.h>

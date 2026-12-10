@@ -27,6 +27,8 @@
  *   canonicalisation beyond getnameinfo.  $HOME is honoured before the
  *   passwd entry so the behaviour is testable; a real rcmd daemon would use
  *   the passwd home directory only.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 
 #include "g2m.h"

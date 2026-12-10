@@ -6,6 +6,8 @@
  * them into builtins or into the plain function: the _chk symbols must really
  * be imported and resolved through the shim.  Overflow cases run in a forked
  * child because the expected result is an abort.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

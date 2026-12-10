@@ -1,7 +1,9 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-10)
 
+- Relicensed the project from GPL-3.0-or-later to LGPL-3.0-or-later; v0.1.0
+  remains GPL-3.0-or-later.
 - Added the experimental Type 2 AppImage path for `--shim`, plus `--native`,
   `--lib-path`, read-only `--bind` mounts and the `--check` preflight.
 - Added companion names for `libcrypt`, `libtirpc`, `libselinux`,

@@ -12,6 +12,8 @@
  * leading_zeros(0) is the width, bit_width(0) and bit_floor(0) are 0,
  * bit_ceil(0) is 1, and the first_* functions return 0 when no such bit
  * exists.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Tests for scripts/shim-gap-scan.
 #
 # Builds a small synthetic corpus containing one glibc-linked binary that

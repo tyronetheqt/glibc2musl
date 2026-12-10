@@ -5,6 +5,8 @@
  * then run with the shim preloaded.  Internal symbols that glibc does not
  * export are reached with dlsym(RTLD_DEFAULT), the same pattern as the
  * other glibc-linked shim tests.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

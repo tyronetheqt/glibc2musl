@@ -4,6 +4,8 @@
  * Expected values follow glibc 2.41 (vendored under vendor/glibc-src), so
  * this test also passes when run against the real glibc fixture without the
  * shim.  That keeps the shim compared with glibc behaviour, not itself.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <aliases.h>

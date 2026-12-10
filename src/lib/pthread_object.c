@@ -30,6 +30,8 @@
  *     (the shadow is only used by glibc callers, as the ABI rule requires);
  *   - the registry lock is not async-signal-safe, and shadows held across
  *     fork stay locked in the child like any other pthread mutex.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

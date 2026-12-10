@@ -3,6 +3,8 @@
  *
  * The netgroup database is redirected with G2M_NETGROUP_FILE so the test
  * never touches /etc/netgroup.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

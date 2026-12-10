@@ -4,6 +4,8 @@
  *
  * musl does not provide any of these glibc entry points, so they are
  * implemented here from the RFC 3542 (and obsolete RFC 2292) contracts.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

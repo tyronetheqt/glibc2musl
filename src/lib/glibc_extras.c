@@ -7,6 +7,8 @@
  * internal names __mbrlen and __strftime_l directly.  arc4random is not in
  * musl 1.2.6 at all, so it is implemented here on top of getrandom(2) with a
  * /dev/urandom fallback for kernels without the syscall.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

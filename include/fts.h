@@ -54,7 +54,7 @@
  * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
  * SUCH DAMAGE.
  *
- * glibc2musl as a whole is distributed under GPL-3.0-or-later.  See
+ * glibc2musl as a whole is distributed under LGPL-3.0-or-later.  See
  * THIRD_PARTY_NOTICES.md in the source root.
  * SPDX-License-Identifier: LGPL-2.1-or-later AND BSD-3-Clause
  */

@@ -44,6 +44,8 @@
  * for pthread_cleanup_push_defer_np/pop_restore_np.  The bridge allocates
  * one node per registration, so unlike glibc's few stores it is not
  * async-signal-safe, and the buffer layout it relies on is x86-64 glibc's.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

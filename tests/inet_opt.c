@@ -4,6 +4,8 @@
  *
  * Built against the real glibc headers and linked with glibc, then run with
  * the shim preloaded so the shim's implementations are exercised.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Architecture guard tests.
 #
 # Pins the supported target (x86-64 Linux, musl, LP64) and probes what

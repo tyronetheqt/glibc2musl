@@ -15,6 +15,8 @@
  * Test hook: G2M_WTMP_FILE overrides the wtmp path used by logwtmp,
  * login and logout.  It exists only so the glibc-linked test can run an
  * unprivileged fixture; the default is /var/log/wtmp.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

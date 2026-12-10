@@ -1,6 +1,8 @@
 /*
  * glibc loader / dlfcn internals that cannot be expressed through musl's
  * public dl API.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

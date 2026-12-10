@@ -7,6 +7,8 @@
  * pthread_mutex_* call here is a glibc caller and uses the shadow mutexes.
  * The decisive case is the static PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP:
  * musl would read it as a normal mutex and self-deadlock on the second lock.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

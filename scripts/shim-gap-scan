@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # shim-gap-scan - mine missing shim symbols and libraries from a corpus.
 #
 # Every x86-64 ELF file under CORPUS is handed to the glibc2musl loader in

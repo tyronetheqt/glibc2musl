@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # glibc2musl
 #
 # Builds:
@@ -258,7 +259,7 @@ install: all
 	install -m0644 -t "$(DESTDIR)$(PREFIX)/share/man/man1" \
 		docs/glibc2musl-run.1 docs/glibc2musl-setup.1
 	install -m0644 -t "$(DESTDIR)$(DOCDIR)" \
-		README.md LICENSE
+		README.md LICENSE COPYING COPYING.LESSER
 	@if [ -n '$(THIRD_PARTY_NOTICES)' ]; then \
 		for f in $(THIRD_PARTY_NOTICES); do \
 			install -m0644 "$$f" "$(DESTDIR)$(DOCDIR)/"; \

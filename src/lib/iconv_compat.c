@@ -35,6 +35,8 @@
  *     process, so the three getters return NULL.
  *   - There is no transliteration database, so __gconv_transliterate()
  *     reports illegal input without touching the buffers.
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #include "g2m.h"
 

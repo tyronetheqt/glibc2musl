@@ -5,6 +5,8 @@
  * repeated here.  The layout-sensitive structures match glibc 2.41 on
  * x86-64; the test is built and run against the glibc fixture like the
  * other shim tests.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

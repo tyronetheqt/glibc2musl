@@ -12,6 +12,8 @@
  * Condition waits also route the mutex through its backing object (see
  * pthread_object.c): musl's cond wait unlocks the mutex it is handed, and a
  * shadowed glibc-layout mutex is only live in the shadow.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

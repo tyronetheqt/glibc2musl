@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Release verification from a clean copy of the working tree.
 #
 # The script copies this checkout (including uncommitted changes) into a
@@ -209,7 +210,9 @@ if (cd "$tree" && "$MAKE" install DESTDIR="$stage" PREFIX=/usr) \
 		"$stage/usr/lib/glibc2musl/libresolv.so.2" \
 		"$stage/usr/lib/glibc2musl/libmvec.so.1" \
 		"$stage/usr/share/doc/glibc2musl-$version/README.md" \
-		"$stage/usr/share/doc/glibc2musl-$version/LICENSE"; do
+		"$stage/usr/share/doc/glibc2musl-$version/LICENSE" \
+		"$stage/usr/share/doc/glibc2musl-$version/COPYING" \
+		"$stage/usr/share/doc/glibc2musl-$version/COPYING.LESSER"; do
 		[ -f "$f" ] || { fail "missing staged file: $f"; installed_ok=false; }
 	done
 	for f in \

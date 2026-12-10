@@ -4,6 +4,8 @@
  * These are ABI wrappers around the normal function plus a compile-time
  * object size argument.  We perform the checks we can and otherwise fall
  * back to the plain function.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

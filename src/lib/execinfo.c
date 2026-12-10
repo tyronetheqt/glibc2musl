@@ -12,6 +12,8 @@
  *     module(symbol+0xoffset) [0xaddress]
  *
  * musl has no <execinfo.h>, so the prototypes are declared here.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

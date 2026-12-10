@@ -27,6 +27,8 @@
  * by an atomic release store and read after an acquire load, and the
  * one-time probes run under atomic_flag spin locks.  Cache-name queries
  * never change errno; unavailable values return -1 like glibc.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

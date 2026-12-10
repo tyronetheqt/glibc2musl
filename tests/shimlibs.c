@@ -5,6 +5,8 @@
  * The libraries are loaded with dlopen() so the same test works both as a
  * glibc-linked shim test (through the loader's library path) and as a native
  * musl test (check-shimlibs, with the build directory on the library path).
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

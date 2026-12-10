@@ -29,6 +29,8 @@
  * so it can never hand musl a handle that another part of the process
  * still owns.  Errors from musl are propagated; no wrapper is returned
  * when the real call failed.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

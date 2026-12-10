@@ -22,6 +22,8 @@
  * musl's <signal.h> describes the same prefix (it stops after
  * __fpregs_mem), so a context filled in here is understood by both libcs.
  * The numbers must be kept in sync with the asserts in ucontext.c.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 
 #define UC_MCONTEXT	40

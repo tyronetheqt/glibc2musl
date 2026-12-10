@@ -21,6 +21,8 @@
  * initialised from sbrk(0) at load time and refreshed by __sbrk below.
  * Direct sbrk/brk calls made elsewhere will not update it, so it must not be
  * used as authoritative state.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

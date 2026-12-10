@@ -5,6 +5,8 @@
  * allocation after N successful ones.  Each target API runs in a forked
  * child with the counter armed, for N = 0..40, and must exit cleanly (never
  * on a signal) without leaking or double freeing what it owns.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <argp.h>

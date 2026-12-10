@@ -46,6 +46,8 @@
  * sigev_notify_attributes is ignored: the gaicb ABI is glibc's, but the
  * shim's pthread objects are musl's, so only the shim's own detached
  * default is known to be valid.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

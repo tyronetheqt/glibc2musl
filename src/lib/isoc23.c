@@ -6,6 +6,8 @@
  * and base 2, then delegate everything else to the classic functions.
  * Parsing the prefix ourselves keeps glibc's endptr, sign, overflow and
  * errno behavior instead of inheriting musl's.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

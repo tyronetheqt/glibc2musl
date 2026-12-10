@@ -25,7 +25,7 @@
  * License along with the GNU C Library; if not, see
  * <https://www.gnu.org/licenses/>.
  *
- * glibc2musl as a whole is distributed under GPL-3.0-or-later; the
+ * glibc2musl as a whole is distributed under LGPL-3.0-or-later; the
  * material adapted from the GNU C Library remains available under
  * LGPL-2.1-or-later.  See THIRD_PARTY_NOTICES.md in the source root.
  * SPDX-License-Identifier: LGPL-2.1-or-later

@@ -5,6 +5,8 @@
  * 127.0.0.1:37 and must either reach a local time server or fail
  * promptly; the elapsed time is checked so a stuck connect/poll is a
  * test failure rather than a hang.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

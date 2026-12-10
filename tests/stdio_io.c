@@ -8,6 +8,8 @@
  *
  * Expectation values are glibc-compatible; the same binary can be run
  * against the real glibc loader as a reference.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

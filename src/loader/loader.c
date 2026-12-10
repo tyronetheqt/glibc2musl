@@ -8,12 +8,13 @@
  * Copyright (c) 2026 glibc2musl contributors
  * Notice added 2026-12-06.
  *
- * SPDX-License-Identifier: GPL-3.0-or-later OR MIT
+ * SPDX-License-Identifier: LGPL-3.0-or-later OR MIT
  *
- * glibc2musl is distributed under the GNU General Public License, version 3
- * or later (GPL-3.0-or-later).  This file is also made available under the
- * MIT License reproduced below.  Both grants apply; the MIT permission is
- * not removed or restricted.  See THIRD_PARTY_NOTICES.md in the source root.
+ * glibc2musl is distributed under the GNU Lesser General Public License,
+ * version 3 or later (LGPL-3.0-or-later).  This file is also made available
+ * under the MIT License reproduced below.  Both grants apply; the MIT
+ * permission is not removed or restricted.  See THIRD_PARTY_NOTICES.md in
+ * the source root.
  *
  * MIT License
  *

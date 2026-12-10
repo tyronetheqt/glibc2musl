@@ -26,6 +26,8 @@
  * caller-owned; translate must be NULL.  Match register arrays allocated by
  * re_search/re_match in the REGS_UNALLOCATED case are caller-owned, matching
  * glibc's documented re_registers rules.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

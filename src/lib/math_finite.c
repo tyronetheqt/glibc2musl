@@ -30,6 +30,8 @@
  *     double, matching src/lib/float128_math.c: at most long double
  *     accuracy (64-bit significand), not correctly rounded binary128.
  *     The binary128 Bessel functions use the double routines.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

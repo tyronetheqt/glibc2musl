@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Staged install test: install into a temporary DESTDIR and verify the
 # payload, including a launcher probe from the staged tree.
 set -eu
@@ -51,7 +52,9 @@ for f in \
 	"$stage/usr/lib/glibc2musl/libtirpc.so.3" \
 	"$stage/usr/lib/glibc2musl/libmvec.so.1" \
 	"$stage/usr/share/doc/glibc2musl-$VERSION/README.md" \
-	"$stage/usr/share/doc/glibc2musl-$VERSION/LICENSE"
+	"$stage/usr/share/doc/glibc2musl-$VERSION/LICENSE" \
+	"$stage/usr/share/doc/glibc2musl-$VERSION/COPYING" \
+	"$stage/usr/share/doc/glibc2musl-$VERSION/COPYING.LESSER"
 do
 	[ -f "$f" ] || fail "missing staged file: $f"
 done

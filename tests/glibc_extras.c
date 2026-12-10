@@ -2,6 +2,8 @@
  * glibc-linked smoke test for the shim's __mbrlen, __strftime_l and
  * arc4random entry points.  Built against the glibc sysroot by tests/run.sh
  * and executed through the musl loader with libglibc2musl preloaded.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

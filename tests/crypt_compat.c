@@ -19,7 +19,7 @@
  *
  * Copyright (c) 2026 glibc2musl contributors
  *
- * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

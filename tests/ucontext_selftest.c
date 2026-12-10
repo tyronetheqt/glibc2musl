@@ -4,6 +4,8 @@
  * Exercises getcontext/setcontext round trips, nested
  * makecontext/swapcontext chains, stack arguments (7 and 8 parameters),
  * signal-mask switching and the uc_link == NULL exit path.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <signal.h>

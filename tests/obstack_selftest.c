@@ -3,6 +3,8 @@
  *
  * Compile normally to exercise the header's macro fast paths, or with
  * -DG2M_OBSTACK_NO_MACROS to exercise the exported function interface.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include <stdio.h>
 #include <stdlib.h>

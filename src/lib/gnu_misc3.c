@@ -11,6 +11,8 @@
  *   - gmon/profiling entry points: owned by src/lib/gmon.c.
  *
  * Honest limitations are documented at each affected function.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

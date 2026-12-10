@@ -6,6 +6,8 @@
  * link-time references (this also avoids copy relocations in the test).
  * Functions that modern headers no longer declare are fetched the same
  * way.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <aio.h>

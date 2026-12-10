@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Build a test program against a real glibc sysroot, without linking the shim.
 # Usage: build-glibc-test.sh SOURCE OUTPUT [extra linker flags...]
 #

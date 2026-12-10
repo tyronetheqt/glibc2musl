@@ -11,6 +11,8 @@
  * All tests are deliberately safe: no new namespaces, no privilege
  * changes, and CLONE_VM children run only under CLONE_VFORK (the parent is
  * suspended until the child exits, as with vfork).
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

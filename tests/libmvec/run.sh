@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Glibc-linked libmvec consumption and numeric parity test.
 #
 # Builds tests/libmvec/consumer.c against the glibc development sysroot and

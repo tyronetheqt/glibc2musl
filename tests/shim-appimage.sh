@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Opt-in shim AppImage tests (not wired into make check).
 #
 # Builds a glibc-linked AppRun and a native-musl AppRun, packs them with

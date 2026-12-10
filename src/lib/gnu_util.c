@@ -5,6 +5,8 @@
  * GNU C Library source was copied.  The errno name table mirrors glibc's
  * canonical x86-64 choices (EAGAIN, EDEADLK, EOPNOTSUPP) rather than the
  * equivalent aliases.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 #include "caller_class.h"

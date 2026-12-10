@@ -9,6 +9,8 @@
  * GETPORT exchange, then performs a PMAPPROC_DUMP call whose pmap list is
  * decoded by the shim's xdr_pmaplist.  getrpcbynumber is tested against a real
  * rpc(5) fixture file through G2M_RPC_FILE.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

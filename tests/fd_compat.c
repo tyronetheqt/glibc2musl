@@ -7,6 +7,8 @@
  * through the musl loader stub with the shim preloaded.  Where musl also
  * provides the plain spelling (preadv2/pwritev2) the result is cross-checked
  * against it.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

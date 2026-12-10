@@ -22,6 +22,8 @@
  * The shim computes in x86 80-bit long double (64-bit significand), so
  * comparisons use a relative tolerance of 2^-60 instead of binary128's
  * 2^-112.  jnf128/ynf128 are backed by double and use 2^-50.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <complex.h>

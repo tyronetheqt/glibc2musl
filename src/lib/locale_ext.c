@@ -38,6 +38,8 @@
  * the closing character (or to the end of the sequence when it is not
  * there).  The payload is read with strtoul(base 0), so "0x" prefixes
  * work, and errno is left unchanged, as in glibc.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

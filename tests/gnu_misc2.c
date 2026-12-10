@@ -4,6 +4,8 @@
  * Expected values were obtained by running the same checks against a real
  * glibc 2.41 (the shim test fixture) and are hard-coded here so the shim is
  * compared with glibc behavior, not with itself.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

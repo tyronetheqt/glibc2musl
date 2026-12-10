@@ -23,6 +23,8 @@
  * __sched_cpualloc/__sched_cpufree back glibc's CPU_ALLOC/CPU_FREE.
  * CPU_ALLOC_SIZE rounds the CPU count up to a __cpu_mask word; the
  * addition is checked so a huge count cannot wrap into a short buffer.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

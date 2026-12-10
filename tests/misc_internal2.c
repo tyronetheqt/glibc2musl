@@ -5,6 +5,8 @@
  * preloaded, stored in volatile function pointers, and compared with the
  * public function on representative inputs.  Data objects are checked for
  * their documented type/size and sane initial values.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

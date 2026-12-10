@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Big-application workflows for shim mode.
 #
 # Runs full Debian-built applications through the musl shim inside a

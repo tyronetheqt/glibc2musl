@@ -5,6 +5,8 @@
  * prototypes are declared here (matching nss/nss.h).  The test is built and
  * run against the glibc fixture like the other shim tests; under the shim
  * the same names come from libglibc2musl.so.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

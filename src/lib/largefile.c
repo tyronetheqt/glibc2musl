@@ -9,6 +9,8 @@
  * regular types, so the aliases are direct casts.  On 32-bit systems the
  * struct layouts differ; those entry points are provided but return
  * ENOSYS until per-architecture converters exist.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

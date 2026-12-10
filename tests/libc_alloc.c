@@ -5,6 +5,8 @@
  * glibc sysroot used for linking, so every one is resolved with
  * dlsym(RTLD_DEFAULT) while the shim is preloaded.  The structures they
  * operate on are reproduced here with the same layout.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

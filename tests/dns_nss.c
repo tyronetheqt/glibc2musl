@@ -8,6 +8,8 @@
  *
  * No test performs a DNS query: "localhost" comes from /etc/hosts and
  * "nonexistent.invalid" is a reserved, never-resolvable name.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

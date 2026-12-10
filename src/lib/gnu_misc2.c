@@ -5,6 +5,8 @@
  * All code here is a fresh implementation written from the documented
  * public interfaces and the observable glibc ABI; no GNU C Library source
  * was copied.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

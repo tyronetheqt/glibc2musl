@@ -8,6 +8,8 @@
  * The stdio_ext helpers (__fsetlocking, __freadahead, __freadptr,
  * __freadptrinc, __fseterr) are not interposed: musl implements them, and
  * shadowing them with stubs would break programs that rely on them.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

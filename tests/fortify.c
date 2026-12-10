@@ -13,6 +13,8 @@
  * Wide-character _chk functions follow glibc's ABI: the object-size
  * argument is in wchar_t elements, not bytes (glibc's <wchar.h> divides
  * __bos by sizeof (wchar_t) before calling them).
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

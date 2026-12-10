@@ -7,6 +7,8 @@
  * libc.so.6 in DT_NEEDED and must classify as glibc, while the shim is
  * musl-linked and must classify as musl.  The primitive is reached
  * through dlsym because the test links against glibc, not the shim.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

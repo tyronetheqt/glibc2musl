@@ -4,6 +4,8 @@
  *
  * The vectors are NUL-separated strings with a trailing NUL; every length
  * counts the terminators too.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <argz.h>

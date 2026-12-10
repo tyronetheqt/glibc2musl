@@ -9,6 +9,8 @@
  * resolved with dlsym(RTLD_DEFAULT).  The __gconv_* functions do exist in
  * glibc's libc.so.6 (GLIBC_PRIVATE); referencing them directly is fine
  * because musl's loader matches versioned references by name.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

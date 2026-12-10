@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+
 /* GNU regex API through the public re_* interface: compile, match, search,
    registers and fastmap.  Expected values follow glibc semantics.  */
 

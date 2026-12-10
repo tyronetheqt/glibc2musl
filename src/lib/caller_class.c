@@ -28,6 +28,8 @@
  *     (the path comparison includes the kernel's " (deleted)" suffix);
  *   - cached answers are per call site.  If a DSO is unloaded and another
  *     is loaded at the same address, call g2m_caller_class_reset().
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 #include "caller_class.h"

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Whole-userland session test: boot a Debian-ish rootfs in bwrap with the
 # fresh loader stub and shim, then run systemd-journald, a glibc bash ticker
 # and ordinary clients in one session.

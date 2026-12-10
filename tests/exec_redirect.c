@@ -17,6 +17,8 @@
  * to a test and is outside this file's ownership.  Instead the child
  * dlopens a DSO from the redirected program's directory through
  * LD_LIBRARY_PATH, and that DSO's own $ORIGIN RUNPATH is exercised.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

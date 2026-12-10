@@ -1,7 +1,14 @@
 # Third-party notices
 
-glibc2musl as a whole is distributed under the GNU General Public License,
-version 3 or later. See [LICENSE](LICENSE). Keep the original grants and
+Project code in glibc2musl is distributed under the GNU Lesser General
+Public License, version 3 or later (LGPL-3.0-or-later). See
+[LICENSE](LICENSE), with the LGPL-3.0 terms in
+[COPYING.LESSER](COPYING.LESSER) and the GNU GPL version 3 terms they build
+on in [COPYING](COPYING).
+
+Material adapted from glibc keeps its original GNU Lesser General Public
+License version 2.1 or later (LGPL-2.1-or-later) grant, and other third-party
+code keeps the grants and notices listed below. Keep the original grants and
 notices for material from other projects. This list comes from the source
 headers and the upstream files they name.
 
@@ -17,7 +24,8 @@ headers and the upstream files they name.
 | `src/lib/resolv.c` | Adapted glibc DNS name helpers. See the ISC notice in the source. Glibc's `res-name-checking.c`, `dn_*` helpers and query comparison files also carry LGPL and Regents' notices. |
 | `src/lib/iconv_compat.c` | Reproduces declarations from glibc 2.41 `iconv/gconv.h`, which carries an LGPL-2.1-or-later notice, copyright (C) 1997-2025 Free Software Foundation, Inc. |
 | `src/lib/xdr_ext.c` | Derived from glibc Sun RPC. LGPL-2.1-or-later and the Oracle BSD notice below. |
-| `src/loader/loader.c` | Project code with a dual GPL-3.0-or-later or MIT grant. |
+| `src/loader/loader.c` | Project code with a dual LGPL-3.0-or-later or MIT grant. |
+| `src/lib/locale_compat.c` | Project code under LGPL-3.0-or-later, plus 384-entry ctype tables copied from musl's `__ctype_b_loc`, `__ctype_tolower_loc` and `__ctype_toupper_loc`. Those tables are musl code under the MIT grant below, not glibc-derived. |
 
 ## Regents' BSD notice
 
@@ -115,7 +123,7 @@ met:
 
 ## MIT notice (loader)
 
-`src/loader/loader.c` is available under GPL-3.0-or-later or MIT:
+`src/loader/loader.c` is available under LGPL-3.0-or-later or MIT:
 
 ```text
 MIT License
@@ -139,6 +147,37 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## MIT notice (musl ctype tables)
+
+`src/lib/locale_compat.c` copies the 384-entry, +128-biased ctype tables
+from musl's `__ctype_b_loc`, `__ctype_tolower_loc` and `__ctype_toupper_loc`
+implementations. musl is licensed under the following MIT terms, reproduced
+from musl 1.2.6 `COPYRIGHT`. This notice covers that musl-derived table data
+only; it is separate from the glibc-derived material listed above.
+
+```text
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ## Build and runtime dependencies

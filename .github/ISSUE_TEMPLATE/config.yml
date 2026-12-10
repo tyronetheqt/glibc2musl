@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Discussions
+    url: https://github.com/tyronetheqt/glibc2musl/discussions
+    about: Ask questions, share usage notes or discuss ideas.
+  - name: Security policy
+    url: https://github.com/tyronetheqt/glibc2musl/blob/main/SECURITY.md
+    about: Report security issues privately, not in a public issue.

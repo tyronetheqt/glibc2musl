@@ -8,6 +8,8 @@
  * musl's mallocng exposes neither tunables nor statistics.  Everything here
  * that looks like allocator introspection is therefore either a no-op or
  * reports zeros.  Nothing in this file replaces or wraps the allocator.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

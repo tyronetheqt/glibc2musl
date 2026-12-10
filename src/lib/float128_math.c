@@ -52,6 +52,8 @@
  * Rounding honors the current floating-point rounding mode where the
  * conversions and musl routines do; floating-point exceptions are those
  * raised by the long double operations and conversions.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

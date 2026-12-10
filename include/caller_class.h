@@ -12,6 +12,8 @@
  * origin.  Static binaries have no DT_NEEDED, and a glibc binary that does
  * not link libc.so.6 (or a call that originates inside libc.so.6 itself)
  * cannot be distinguished this way.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #ifndef G2M_CALLER_CLASS_H
 #define G2M_CALLER_CLASS_H

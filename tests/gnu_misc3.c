@@ -3,6 +3,8 @@
  *
  * Expected values were taken from the documented interfaces and, where the
  * behaviour is observable, from the glibc 2.41 test fixture.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

@@ -11,6 +11,11 @@ host musl version, where the binary came from and any extra library paths; a
 small test that fails the same way helps. See [SECURITY.md](SECURITY.md) for
 private vulnerability reports.
 
+## Governance
+
+The project is maintainer-led. See [GOVERNANCE.md](GOVERNANCE.md) for how
+decisions, reviews, releases and maintainer roles work.
+
 ## Build and test
 
 Build on x86-64 Linux with a musl-targeting compiler and GNU Make. On the
@@ -55,7 +60,9 @@ Follow the surrounding C and POSIX `sh` style and the
 user-visible changes, and keep build output, downloaded fixtures and local
 machine paths out of patches.
 
-Contributions can be distributed under GPL-3.0-or-later. If you adapt code,
-preserve the license headers and record the source and required notices in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Keep the loader's dual
-GPL/MIT grant.
+Contributions are accepted under LGPL-3.0-or-later. Sign off every commit
+with `git commit -s` (Developer Certificate of Origin); the sign-off certifies
+that you wrote the change or have the right to submit it under the project
+license. If you adapt code, preserve the license headers and record the source
+and required notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Keep
+the loader's dual LGPL/MIT grant.

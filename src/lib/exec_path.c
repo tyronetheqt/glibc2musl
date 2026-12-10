@@ -48,6 +48,8 @@
  * than in the program or a glibc library) is classified as musl, because
  * libc.so.6 does not list itself in DT_NEEDED.  Such internal calls use
  * hidden symbols and normally do not reach this interposer.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

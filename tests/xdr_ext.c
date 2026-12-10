@@ -8,6 +8,8 @@
  * the functions are resolved from the preloaded shim with dlsym.  Every
  * primitive is exercised as an encode/decode round trip; wire bytes and
  * failure paths are checked explicitly.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

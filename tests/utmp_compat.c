@@ -4,6 +4,8 @@
  * The records live in temporary files so the test needs no write access to
  * /var/run/utmp or /var/log/wtmp.  logwtmp is pointed at a temporary wtmp
  * file through the module's G2M_WTMP_FILE test hook.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

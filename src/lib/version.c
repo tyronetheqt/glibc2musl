@@ -1,5 +1,7 @@
 /*
  * glibc version reporting.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include <stdlib.h>
 #include <string.h>

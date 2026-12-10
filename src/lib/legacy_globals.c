@@ -15,6 +15,8 @@
  * sys_errlist covers errno values 0..G2M_ERRLIST_MAX-1 (135 entries,
  * matching glibc 2.41's sys_nerr).  Entries musl has no message for use
  * musl's own fallback text.  sys_siglist/sys_sigabbrev cover 0..64.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

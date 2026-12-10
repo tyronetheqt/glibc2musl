@@ -50,6 +50,8 @@
  * G2M_RPCBIND_PORT overrides the rpcbind port.  They exist only so the
  * glibc-linked tests can run an unprivileged fixture; the defaults are
  * /etc/rpc and 111.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

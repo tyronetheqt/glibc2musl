@@ -8,6 +8,8 @@
  * through the musl loader stub with the shim preloaded.  The mount tests
  * only ever open a mount or pass invalid sizes/flags: nothing is mounted,
  * moved or changed, with or without privileges.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

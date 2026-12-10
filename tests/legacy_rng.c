@@ -12,6 +12,8 @@
  * refuses registration with ENOSYS (see printf_ext.c), so a registered
  * specifier could never reach musl's snprintf.  The registration attempt is
  * still made below so the test starts working if dispatch is ever added.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <errno.h>

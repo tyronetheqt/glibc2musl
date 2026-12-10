@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Validate a build directory before the Makefile writes to or cleans it.
 # Usage: validate-build-dir.sh SOURCE_ROOT BUILD_DIR
 #

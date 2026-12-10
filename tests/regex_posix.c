@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+
 /* POSIX regular expressions through the public regcomp/regexec/regerror/
    regfree interface.  GNU re_* entry points are deliberately not used.
    Expected values were taken from glibc 2.41 (the test fixture).  */

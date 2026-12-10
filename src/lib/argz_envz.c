@@ -2,6 +2,8 @@
  * Internal argz aliases musl does not provide.  glibc exports the
  * __argz_* spellings declared by <argz.h> (the public API lives in
  * gnu_util.c), and some applications reference them directly.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 #include <stddef.h>

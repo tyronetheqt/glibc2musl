@@ -9,6 +9,8 @@
  * timeout) and reports progress on stderr.  A deadlock therefore shows up as
  * a failed assertion naming the last step, not as a test process that hangs
  * forever in a full-suite run.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

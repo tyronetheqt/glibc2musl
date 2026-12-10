@@ -6,6 +6,8 @@
  *
  * The binary is built against glibc headers (so glob_t is glibc's layout)
  * and run through the shim, which interposes both glob() and globfree().
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dirent.h>

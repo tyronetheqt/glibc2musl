@@ -26,6 +26,8 @@
  * relative to the full string, as glibc does.  A range containing (or
  * extending past) a NUL byte is rejected explicitly with REG_BADPAT because
  * musl's engine is NUL-terminated and cannot represent it faithfully.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

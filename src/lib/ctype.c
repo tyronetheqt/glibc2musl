@@ -25,6 +25,8 @@
  *
  * musl only implements the C locale for ctype, so these tables are fixed
  * for the life of the process; setlocale() does not change them.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

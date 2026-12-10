@@ -23,7 +23,7 @@
  *   - mcount/_mcount/_dl_mcount_wrapper are no-ops: profiling data is not
  *     recorded.  The gmon histogram in gmon.c is real, the call graph is not.
  *
- * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

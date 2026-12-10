@@ -74,6 +74,8 @@
  * G2M_BRACE_MAX_BYTES total expanded pattern bytes) so hostile input
  * cannot exhaust the stack or memory without bound; exceeding a cap
  * reports GLOB_NOSPACE (depth overflow falls back to a literal pattern).
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

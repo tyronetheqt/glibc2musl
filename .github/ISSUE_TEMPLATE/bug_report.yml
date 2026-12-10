@@ -4,8 +4,15 @@ body:
   - type: markdown
     attributes:
       value: |
-        For security bugs, follow the [security policy](https://github.com/tyronetheqt/glibc2musl/blob/main/SECURITY.md).
+        Security issues go through [SECURITY.md](https://github.com/tyronetheqt/glibc2musl/blob/main/SECURITY.md) privately, not this form.
         Leave private data out of public reports.
+  - type: checkboxes
+    id: duplicates
+    attributes:
+      label: Duplicate check
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
   - type: dropdown
     id: mode
     attributes:
@@ -18,17 +25,41 @@ body:
         - Other or unsure
     validations:
       required: true
-  - type: textarea
-    id: reproduce
+  - type: input
+    id: version
     attributes:
-      label: Command and result
-      description: Include the exact command, the relevant output, and what you expected.
+      label: Commit or version
+      description: The release version, or `git rev-parse --short HEAD` for a checkout.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host distribution and musl version
+      description: Distribution and release, plus the musl version (`musl-gcc --version` or the package version).
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: How was it built?
+      options:
+        - Release
+        - From source
     validations:
       required: true
   - type: textarea
-    id: environment
+    id: reproduce
     attributes:
-      label: Version and environment
-      description: Include the commit or version and host distro. If relevant, include your musl version, where the program came from, and any extra library paths.
+      label: Minimal reproducer
+      description: The smallest command, program or test case that triggers the bug, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant output, backtrace or error messages.
+      render: shell
     validations:
       required: true

@@ -6,6 +6,8 @@
  * program path in G2M_EXEC_PATH and src/lib/exec_path.c returns it to
  * glibc callers.  This test compares the interposed readlink/readlinkat
  * against the raw syscall, which always shows kernel truth.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

@@ -6,6 +6,8 @@
  * directly.  Expected values are computed by a bit-by-bit reference
  * implementation (not with compiler builtins), with a few hard-coded
  * spot checks for the tricky boundary cases.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include <limits.h>
 #include <stdbool.h>

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -263,6 +265,48 @@ static int check_thread_atexit(void)
 	return 0;
 }
 
+/*
+ * dladdr() must report the object and the nearest symbol musl would pick:
+ * exact entry address for a function, the same symbol for an interior
+ * address inside its st_size, and NULL sname/saddr when nothing contains
+ * the address.
+ */
+static int check_dladdr(void)
+{
+	Dl_info info;
+	void *h, *m;
+
+	h = dlopen("libc.so.6", RTLD_NOLOAD | RTLD_LAZY);
+	if (!h) return 60;
+	m = dlsym(h, "malloc");
+	if (!m) return 61;
+
+	if (dladdr(NULL, &info) != 0) return 62;
+
+	if (!dladdr(m, &info)) return 63;
+	if (!info.dli_fname || !info.dli_fbase) return 64;
+	if (!info.dli_sname || strcmp(info.dli_sname, "malloc") != 0) return 65;
+	if (info.dli_saddr != m) return 66;
+
+	/* Interior address: still malloc, still its entry address. */
+	info.dli_sname = NULL;
+	info.dli_saddr = NULL;
+	if (!dladdr((char *)m + 1, &info)) return 67;
+	if (!info.dli_sname || strcmp(info.dli_sname, "malloc") != 0) return 68;
+	if (info.dli_saddr != m) return 69;
+
+	/* A static function has no dynamic symbol; the object is still
+	 * reported, with no symbol information. */
+	info.dli_sname = (void *)1;
+	info.dli_saddr = (void *)1;
+	if (!dladdr((void *)check_dladdr, &info)) return 70;
+	if (!info.dli_fname || !info.dli_fbase) return 71;
+	if ((info.dli_sname == NULL) != (info.dli_saddr == NULL)) return 72;
+
+	dlclose(h);
+	return 0;
+}
+
 int main(void)
 {
 	char *c = canonicalize_file_name("/tmp/..");
@@ -290,6 +334,9 @@ int main(void)
 	if (rc) return rc;
 
 	rc = check_dladdr1();
+	if (rc) return rc;
+
+	rc = check_dladdr();
 	if (rc) return rc;
 
 	rc = check_dladdr1_threads();

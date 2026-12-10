@@ -8,6 +8,8 @@
  * newlocale/duplocale/freelocale/uselocale (including thread-local
  * state).  Without the locale bridge the ctype read walks past musl's
  * 48-byte locale object and crashes.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <ctype.h>

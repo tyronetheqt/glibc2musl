@@ -13,6 +13,8 @@
  * (documented in printf_ext.c) showed that it tolerates this failure, and
  * musl rejects the unregistered conversion with -1/EINVAL rather than
  * emitting wrong output.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

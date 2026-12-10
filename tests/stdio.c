@@ -14,6 +14,8 @@
  * during shim runs the program executes on musl, which provides them.
  * The dlsym lookup of _IO_stdin_used is for the shim's exported copy; the
  * executable's own reference is satisfied by glibc's crt1.o copy.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

@@ -5,6 +5,8 @@
  * functions, stops, and validates that gmon.out has the documented
  * header and a non-empty time histogram.  It deliberately does not
  * assert exact sample counts: sampling is statistical.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include <errno.h>
 #include <fcntl.h>

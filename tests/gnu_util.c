@@ -5,6 +5,8 @@
  * names a real glibc 2.41 reports, so this also checks that musl's errno
  * macros agree with the glibc ABI rather than merely comparing two tables
  * built from the same headers.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <argz.h>

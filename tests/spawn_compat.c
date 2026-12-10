@@ -7,6 +7,8 @@
  * that touches it.  Children are ordinary /bin/sh processes, so the
  * probes use shell redirections and /proc/self/fd rather than assuming a
  * helper binary exists.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dirent.h>

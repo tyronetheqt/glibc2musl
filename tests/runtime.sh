@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Runtime-launcher integration tests.
 #
 # Compiles glibc-linked helpers with G2M_GLIBC_CC (default: cc) and runs the

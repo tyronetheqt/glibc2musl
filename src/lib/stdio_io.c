@@ -5,6 +5,8 @@
  * the FILE * as musl's object and only implements the call-level contract.
  * glibc's _IO_FILE layout, vtables and object symbols are deliberately not
  * emulated.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <ucontext.h>

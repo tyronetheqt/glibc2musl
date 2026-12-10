@@ -42,6 +42,8 @@
  *     already exists for plain fnmatch without FNM_EXTMATCH.
  *   - FNM_LEADING_DIR is honoured at the end of the whole pattern, not at
  *     the end of an individual extglob alternative.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

@@ -3,6 +3,8 @@
  * soname, resolve the classic resolver entry points, call only harmless
  * functions (no network traffic), and verify through dladdr that the handle
  * really is our shim.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <arpa/nameser.h>

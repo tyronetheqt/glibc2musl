@@ -4,6 +4,8 @@
  * preloaded.  It checks the shim's honest, best-effort malloc introspection:
  * XML from malloc_info, accepted-but-inert mallopt parameters, page-aligned
  * pvalloc, legacy hook storage and the documented mcheck failure.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>

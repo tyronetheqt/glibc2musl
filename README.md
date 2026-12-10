@@ -1,5 +1,9 @@
 # glibc2musl
 
+glibc2musl is an independent project. It is not affiliated with or endorsed
+by the GNU Project, the glibc developers or the musl project. The names
+describe interoperability only; trademarks belong to their owners.
+
 > [!WARNING]
 > This project is vibecoded: AI wrote most of it, and I haven't thoroughly
 > reviewed or audited it. It may be buggy or insecure, and it could break your
@@ -58,5 +62,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for fixtures and opt-in checks.
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE) and
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+LGPL-3.0-or-later. See [LICENSE](LICENSE), [COPYING](COPYING) and
+[COPYING.LESSER](COPYING.LESSER), plus
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party code.

@@ -30,6 +30,8 @@
  * CLONE_PIDFD so the returned descriptor names it atomically; the child
  * uses raw execve there because a non-CLONE_VM clone does not inherit
  * fork()'s full loader-lock state.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

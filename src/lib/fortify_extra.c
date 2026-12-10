@@ -9,6 +9,8 @@
  * then delegates to the normal function.  When the check cannot be expressed
  * exactly with a single libc call, the check is still performed before any
  * write, and the abort path is never skipped.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

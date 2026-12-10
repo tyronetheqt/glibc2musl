@@ -22,6 +22,8 @@
  * CLONE_THREAD is passed through but not exercised by the tests, and the
  * child does not maintain musl's thread bookkeeping (glibc's clone does not
  * maintain NPTL bookkeeping either; pthread_create does).
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

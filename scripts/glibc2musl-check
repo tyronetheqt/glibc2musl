@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # glibc2musl-check - classify a glibc program's native-shim dependencies.
 # Read-only: the target and the system are never modified.
 set -eu

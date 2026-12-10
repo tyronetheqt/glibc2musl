@@ -4,6 +4,8 @@
  * Built against glibc headers (so FNM_EXTMATCH and glibc's flag values are
  * visible) and run through the shim.  Expectations were recorded from
  * glibc 2.41 on x86-64 in the C locale.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #define _GNU_SOURCE
 #include <fnmatch.h>

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # End-to-end shim tests: every test is a real glibc-linked binary built from
 # the glibc development sysroot and executed through the musl loader stub.
 #

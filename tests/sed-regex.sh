@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # sed regex workflows for shim mode.
 #
 # Runs a Debian-built sed through the musl shim and through a real glibc

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Sanitizer runs for the shim.
 #
 # Probes which sanitizer runtimes work on this host, then rebuilds the shim

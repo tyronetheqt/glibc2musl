@@ -28,6 +28,8 @@
  * that only make sense when dispatch exists and are not provided.  In
  * glibc the register_printf_* symbols are weak; here they are ordinary
  * strong definitions.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 

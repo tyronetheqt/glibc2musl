@@ -35,6 +35,8 @@
  * is provided elsewhere (gnu_misc2.c) and is not duplicated here.
  * Consequently gmon.out contains the histogram record only; gprof
  * prints flat-profile output and no call graph.
+ *
+ * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 
