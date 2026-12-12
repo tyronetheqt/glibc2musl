@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed i386 ucontext signal-mask and fpstate offsets and the makecontext trampoline; implemented nftw/ftw with glibc FTW_* semantics and exported __strndup.
 - Fixed i386 `mmap` ABI bridging: glibc callers pass a 32-bit `off_t` while
   musl's `mmap` takes 64-bit, so the offset's high half was read from the
   caller's stack and FreeType mapped fonts 4 GiB past EOF (SIGBUS in Steam's

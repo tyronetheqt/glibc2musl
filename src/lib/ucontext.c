@@ -51,6 +51,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <ucontext.h>
 
 #if defined(__i386__)
@@ -153,6 +154,23 @@ _Static_assert(offsetof(ucontext_t, uc_sigmask) == 296,
 	       "ucontext_t uc_sigmask offset mismatch");
 _Static_assert(offsetof(ucontext_t, __fpregs_mem) == 424,
 	       "ucontext_t __fpregs_mem offset mismatch");
+#endif
+
+#if defined(__i386__)
+/*
+ * Called from __g2m_start_context (ucontext_i386.S) with %ebx holding
+ * argc rather than a PIC GOT base, so the trampoline cannot call
+ * exit@PLT directly.  This hidden C entry point sets up its own GOT
+ * base in the prologue and preserves the exit() semantics of glibc's
+ * trampoline.
+ */
+void __g2m_context_exit(int status) __attribute__((noreturn,
+						   visibility("hidden")));
+
+void __g2m_context_exit(int status)
+{
+	exit(status);
+}
 #endif
 
 #if defined(__x86_64__)

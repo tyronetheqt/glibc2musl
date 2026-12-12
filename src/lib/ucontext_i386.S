@@ -46,8 +46,20 @@
 #define UC_MCONTEXT	20
 #define UC_GREGS	UC_MCONTEXT
 #define UC_FPREGS	(UC_GREGS + 19*4)	/* 96 */
-#define UC_SIGMASK	(UC_FPREGS + 16)	/* 108 (fpregs, oldmask, cr2) */
+#define UC_OLDMASK	(UC_FPREGS + 4)		/* 100 */
+#define UC_CR2		(UC_OLDMASK + 4)	/* 104 */
+#define UC_SIGMASK	(UC_CR2 + 4)		/* 108 */
 #define UC_FPSTATE	(UC_SIGMASK + 128)	/* 236 */
+
+/* These must match the _Static_asserts in ucontext.c, which check the
+ * values against the musl headers (and the same prefix is the glibc Linux
+ * i386 ABI).  The offset table used to be off by four bytes here. */
+.if UC_SIGMASK != 108
+.error "UC_SIGMASK must be offsetof(ucontext_t, uc_sigmask) == 108"
+.endif
+.if UC_FPSTATE != 236
+.error "UC_FPSTATE must be offsetof(ucontext_t, __fpregs_mem) == 236"
+.endif
 
 /* glibc's greg indices (i386), shared with ucontext.c. */
 #define G_GS	0
@@ -211,6 +223,7 @@ getcontext:
 	.globl	setcontext
 	.type	setcontext,@function
 setcontext:
+.Lsetcontext_local:
 	.cfi_startproc
 	movl	4(%esp), %eax
 
@@ -383,6 +396,13 @@ makecontext:
  * If uc_link is non-NULL, switch to it; otherwise exit with status 0,
  * like glibc.  There is no caller frame to recover, so no FDE is
  * emitted for this code: the unwinder stops here.
+ *
+ * %ebx holds argc here, which is *not* the PIC GOT register of the
+ * caller.  Any call that could go through the PLT must therefore avoid
+ * the GOT: setcontext is called through a local label and exit through
+ * the hidden C helper __g2m_context_exit(), whose prologue sets up its
+ * own GOT base.  (glibc gets away with HIDDEN_JUMPTARGET for the same
+ * reason.)
  */
 	.globl	__g2m_start_context
 	.hidden	__g2m_start_context
@@ -393,7 +413,7 @@ __g2m_start_context:
 	testl	%eax, %eax
 	jz	2f
 	/* %esp is 16-byte aligned here, as at a normal call site. */
-	call	setcontext@PLT
+	call	.Lsetcontext_local
 	/* Only reached if the context could not be installed. */
 	jmp	3f
 2:
@@ -402,7 +422,7 @@ __g2m_start_context:
 	andl	$-16, %esp
 	subl	$12, %esp
 	pushl	%eax
-	call	exit@PLT
+	call	__g2m_context_exit
 	hlt
 	.size	__g2m_start_context, .-__g2m_start_context
 

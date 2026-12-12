@@ -2104,10 +2104,20 @@ G2M_EXPORT void globfree64(void *pglob)
 	globfree((glob_t *)pglob);
 }
 
+/*
+ * The nftw/ftw family is implemented in fts.c with glibc's FTW_*
+ * numbering.  These hidden entry points avoid interposing on the shim's
+ * own nftw/ftw definitions.
+ */
+extern int g2m_ftw_abi(const char *, int (*)(const char *, const struct stat *, int), int)
+	__attribute__((visibility("hidden")));
+extern int g2m_nftw_abi(const char *, int (*)(const char *, const struct stat *, int, struct FTW *), int, int)
+	__attribute__((visibility("hidden")));
+
 G2M_EXPORT int ftw64(const char *path, int (*fn)(const char *, const void *, int), int fd_limit)
 {
 #if G2M_LP64
-	return ftw(path, (int (*)(const char *, const struct stat *, int))fn, fd_limit);
+	return g2m_ftw_abi(path, (int (*)(const char *, const struct stat *, int))fn, fd_limit);
 #else
 	(void)path; (void)fn; (void)fd_limit; errno = ENOSYS; return -1;
 #endif
@@ -2117,8 +2127,8 @@ G2M_EXPORT int nftw64(const char *path, int (*fn)(const char *, const void *, in
 		      int fd_limit, int flags)
 {
 #if G2M_LP64
-	return nftw(path, (int (*)(const char *, const struct stat *, int, struct FTW *))fn,
-		    fd_limit, flags);
+	return g2m_nftw_abi(path, (int (*)(const char *, const struct stat *, int, struct FTW *))fn,
+			    fd_limit, flags);
 #else
 	(void)path; (void)fn; (void)fd_limit; (void)flags; errno = ENOSYS; return -1;
 #endif

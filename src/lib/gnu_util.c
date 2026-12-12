@@ -767,3 +767,14 @@ G2M_EXPORT char *__strdup(const char *s)
 {
 	return strdup(s);
 }
+
+/*
+ * glibc exports __strndup as the strong definition and strndup as a weak
+ * alias (both GLIBC_2.2.5).  musl only provides strndup, so mirror the
+ * alias here: at most N bytes, always NUL terminated, NULL on malloc
+ * failure.
+ */
+G2M_EXPORT char *__strndup(const char *s, size_t n)
+{
+	return strndup(s, n);
+}

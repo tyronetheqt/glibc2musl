@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -233,6 +234,138 @@ static int test_empty_argv(void)
 	return 0;
 }
 
+/*
+ * nftw64 must hand the callback glibc's FTW_* values (FTW_D=1, FTW_F=0,
+ * FTW_DP=5), not musl's (FTW_D=2, FTW_F=1, FTW_DP=6).  With musl's
+ * numbering a directory is reported as glibc's FTW_F, which made
+ * pressure-vessel's pv_cheap_tree_copy() abort with
+ * `"<path>" is not a directory`.
+ */
+static struct {
+	int d, f, dp, other;
+} nftw_seen;
+
+static int nftw_count_cb(const char *path, const struct stat64 *st, int flag,
+			 struct FTW *info)
+{
+	(void)path;
+	(void)st;
+	(void)info;
+	switch (flag) {
+	case FTW_D:
+		nftw_seen.d++;
+		break;
+	case FTW_F:
+		nftw_seen.f++;
+		break;
+	case FTW_DP:
+		nftw_seen.dp++;
+		break;
+	default:
+		nftw_seen.other++;
+		break;
+	}
+	return 0;
+}
+
+static int ftw_count_cb(const char *path, const struct stat64 *st, int flag)
+{
+	(void)path;
+	(void)st;
+	switch (flag) {
+	case FTW_D:
+		nftw_seen.d++;
+		break;
+	case FTW_F:
+		nftw_seen.f++;
+		break;
+	case FTW_DP:
+		nftw_seen.dp++;
+		break;
+	default:
+		nftw_seen.other++;
+		break;
+	}
+	return 0;
+}
+
+static int check_nftw_counts(const char *what, int d, int f, int dp)
+{
+	if (nftw_seen.d == d && nftw_seen.f == f && nftw_seen.dp == dp
+	    && nftw_seen.other == 0)
+		return 0;
+	fprintf(stderr, "%s: D=%d F=%d DP=%d other=%d (want D=%d F=%d DP=%d)\n",
+		what, nftw_seen.d, nftw_seen.f, nftw_seen.dp, nftw_seen.other,
+		d, f, dp);
+	return 1;
+}
+
+static int test_nftw_constants(void)
+{
+	char root[] = "/tmp/g2m-nftw.XXXXXX";
+	char sub[sizeof root + sizeof "/sub"];
+	char file[sizeof sub + sizeof "/file"];
+	int fd, status = 1;
+
+	if (!mkdtemp(root)) {
+		perror("mkdtemp nftw");
+		return 1;
+	}
+	snprintf(sub, sizeof sub, "%s/sub", root);
+	snprintf(file, sizeof file, "%s/file", sub);
+	if (mkdir(sub, 0700) != 0) {
+		perror("mkdir nftw");
+		goto cleanup;
+	}
+	fd = open(file, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	if (fd < 0) {
+		perror("create nftw fixture");
+		goto cleanup;
+	}
+	close(fd);
+
+	memset(&nftw_seen, 0, sizeof nftw_seen);
+	if (nftw64(root, nftw_count_cb, 10, FTW_PHYS) != 0) {
+		perror("nftw64");
+		goto cleanup;
+	}
+	if (check_nftw_counts("nftw64", 2, 1, 0))
+		goto cleanup;
+
+	memset(&nftw_seen, 0, sizeof nftw_seen);
+	if (nftw64(root, nftw_count_cb, 10, FTW_PHYS | FTW_DEPTH) != 0) {
+		perror("nftw64 depth");
+		goto cleanup;
+	}
+	if (check_nftw_counts("nftw64 depth", 0, 1, 2))
+		goto cleanup;
+
+	memset(&nftw_seen, 0, sizeof nftw_seen);
+	if (nftw(root,
+		 (int (*)(const char *, const struct stat *, int, struct FTW *))
+		 nftw_count_cb, 10, FTW_PHYS) != 0) {
+		perror("nftw");
+		goto cleanup;
+	}
+	if (check_nftw_counts("nftw", 2, 1, 0))
+		goto cleanup;
+
+	memset(&nftw_seen, 0, sizeof nftw_seen);
+	if (ftw64(root, ftw_count_cb, 10) != 0) {
+		perror("ftw64");
+		goto cleanup;
+	}
+	if (check_nftw_counts("ftw64", 2, 1, 0))
+		goto cleanup;
+
+	status = 0;
+cleanup:
+	unlink(file);
+	rmdir(sub);
+	rmdir(root);
+	return status;
+}
+
 int main(void)
 {
 	char root[] = "/tmp/g2m-fts.XXXXXX";
@@ -293,6 +426,8 @@ cleanup:
 		status = test_logical_deep();
 	if (status == 0)
 		status = test_empty_argv();
+	if (status == 0)
+		status = test_nftw_constants();
 	if (status == 0)
 		puts("fts OK");
 	return status;

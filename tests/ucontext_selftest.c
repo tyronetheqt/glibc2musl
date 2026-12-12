@@ -228,6 +228,25 @@ int main(void)
 		setcontext(&direct_uc);
 	CHECK(direct_count == 2);
 
+	/* 1b. getcontext() fills the documented fields at the documented
+	 * offsets.  The i386 assembly offset table once placed uc_sigmask
+	 * (and therefore __fpregs_mem) four bytes too high: a blocked
+	 * signal then did not show up in uc_sigmask and fpregs pointed
+	 * past __fpregs_mem. */
+	{
+		sigset_t block;
+
+		sigemptyset(&block);
+		sigaddset(&block, SIGUSR1);
+		sigprocmask(SIG_BLOCK, &block, NULL);
+		memset(&direct_uc, 0, sizeof direct_uc);
+		CHECK(getcontext(&direct_uc) == 0);
+		CHECK(sigismember(&direct_uc.uc_sigmask, SIGUSR1) == 1);
+		CHECK((void *)direct_uc.uc_mcontext.fpregs
+		      == (void *)&direct_uc.__fpregs_mem);
+		sigprocmask(SIG_UNBLOCK, &block, NULL);
+	}
+
 	/* 2. Nested makecontext/swapcontext with signal masks. */
 	sigemptyset(&set);
 	sigaddset(&set, SIGUSR1);

@@ -73,11 +73,13 @@
 #endif
 
 #include <fts.h>
+#include <ftw.h>
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <search.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1131,4 +1133,438 @@ fts_set (FTS *sp, FTSENT *p, int instr)
 		}
 	p->fts_instr = (unsigned short) instr;
 	return 0;
+}
+
+/* ---- nftw/ftw family ------------------------------------------------ */
+
+/*
+ * glibc and musl number the FTW_* callback values differently.  glibc's
+ * are zero-based (FTW_F=0, FTW_D=1, FTW_DNR=2, FTW_NS=3, FTW_SL=4,
+ * FTW_DP=5, FTW_SLN=6) while musl's start at one (FTW_F=1 ... FTW_SLN=7).
+ * Forwarding to musl's nftw therefore hands glibc callers the wrong
+ * values: a directory reported as musl FTW_D=2 looks like glibc's
+ * FTW_DNR, and a regular file reported as musl FTW_F=1 looks like
+ * glibc's FTW_D.  The whole family is implemented here instead, with
+ * glibc's numbering and callback-return conventions.
+ *
+ * The input flag bits agree between the two libraries for
+ * FTW_PHYS/FTW_MOUNT/FTW_CHDIR/FTW_DEPTH (1/2/4/8); FTW_ACTIONRETVAL
+ * (16) is a glibc extension handled here.  FTW_CHDIR is accepted but not
+ * acted on (musl ignores it as well); the descriptor limit is only a
+ * resource hint in glibc, so it is ignored and descriptors are used as
+ * needed.
+ */
+enum
+{
+  G2M_FTW_F = 0,
+  G2M_FTW_D = 1,
+  G2M_FTW_DNR = 2,
+  G2M_FTW_NS = 3,
+  G2M_FTW_SL = 4,
+  G2M_FTW_DP = 5,
+  G2M_FTW_SLN = 6
+};
+
+enum
+{
+  G2M_FTW_PHYS = 1,
+  G2M_FTW_MOUNT = 2,
+  G2M_FTW_CHDIR = 4,
+  G2M_FTW_DEPTH = 8,
+  G2M_FTW_ACTIONRETVAL = 16
+};
+
+enum
+{
+  G2M_FTW_CONTINUE = 0,
+  G2M_FTW_STOP = 1,
+  G2M_FTW_SKIP_SUBTREE = 2,
+  G2M_FTW_SKIP_SIBLINGS = 3
+};
+
+struct g2m_nftw_state
+{
+  int (*fn) (const char *, const struct stat *, int, struct FTW *, void *);
+  void *arg;
+  int flags;
+  int actionretval;
+  /* Every directory already visited (logical walks only), so a symlink
+     back into an already-walked part of the tree is not walked twice. */
+  void *objects;
+};
+
+struct g2m_nftw_object
+{
+  dev_t dev;
+  ino_t ino;
+};
+
+static int
+g2m_nftw_object_cmp (const void *a, const void *b)
+{
+  const struct g2m_nftw_object *oa = a;
+  const struct g2m_nftw_object *ob = b;
+
+  if (oa->dev != ob->dev)
+    return oa->dev < ob->dev ? -1 : 1;
+  if (oa->ino != ob->ino)
+    return oa->ino < ob->ino ? -1 : 1;
+  return 0;
+}
+
+static int
+g2m_nftw_seen_object (struct g2m_nftw_state *s, const struct stat *st)
+{
+  struct g2m_nftw_object key;
+
+  key.dev = st->st_dev;
+  key.ino = st->st_ino;
+  return tfind (&key, &s->objects, g2m_nftw_object_cmp) != NULL;
+}
+
+static int
+g2m_nftw_add_object (struct g2m_nftw_state *s, const struct stat *st)
+{
+  struct g2m_nftw_object *p = malloc (sizeof *p);
+
+  if (p == NULL)
+    return -1;
+  p->dev = st->st_dev;
+  p->ino = st->st_ino;
+  if (tsearch (p, &s->objects, g2m_nftw_object_cmp) == NULL)
+    {
+      free (p);
+      return -1;
+    }
+  return 0;
+}
+
+/* Ancestor chain of the current entry (path bookkeeping, plus cycle
+   cutting for physical walks). */
+struct g2m_nftw_history
+{
+  struct g2m_nftw_history *chain;
+  dev_t dev;
+  ino_t ino;
+  int level;
+  int base;
+};
+
+static int
+g2m_nftw_call (struct g2m_nftw_state *s, const char *path,
+	       const struct stat *st, int type, struct FTW *lev)
+{
+#if G2M_WORDSIZE == 32
+  /* glibc i386 callers see the 88-byte struct stat, not musl's. */
+  struct stat caller;
+
+  if (g2m_stat_to_caller (st, &caller) != 0)
+    memset (&caller, 0, sizeof caller);
+  return s->fn (path, &caller, type, lev, s->arg);
+#else
+  return s->fn (path, st, type, lev, s->arg);
+#endif
+}
+
+static int
+g2m_nftw_do (char *path, struct g2m_nftw_state *s,
+	     struct g2m_nftw_history *h, dev_t rootdev)
+{
+  size_t l = strlen (path);
+  size_t j = (l && path[l - 1] == '/') ? l - 1 : l;
+  struct stat st;
+  struct g2m_nftw_history new;
+  struct FTW lev;
+  int type, r, dfd = -1, err = 0;
+  int descend = 0;
+
+  if ((s->flags & G2M_FTW_PHYS) ? lstat (path, &st) : stat (path, &st) < 0)
+    {
+      int saved = errno;
+
+      if (!(s->flags & G2M_FTW_PHYS) && saved == ENOENT
+	  && lstat (path, &st) == 0 && S_ISLNK (st.st_mode))
+	type = G2M_FTW_SLN;
+      else if (h == NULL)
+	{
+	  errno = saved;
+	  return -1;
+	}
+      else
+	{
+	  /* FTW_NS still carries whatever lstat knows about the entry. */
+	  if (lstat (path, &st) != 0)
+	    memset (&st, 0, sizeof st);
+	  type = G2M_FTW_NS;
+	}
+    }
+  else if (S_ISDIR (st.st_mode))
+    type = (s->flags & G2M_FTW_DEPTH) ? G2M_FTW_DP : G2M_FTW_D;
+  else if (S_ISLNK (st.st_mode))
+    type = (s->flags & G2M_FTW_PHYS) ? G2M_FTW_SL : G2M_FTW_SLN;
+  else
+    type = G2M_FTW_F;
+
+  if (h == NULL)
+    rootdev = st.st_dev;
+  else if ((s->flags & G2M_FTW_MOUNT) && type != G2M_FTW_NS
+	   && st.st_dev != rootdev)
+    return 0;
+
+  new.chain = h;
+  new.dev = st.st_dev;
+  new.ino = st.st_ino;
+  new.level = h ? h->level + 1 : 0;
+  new.base = (int) j + 1;
+
+  lev.level = new.level;
+  if (h)
+    lev.base = h->base;
+  else
+    {
+      size_t k;
+
+      for (k = j; k && path[k] == '/'; k--)
+	;
+      for (; k && path[k - 1] != '/'; k--)
+	;
+      lev.base = (int) k;
+    }
+
+  if (type == G2M_FTW_D || type == G2M_FTW_DP)
+    {
+      if (s->flags & G2M_FTW_PHYS)
+	{
+	  struct g2m_nftw_history *t;
+
+	  /* Physical walks cannot revisit a directory, but keep the
+	     ancestor check as a cheap guard against hard-linked loops. */
+	  for (t = h; t; t = t->chain)
+	    if (t->dev == st.st_dev && t->ino == st.st_ino)
+	      return 0;
+	}
+      else
+	{
+	  if (g2m_nftw_seen_object (s, &st))
+	    return 0;
+	  if (g2m_nftw_add_object (s, &st) != 0)
+	    return -1;
+	}
+
+      dfd = open (path, O_RDONLY);
+      err = errno;
+      if (dfd < 0)
+	{
+	  if (err == EACCES)
+	    type = G2M_FTW_DNR;
+	  else
+	    {
+	      errno = err;
+	      return -1;
+	    }
+	}
+      else
+	descend = 1;
+    }
+
+  if (!(s->flags & G2M_FTW_DEPTH))
+    {
+      r = g2m_nftw_call (s, path, &st, type, &lev);
+      if (r)
+	{
+	  if (s->actionretval && r == G2M_FTW_SKIP_SUBTREE)
+	    {
+	      if (type == G2M_FTW_D)
+		{
+		  if (descend)
+		    close (dfd);
+		  return 0;
+		}
+	      r = 0;
+	    }
+	  else
+	    {
+	      if (descend)
+		close (dfd);
+	      return r;
+	    }
+	}
+    }
+
+  if (descend)
+    {
+      DIR *d = fdopendir (dfd);
+
+      if (d == NULL)
+	{
+	  close (dfd);
+	  return -1;
+	}
+      {
+	struct dirent *de;
+
+	while ((de = readdir (d)) != NULL)
+	  {
+	    if (de->d_name[0] == '.'
+		&& (!de->d_name[1]
+		    || (de->d_name[1] == '.' && !de->d_name[2])))
+	      continue;
+	    if (strlen (de->d_name) >= PATH_MAX - l)
+	      {
+		errno = ENAMETOOLONG;
+		closedir (d);
+		return -1;
+	      }
+	    path[j] = '/';
+	    strcpy (path + j + 1, de->d_name);
+	    r = g2m_nftw_do (path, s, &new, rootdev);
+	    if (r)
+	      {
+		if (s->actionretval && r == G2M_FTW_SKIP_SIBLINGS)
+		  {
+		    r = 0;
+		    break;
+		  }
+		closedir (d);
+		return r;
+	      }
+	  }
+      }
+      closedir (d);
+    }
+
+  path[l] = 0;
+
+  if ((s->flags & G2M_FTW_DEPTH)
+      && (r = g2m_nftw_call (s, path, &st, type, &lev)))
+    return r;
+
+  return 0;
+}
+
+static int
+g2m_nftw_walk (const char *path,
+	       int (*fn) (const char *, const struct stat *, int, struct FTW *,
+			  void *),
+	       void *arg, int flags)
+{
+  char pathbuf[PATH_MAX + 1];
+  struct g2m_nftw_state s;
+  size_t l;
+  int r;
+
+  if (path == NULL)
+    {
+      errno = EFAULT;
+      return -1;
+    }
+  if (path[0] == '\0')
+    {
+      errno = ENOENT;
+      return -1;
+    }
+  if (flags & ~(G2M_FTW_PHYS | G2M_FTW_MOUNT | G2M_FTW_CHDIR
+		| G2M_FTW_DEPTH | G2M_FTW_ACTIONRETVAL))
+    {
+      errno = EINVAL;
+      return -1;
+    }
+  l = strlen (path);
+  if (l > PATH_MAX)
+    {
+      errno = ENAMETOOLONG;
+      return -1;
+    }
+  memcpy (pathbuf, path, l + 1);
+  /* glibc strips trailing slashes before reporting the root. */
+  while (l > 1 && pathbuf[l - 1] == '/')
+    pathbuf[--l] = '\0';
+
+  s.fn = fn;
+  s.arg = arg;
+  s.flags = flags;
+  s.actionretval = (flags & G2M_FTW_ACTIONRETVAL) != 0;
+  s.objects = NULL;
+
+  r = g2m_nftw_do (pathbuf, &s, NULL, 0);
+  if (s.objects != NULL)
+    tdestroy (s.objects, free);
+  if (s.actionretval
+      && (r == G2M_FTW_SKIP_SUBTREE || r == G2M_FTW_SKIP_SIBLINGS))
+    r = 0;
+  return r;
+}
+
+struct g2m_nftw_public
+{
+  int (*fn) (const char *, const struct stat *, int, struct FTW *);
+};
+
+static int
+g2m_nftw_public_cb (const char *path, const struct stat *st, int flag,
+		    struct FTW *info, void *arg)
+{
+  struct g2m_nftw_public *p = arg;
+
+  return p->fn (path, st, flag, info);
+}
+
+__attribute__((visibility("hidden")))
+int
+g2m_nftw_abi (const char *path,
+	      int (*fn) (const char *, const struct stat *, int, struct FTW *),
+	      int fd_limit, int flags)
+{
+  struct g2m_nftw_public p = { fn };
+
+  (void) fd_limit;
+  return g2m_nftw_walk (path, g2m_nftw_public_cb, &p, flags);
+}
+
+G2M_EXPORT int
+nftw (const char *path,
+      int (*fn) (const char *, const struct stat *, int, struct FTW *),
+      int fd_limit, int flags)
+{
+  return g2m_nftw_abi (path, fn, fd_limit, flags);
+}
+
+struct g2m_ftw_public
+{
+  int (*fn) (const char *, const struct stat *, int);
+};
+
+static int
+g2m_ftw_public_cb (const char *path, const struct stat *st, int flag,
+		   struct FTW *info, void *arg)
+{
+  struct g2m_ftw_public *p = arg;
+
+  (void) info;
+  /* glibc's ftw() maps the nftw-only values onto the classic set. */
+  switch (flag)
+    {
+    case G2M_FTW_SL: flag = G2M_FTW_F; break;
+    case G2M_FTW_DP: flag = G2M_FTW_D; break;
+    case G2M_FTW_SLN: flag = G2M_FTW_NS; break;
+    }
+  return p->fn (path, st, flag);
+}
+
+__attribute__((visibility("hidden")))
+int
+g2m_ftw_abi (const char *path,
+	     int (*fn) (const char *, const struct stat *, int), int fd_limit)
+{
+  struct g2m_ftw_public p = { fn };
+
+  (void) fd_limit;
+  return g2m_nftw_walk (path, g2m_ftw_public_cb, &p, 0);
+}
+
+G2M_EXPORT int
+ftw (const char *path, int (*fn) (const char *, const struct stat *, int),
+     int fd_limit)
+{
+  return g2m_ftw_abi (path, fn, fd_limit);
 }

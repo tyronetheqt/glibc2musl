@@ -416,6 +416,7 @@ static void test_envz(void)
 }
 
 extern char *__strdup(const char *);
+extern char *__strndup(const char *, size_t);
 
 static void test_strdup_alias(void)
 {
@@ -424,6 +425,25 @@ static void test_strdup_alias(void)
 
 	check_int("__strdup distinct", d != s, 1);
 	check_str("__strdup value", d, s);
+	free(d);
+}
+
+static void test_strndup_alias(void)
+{
+	const char *s = "duplicate me";
+	char *d = __strndup(s, 9);
+
+	check_int("__strndup distinct", d != s, 1);
+	check_str("__strndup bounded", d, "duplicate");
+	check_int("__strndup terminated", d[9], 0);
+	free(d);
+
+	d = __strndup(s, 0);
+	check_str("__strndup empty", d, "");
+	free(d);
+
+	d = __strndup(s, 100);
+	check_str("__strndup overlong", d, s);
 	free(d);
 }
 
@@ -562,6 +582,7 @@ int main(void)
 	test_argz();
 	test_envz();
 	test_strdup_alias();
+	test_strndup_alias();
 	test_malformed_vectors();
 	test_valid_vectors_at_guard();
 
