@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -44,6 +45,26 @@ static ssize_t raw_readlinkat(int dirfd, const char *path, char *buf,
 			     size_t size)
 {
 	return (ssize_t)syscall(SYS_readlinkat, dirfd, path, buf, size);
+}
+
+/* Kernel truth for an auxiliary vector entry, bypassing any interposer. */
+static unsigned long raw_auxval(unsigned long type)
+{
+	unsigned long pair[2];
+	int fd = open("/proc/self/auxv", O_RDONLY);
+
+	if (fd < 0)
+		return 0;
+	while (read(fd, pair, sizeof pair) == (ssize_t)sizeof pair) {
+		if (pair[0] == type) {
+			close(fd);
+			return pair[1];
+		}
+		if (pair[0] == AT_NULL)
+			break;
+	}
+	close(fd);
+	return 0;
 }
 
 /* The interposed call must behave exactly like the kernel for PATH. */
@@ -457,6 +478,27 @@ int main(void)
 	CHECK(unsetenv("G2M_EXEC_PATH") == 0);
 	check_forwarded("/proc/self/exe");
 	check_forwarded(pidpath);
+
+	/*
+	 * Wine reads AT_EXECFN through getauxval.  The recorded path must
+	 * replace it when set, and every other entry (and AT_EXECFN itself
+	 * when unset) must stay the kernel's value.
+	 */
+	{
+		unsigned long raw = raw_auxval(AT_EXECFN);
+
+		CHECK(raw != 0);
+		CHECK(getauxval(AT_EXECFN) == raw);
+		CHECK(getauxval(AT_PAGESZ) == raw_auxval(AT_PAGESZ));
+		CHECK(setenv("G2M_EXEC_PATH", longpath, 1) == 0);
+		CHECK(getauxval(AT_EXECFN) ==
+		      (unsigned long)(uintptr_t)getenv("G2M_EXEC_PATH"));
+		CHECK(strcmp((const char *)getauxval(AT_EXECFN),
+			     longpath) == 0);
+		CHECK(getauxval(AT_PAGESZ) == raw_auxval(AT_PAGESZ));
+		CHECK(unsetenv("G2M_EXEC_PATH") == 0);
+		CHECK(getauxval(AT_EXECFN) == raw);
+	}
 
 	/* A directory fd is not consulted for an absolute path, but the
 	 * call must still forward when the path does not match. */

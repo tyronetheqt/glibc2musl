@@ -25,20 +25,145 @@
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
-#if !defined(__x86_64__)
+#if defined(__i386__)
 /*
- * The shim provides the binary128 entry points on x86-64 only: on i386
- * the libgcc tf soft-float helpers are unavailable to the port, so there
- * is nothing to test (see src/lib/float128_math.c).
+ * i386: the shim provides only strtof128 and strfromf128, the binary128
+ * string conversions that need no libgcc tf soft-float helpers.  The
+ * rest of the f128 entry points are x86-64 only (see
+ * src/lib/float128_math.c).  This checks the two conversions through the
+ * two-word binary128 representation, without any _Float128 arithmetic,
+ * so it links against the i386 shim sources directly:
+ *
+ *   i386-musl-gcc -Iinclude tests/float128_math.c src/lib/float128_math.c
+ *
+ * The expected encodings are exact binary128 bit patterns.
  */
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+
+typedef _Float128 f128;
+
+/* musl's headers do not declare the binary128 string conversions. */
+extern f128 strtof128(const char *, char **);
+extern int strfromf128(char *, size_t, const char *, f128);
+
+union f128_bits {
+	f128 f;
+	struct {
+		uint64_t lo, hi;
+	} w;
+};
+
+static int checks;
+static int failures;
+
+#define CHECK(cond)							\
+	do {								\
+		checks++;						\
+		if (!(cond)) {						\
+			failures++;					\
+			printf("FAIL %s:%d: %s\n", __FILE__, __LINE__,	\
+			       #cond);					\
+		}							\
+	} while (0)
+
+static void parse(const char *s, uint64_t *hi, uint64_t *lo)
+{
+	union f128_bits u;
+
+	u.f = strtof128(s, NULL);
+	*hi = u.w.hi;
+	*lo = u.w.lo;
+}
+
+static void check_bits(const char *what, const char *s,
+		       uint64_t hi, uint64_t lo)
+{
+	uint64_t ghi, glo;
+
+	parse(s, &ghi, &glo);
+	checks++;
+	if (ghi != hi || glo != lo) {
+		failures++;
+		printf("FAIL %s: %s -> %016llx%016llx want %016llx%016llx\n",
+		       what, s, (unsigned long long)ghi,
+		       (unsigned long long)glo, (unsigned long long)hi,
+		       (unsigned long long)lo);
+	}
+}
 
 int main(void)
 {
-	puts("SKIP float128_math (binary128 bridge is x86-64 only)");
-	return 77;
+	char buf[128], small[8], *end;
+	uint64_t hi, lo, rhi, rlo;
+	int n;
+
+	/* Exact encodings of values representable in long double. */
+	check_bits("one", "1", 0x3fff000000000000ULL, 0);
+	check_bits("1.5", "1.5", 0x3fff800000000000ULL, 0);
+	check_bits("-2.25", "-2.25", 0xc000200000000000ULL, 0);
+	check_bits("hex", "0x1.8p+2", 0x4001800000000000ULL, 0);
+	check_bits("0.1", "0.1", 0x3ffb999999999999ULL,
+		   0x999a000000000000ULL);
+	check_bits("+inf", "inf", 0x7fff000000000000ULL, 0);
+	check_bits("-inf", "-inf", 0xffff000000000000ULL, 0);
+
+	/* nan: all-ones exponent, nonzero fraction. */
+	parse("nan", &hi, &lo);
+	CHECK((hi & 0x7fff000000000000ULL) == 0x7fff000000000000ULL);
+	CHECK((hi & 0xffffffffffffULL) != 0 || lo != 0);
+
+	/* endptr is strtold's. */
+	end = NULL;
+	(void)strtof128("  2.5xyz", &end);
+	CHECK(end && strcmp(end, "xyz") == 0);
+
+	/* Range limits are strtold's: x87 under/overflow. */
+	errno = 0;
+	parse("1e5000", &hi, &lo);
+	CHECK(hi == 0x7fff000000000000ULL && lo == 0 && errno == ERANGE);
+	errno = 0;
+	parse("1e-5000", &hi, &lo);
+	CHECK(hi == 0 && lo == 0 && errno == ERANGE);
+
+	/* Round trip through strfromf128: exact for long double values. */
+	parse("0.1", &hi, &lo);
+	n = strfromf128(buf, sizeof buf, "%a", strtof128("0.1", NULL));
+	CHECK(n > 0);
+	parse(buf, &rhi, &rlo);
+	CHECK(rhi == hi && rlo == lo);
+
+	n = strfromf128(buf, sizeof buf, "%.25e",
+			strtof128("2.25", NULL));
+	CHECK(n > 0 && (size_t)n < sizeof buf);
+	parse(buf, &rhi, &rlo);
+	parse("2.25", &hi, &lo);
+	CHECK(rhi == hi && rlo == lo);
+
+	/* snprintf semantics: would-be length, NUL termination. */
+	memset(small, 'X', sizeof small);
+	n = strfromf128(small, sizeof small, "%.10f",
+			strtof128("1.5", NULL));
+	CHECK(n == 12);
+	CHECK(small[sizeof small - 1] == '\0');
+	CHECK(strncmp(small, "1.50000", 7) == 0);
+	CHECK(strfromf128(NULL, 0, "%.10f", strtof128("1.5", NULL)) == 12);
+
+	/* Unsupported formats are rejected. */
+	errno = 0;
+	CHECK(strfromf128(buf, sizeof buf, "%d",
+			  strtof128("1", NULL)) < 0 && errno == EINVAL);
+	errno = 0;
+	CHECK(strfromf128(buf, sizeof buf, "%f trailing",
+			  strtof128("1", NULL)) < 0 && errno == EINVAL);
+
+	printf("float128_math (i386 string conversions): %d checks, "
+	       "%d failures\n", checks, failures);
+	return failures != 0;
 }
-#else
+#elif defined(__x86_64__)
 #define _GNU_SOURCE
 #include <complex.h>
 #include <dlfcn.h>
@@ -741,4 +866,4 @@ int main(void)
 	printf("float128_math: %d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }
-#endif /* __x86_64__ */
+#endif /* __i386__ / __x86_64__ */

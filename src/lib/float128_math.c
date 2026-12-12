@@ -53,35 +53,107 @@
  * conversions and musl routines do; floating-point exceptions are those
  * raised by the long double operations and conversions.
  *
+ * i386: the port has no libgcc tf soft-float helpers, so _Float128
+ * arithmetic and casts are impossible there.  strtof128 and strfromf128
+ * still need none of them: they move bits between the x87 80-bit format
+ * and the binary128 two-word representation.  See the i386 section below
+ * for the precision limits that apply.
+ *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
 
-/*
- * Build this file for x86-64 only.
- *
- * i386 glibc does export _Float128 entry points (verified against an
- * i386 glibc 2.44: libm has the f128 math functions and libc has
- * strfromf128/strtof128/wcstof128), so the target ABI does define them.
- * The port still cannot bridge them: on i386 _Float128 arguments use
- * the hidden-pointer convention and every conversion to or from long
- * double needs libgcc's tf soft-float helpers (__extendxftf2,
- * __trunctfxf2, __addtf3, ...), which the i386 libgcc available to this
- * build does not provide.  Emitting these entry points would leave
- * undefined symbols in the shim.  The bit-inspection classifiers alone
- * need no helpers, but a partial set of f128 entry points would not make
- * any real f128 consumer work, so f128 stays consistently absent.
- */
-#if defined(__x86_64__)
-
-#include <complex.h>
 #include <errno.h>
 #include <limits.h>
-#include <locale.h>
-#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+/*
+ * Shared strfromf128 formatting.  Both architecture variants deliver at
+ * most long double precision, so both hand a long double here.
+ *
+ * glibc's strfromf128 accepts "%[.precision](a|A|e|E|f|F|g|G)" and
+ * aborts on anything else.  This implementation accepts the same set
+ * (the leading '%' is optional here; glibc aborts without it), rejects
+ * everything else with -1/EINVAL instead of aborting, and formats
+ * through snprintf with the long double length modifier.  snprintf
+ * semantics are preserved: the return value is the length the full
+ * output would have, and the buffer is always NUL-terminated when size
+ * is nonzero.
+ */
+static int g2m_strfrom_ld(char *s, size_t n, const char *format,
+			 long double fp)
+{
+	const char *p;
+	int precision = -1;
+	char conv;
+
+	if (!format) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (!s && n != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	p = format;
+	if (*p == '%')
+		p++;
+	if (*p == '.') {
+		p++;
+		precision = 0;
+		while (*p >= '0' && *p <= '9') {
+			int digit = *p - '0';
+
+			if (precision > (INT_MAX - digit) / 10) {
+				errno = EINVAL;
+				return -1;
+			}
+			precision = precision * 10 + digit;
+			p++;
+		}
+	}
+	conv = *p;
+	if (conv == '\0') {
+		errno = EINVAL;
+		return -1;
+	}
+	p++;
+	if (*p != '\0') {
+		errno = EINVAL;
+		return -1;
+	}
+
+	switch (conv) {
+	case 'a':
+		return snprintf(s, n, "%.*La", precision, fp);
+	case 'A':
+		return snprintf(s, n, "%.*LA", precision, fp);
+	case 'e':
+		return snprintf(s, n, "%.*Le", precision, fp);
+	case 'E':
+		return snprintf(s, n, "%.*LE", precision, fp);
+	case 'f':
+		return snprintf(s, n, "%.*Lf", precision, fp);
+	case 'F':
+		return snprintf(s, n, "%.*LF", precision, fp);
+	case 'g':
+		return snprintf(s, n, "%.*Lg", precision, fp);
+	case 'G':
+		return snprintf(s, n, "%.*LG", precision, fp);
+	default:
+		errno = EINVAL;
+		return -1;
+	}
+}
+
+#if defined(__x86_64__)
+
+#include <complex.h>
+#include <locale.h>
+#include <math.h>
 #include <wchar.h>
 
 typedef _Float128 f128;
@@ -372,79 +444,12 @@ G2M_EXPORT f128 cabsf128(cf128 z)
 
 
 /*
- * glibc's strfromf128 accepts "%[.precision](a|A|e|E|f|F|g|G)" and
- * aborts on anything else.  This implementation accepts the same set
- * (the leading '%' is optional here; glibc aborts without it), rejects
- * everything else with -1/EINVAL instead of aborting, and formats
- * through snprintf with the long double length modifier.  snprintf
- * semantics are preserved: the return value is the length the full
- * output would have, and the buffer is always NUL-terminated when size
- * is nonzero.
+ * glibc's strfromf128; the format subset and its validation live in
+ * g2m_strfrom_ld, shared with the i386 bit-level implementation.
  */
 G2M_EXPORT int strfromf128(char *s, size_t n, const char *format, f128 fp)
 {
-	const char *p;
-	int precision = -1;
-	char conv;
-
-	if (!format) {
-		errno = EINVAL;
-		return -1;
-	}
-	if (!s && n != 0) {
-		errno = EINVAL;
-		return -1;
-	}
-
-	p = format;
-	if (*p == '%')
-		p++;
-	if (*p == '.') {
-		p++;
-		precision = 0;
-		while (*p >= '0' && *p <= '9') {
-			int digit = *p - '0';
-
-			if (precision > (INT_MAX - digit) / 10) {
-				errno = EINVAL;
-				return -1;
-			}
-			precision = precision * 10 + digit;
-			p++;
-		}
-	}
-	conv = *p;
-	if (conv == '\0') {
-		errno = EINVAL;
-		return -1;
-	}
-	p++;
-	if (*p != '\0') {
-		errno = EINVAL;
-		return -1;
-	}
-
-	switch (conv) {
-	case 'a':
-		return snprintf(s, n, "%.*La", precision, to_ld(fp));
-	case 'A':
-		return snprintf(s, n, "%.*LA", precision, to_ld(fp));
-	case 'e':
-		return snprintf(s, n, "%.*Le", precision, to_ld(fp));
-	case 'E':
-		return snprintf(s, n, "%.*LE", precision, to_ld(fp));
-	case 'f':
-		return snprintf(s, n, "%.*Lf", precision, to_ld(fp));
-	case 'F':
-		return snprintf(s, n, "%.*LF", precision, to_ld(fp));
-	case 'g':
-		return snprintf(s, n, "%.*Lg", precision, to_ld(fp));
-	case 'G':
-		return snprintf(s, n, "%.*LG", precision, to_ld(fp));
-	default:
-		errno = EINVAL;
-		return -1;
-	}
+	return g2m_strfrom_ld(s, n, format, to_ld(fp));
 }
 
 /*
@@ -541,4 +546,204 @@ G2M_EXPORT f128 __strtof128_nan(const char *nptr, char **endptr)
 	return u.f;
 }
 
-#endif /* __x86_64__ */
+#elif defined(__i386__)
+
+/*
+ * binary128 string conversions for i386.
+ *
+ * The i386 port has no libgcc tf soft-float helpers, so _Float128
+ * arithmetic and casts to or from long double cannot be used.  These two
+ * entry points need none: they move bits between the x87 80-bit format
+ * and the binary128 two-word representation.
+ *
+ * strtof128 parses with strtold and converts the x87 result exactly,
+ * because every finite x87 value (including its subnormals) is
+ * representable in binary128: the exponent ranges agree and 64
+ * significand bits fit in 113.
+ *
+ * strfromf128 converts the binary128 bits to long double with round-to-
+ * nearest-even and formats with snprintf.  Precision limits:
+ *
+ *   - The decimal input of strtof128 is rounded to the 64-bit x87
+ *     significand before the exact binary128 step, so the result is not
+ *     correctly rounded for binary128 (113 bits).
+ *   - strfromf128 rounds to the 64-bit x87 significand before printing,
+ *     so only values representable in long double print exactly.
+ *   - Input below 2^-16445 underflows to zero (binary128 subnormals go
+ *     down to 2^-16494), and input above the x87 maximum becomes
+ *     infinity.
+ *   - NaN payloads keep only the top fraction bits and are quieted.
+ *
+ * errno and exceptions are those of strtold/snprintf.
+ */
+
+typedef _Float128 f128;
+
+/* binary128 as two 64-bit words; x86 is little-endian. */
+union g2m_f128_bits {
+	f128 f;
+	struct {
+		uint64_t lo, hi;
+	} w;
+};
+
+/*
+ * x87 80-bit long double: a 64-bit significand with the explicit integer
+ * bit, then the sign/exponent word.  Trailing padding differs by ABI but
+ * the first 10 bytes are the hardware format on i386 and x86-64.
+ */
+union g2m_ld_bits {
+	long double ld;
+	struct {
+		uint64_t mant;
+		uint16_t se;
+	} b;
+};
+
+/*
+ * Exact for every finite x87 value.  The exponent field has the same bias
+ * in both formats; the 64-bit significand lands in the top 64 of binary128's
+ * 113, so normals need only a 49-bit shift, and x87 subnormals are normal
+ * binary128 subnormals (their significand shifted left by 49 still fits).
+ */
+static f128 g2m_ld_to_f128(long double x)
+{
+	union g2m_ld_bits in;
+	union g2m_f128_bits out;
+	uint64_t m;
+	unsigned int se, sign, exp;
+
+	in.ld = x;
+	m = in.b.mant;
+	se = in.b.se;
+	sign = se >> 15;
+	exp = se & 0x7fff;
+	/* A pseudo-denormal is a normal with exponent 1. */
+	if (exp == 0 && (m >> 63))
+		exp = 1;
+	out.w.hi = ((uint64_t)sign << 63) | ((uint64_t)exp << 48) |
+		   ((m >> 15) & 0xffffffffffffULL);
+	out.w.lo = m << 49;
+	/* Quiet NaNs, matching the hardware conversion. */
+	if (exp == 0x7fff && (m & 0x7fffffffffffffffULL))
+		out.w.hi |= 1ULL << 47;
+	return out.f;
+}
+
+/*
+ * Rounds to the 64-bit x87 significand (nearest, ties to even) and
+ * saturates to zero or infinity outside the x87 range.
+ */
+static long double g2m_f128_to_ld(f128 x)
+{
+	union g2m_f128_bits in;
+	union g2m_ld_bits out;
+	uint64_t mhi, mlo, res, round, sticky;
+	unsigned int sign, exp;
+	int e, s;
+
+	in.f = x;
+	mlo = in.w.lo;
+	mhi = in.w.hi;
+	sign = (unsigned int)(mhi >> 63);
+	exp = (unsigned int)((mhi >> 48) & 0x7fff);
+	mhi &= 0xffffffffffffULL;	/* fraction bits 111..64 */
+
+	if (exp == 0x7fff) {
+		uint64_t m;
+
+		if (mhi || mlo)
+			m = 0xc000000000000000ULL | (mhi >> 1);
+		else
+			m = 0x8000000000000000ULL;
+		out.b.mant = m;
+		out.b.se = (uint16_t)((sign << 15) | 0x7fff);
+		return out.ld;
+	}
+	if (!exp && !mhi && !mlo) {
+		out.b.mant = 0;
+		out.b.se = (uint16_t)(sign << 15);
+		return out.ld;
+	}
+
+	/* Normalize the significand so bit 112 (mhi bit 48) is set. */
+	if (exp) {
+		mhi |= 1ULL << 48;	/* implicit integer bit */
+		e = (int)exp;
+	} else {
+		s = 0;
+		while (!(mhi & (1ULL << 48))) {
+			mhi = (mhi << 1) | (mlo >> 63);
+			mlo <<= 1;
+			s++;
+		}
+		e = 1 - s;
+	}
+
+	if (e >= 1) {
+		/* x87 normal: keep bits 112..49, round on 48..0. */
+		res = (mhi << 15) | (mlo >> 49);
+		round = (mlo >> 48) & 1;
+		sticky = mlo & ((1ULL << 48) - 1);
+	} else {
+		/* x87 subnormal: value * 2^16445 = M >> (50 - e). */
+		int shift = 50 - e;
+
+		if (shift > 128) {
+			res = 0;
+			round = 0;
+			sticky = (mhi | mlo) != 0;
+		} else if (shift == 128) {
+			res = 0;
+			round = (mhi >> 63) & 1;
+			sticky = ((mhi & ~(1ULL << 63)) | mlo) != 0;
+		} else if (shift >= 64) {
+			int sh = shift - 64;
+
+			res = mhi >> sh;
+			if (sh == 0) {
+				round = (mlo >> 63) & 1;
+				sticky = mlo & ~(1ULL << 63);
+			} else {
+				round = (mhi >> (sh - 1)) & 1;
+				sticky = (mhi & ((1ULL << (sh - 1)) - 1)) |
+					 (mlo != 0);
+			}
+		} else {
+			res = (mhi << (64 - shift)) | (mlo >> shift);
+			round = (mlo >> (shift - 1)) & 1;
+			sticky = mlo & ((1ULL << (shift - 1)) - 1);
+		}
+	}
+	if (round && (sticky || (res & 1)))
+		res++;
+	if (e >= 1) {
+		if (!res) {
+			res = 1ULL << 63;
+			e++;
+		}
+		if (e >= 0x7fff) {
+			res = 1ULL << 63;
+			e = 0x7fff;
+		}
+	} else if (res >> 63) {
+		e = 1;
+	}
+	out.b.mant = res;
+	out.b.se = (uint16_t)((sign << 15) |
+			      (unsigned int)(e > 0 ? e : 0));
+	return out.ld;
+}
+
+G2M_EXPORT f128 strtof128(const char *nptr, char **endptr)
+{
+	return g2m_ld_to_f128(strtold(nptr, endptr));
+}
+
+G2M_EXPORT int strfromf128(char *s, size_t n, const char *format, f128 fp)
+{
+	return g2m_strfrom_ld(s, n, format, g2m_f128_to_ld(fp));
+}
+
+#endif /* __x86_64__ / __i386__ */
+

@@ -19,6 +19,12 @@
  * for other processes are unchanged and /proc/<pid>/exe for any other pid is
  * never faked.
  *
+ * getauxval is interposed as well.  Wine derives its bindir from the
+ * AT_EXECFN auxiliary vector entry, which under this loader names the musl
+ * loader rather than the glibc program.  For AT_EXECFN the interposer
+ * returns G2M_EXEC_PATH when it is set; every other auxv entry is
+ * forwarded to musl unchanged.
+ *
  * The exec family is redirected as well.  Electron child processes re-exec
  * /proc/self/exe; without help the new program's pathname (and therefore its
  * $ORIGIN in the loader) is /proc/self, so bundled libraries next to the
@@ -64,6 +70,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -814,6 +821,35 @@ G2M_EXPORT ssize_t readlinkat(int dirfd, const char *path, char *buf,
 		return -1;
 	}
 	return real(dirfd, path, buf, bufsiz);
+}
+
+
+static void *g2m_getauxval_sym;
+
+/*
+ * Wine gets its bindir from AT_EXECFN.  In shim mode the kernel recorded
+ * the musl loader as the executed file, so report the real program path
+ * that the loader saved.  Every other entry, and AT_EXECFN when no path
+ * was recorded, is musl's own value.
+ */
+G2M_EXPORT unsigned long getauxval(unsigned long type)
+{
+	typedef unsigned long (*g2m_getauxval_fn)(unsigned long);
+	const char *target;
+	g2m_getauxval_fn real;
+
+	if (type == AT_EXECFN) {
+		target = secure_getenv("G2M_EXEC_PATH");
+		if (target && target[0] == '/')
+			return (unsigned long)(uintptr_t)target;
+	}
+	real = (g2m_getauxval_fn)g2m_next_sym(&g2m_getauxval_sym,
+					     "getauxval");
+	if (!real) {
+		errno = ENOSYS;
+		return 0;
+	}
+	return real(type);
 }
 
 
