@@ -43,7 +43,14 @@
 #include <unistd.h>
 
 
-#define G2M_MAPS_LINE 512
+/*
+ * A maps line is START-END PERMS OFFSET DEV INODE PATH.  The fixed fields
+ * are well under 128 bytes; the pathname is at most PATH_MAX, so 4352
+ * holds every line the kernel can print.  Anything longer is a torn or
+ * malformed read and is skipped as a whole: parsing its prefix as a
+ * mapping would invent a range the kernel never reported.
+ */
+#define G2M_MAPS_LINE 4352
 #define G2M_MAPS_PATH 192
 
 struct g2m_maps_entry {
@@ -51,16 +58,24 @@ struct g2m_maps_entry {
 	uintptr_t end;
 	uintptr_t offset;
 	int readable;
+	int path_truncated;
 	char path[G2M_MAPS_PATH];
 };
 
-static int g2m_parse_hex(const char **pp, uintptr_t *out)
+/*
+ * Parse a hexadecimal number at *PP, never reading past END.  At least one
+ * digit is required and the value must fit in uintptr_t: a wrapped address
+ * would describe a mapping that does not exist, so overflow is rejected
+ * rather than truncated.  On success *PP advances and *OUT is the value;
+ * on failure both are left untouched.
+ */
+static int g2m_parse_hex(const char **pp, const char *end, uintptr_t *out)
 {
 	const char *p = *pp;
 	uintptr_t v = 0;
 	int any = 0;
 
-	for (;;) {
+	while (p < end) {
 		unsigned d;
 
 		if (*p >= '0' && *p <= '9')
@@ -71,53 +86,108 @@ static int g2m_parse_hex(const char **pp, uintptr_t *out)
 			d = (unsigned)(*p - 'A' + 10);
 		else
 			break;
+		if (v > (UINTPTR_MAX >> 4))
+			return 0;
 		v = (v << 4) | d;
 		p++;
 		any = 1;
 	}
+	if (!any)
+		return 0;
 	*pp = p;
 	*out = v;
-	return any;
+	return 1;
 }
 
-/* Parse one /proc/self/maps line: START-END PERMS OFFSET DEV INODE PATH. */
-static int g2m_parse_maps_line(const char *line, struct g2m_maps_entry *e)
+static int g2m_perm_char(char c)
 {
-	const char *p = line;
-	char *out = e->path;
+	return c == 'r' || c == 'w' || c == 'x' || c == 'p'
+	       || c == 's' || c == '-';
+}
+
+/*
+ * Parse one /proc/self/maps line of LEN bytes (no newline; the buffer does
+ * not need to be NUL-terminated).  Returns 0 for anything the kernel would
+ * not print: a zero-length or oversized line, an embedded NUL, non-hex or
+ * overflowing numbers, a missing or malformed field.  On success the path
+ * is NUL-terminated (truncated to PATHSZ) and *PATH_TRUNCATED reports
+ * whether it did not fit; a truncated path must not be compared for
+ * equality with another path.
+ */
+static int g2m_parse_maps_line(const char *line, size_t len,
+			      uintptr_t *start, uintptr_t *end,
+			      uintptr_t *offset, int *readable,
+			      int *path_truncated, char *path, size_t pathsz)
+{
+	const char *p = line, *limit = line + len;
+	uintptr_t dev;
 	int fields;
 
-	if (!g2m_parse_hex(&p, &e->start) || *p != '-')
+	if (!line || len == 0 || len >= G2M_MAPS_LINE
+	    || memchr(line, 0, len))
+		return 0;
+	if (!g2m_parse_hex(&p, limit, start) || p >= limit || *p != '-')
 		return 0;
 	p++;
-	if (!g2m_parse_hex(&p, &e->end) || e->end <= e->start)
+	if (!g2m_parse_hex(&p, limit, end) || *end <= *start)
 		return 0;
-	/* perms */
-	while (*p == ' ')
-		p++;
-	e->readable = p[0] == 'r';
+	if (p >= limit || *p != ' ')
+		return 0;
+	p++;
+	if (readable)
+		*readable = p < limit && p[0] == 'r';
 	for (fields = 0; fields < 4; fields++) {
-		if (!*p || *p == '\n')
+		if (p >= limit || !g2m_perm_char(*p))
 			return 0;
 		p++;
 	}
-	/* offset */
-	while (*p == ' ')
-		p++;
-	if (!g2m_parse_hex(&p, &e->offset))
+	if (p >= limit || *p != ' ')
 		return 0;
-	/* dev and inode */
-	for (fields = 0; fields < 2; fields++) {
-		while (*p == ' ')
-			p++;
-		while (*p && *p != ' ' && *p != '\n')
-			p++;
-	}
-	while (*p == ' ')
+	p++;
+	if (!g2m_parse_hex(&p, limit, offset))
+		return 0;
+	if (p >= limit || *p != ' ')
+		return 0;
+	p++;
+	/* device major:minor, then the inode, both printed by the kernel. */
+	if (!g2m_parse_hex(&p, limit, &dev) || p >= limit || *p != ':')
+		return 0;
+	p++;
+	if (!g2m_parse_hex(&p, limit, &dev))
+		return 0;
+	if (p >= limit || *p != ' ')
+		return 0;
+	p++;
+	if (p >= limit || *p < '0' || *p > '9')
+		return 0;
+	while (p < limit && *p >= '0' && *p <= '9')
 		p++;
-	while (*p && *p != '\n' && (size_t)(out - e->path) + 1 < sizeof e->path)
-		*out++ = *p++;
-	*out = 0;
+	if (p < limit && *p != ' ')
+		return 0;
+	/*
+	 * The kernel pads the pathname column with spaces, so skip the
+	 * whole run; a pathname that itself starts with a space is
+	 * indistinguishable from that padding and loses it, as before.
+	 */
+	while (p < limit && *p == ' ')
+		p++;
+	if (path && pathsz) {
+		char *out = path;
+		int truncated = 0;
+
+		while (p < limit) {
+			if ((size_t)(out - path) + 1 < pathsz)
+				*out++ = *p;
+			else
+				truncated = 1;
+			p++;
+		}
+		*out = 0;
+		if (path_truncated)
+			*path_truncated = truncated;
+	} else if (path_truncated) {
+		*path_truncated = p < limit;
+	}
 	return 1;
 }
 
@@ -179,14 +249,15 @@ static int g2m_maps_snapshot_read(struct g2m_maps_snapshot *s)
 }
 
 /*
- * Call FN for every parsed line of the snapshot until FN returns nonzero.
- * The snapshot stays intact: one classification scans it several times.
+ * Call FN for every parsed line of the SIZE bytes at DATA until FN returns
+ * nonzero.  The buffer is read-only: one classification scans the snapshot
+ * several times, and test callers may pass any const maps content.
  */
-static void g2m_maps_snapshot_scan(const struct g2m_maps_snapshot *s,
+static void g2m_maps_snapshot_scan(const char *data, size_t size,
 				  g2m_maps_fn fn, void *arg)
 {
-	const char *p = s->data;
-	const char *end = s->data + s->len;
+	const char *p = data;
+	const char *end = data + size;
 
 	while (p < end) {
 		const char *nl = memchr(p, '\n', (size_t)(end - p));
@@ -194,12 +265,22 @@ static void g2m_maps_snapshot_scan(const struct g2m_maps_snapshot *s,
 		struct g2m_maps_entry e;
 		char line[G2M_MAPS_LINE];
 
-		if (len >= sizeof line)
-			len = sizeof line - 1;
-		memcpy(line, p, len);
-		line[len] = 0;
-		if (g2m_parse_maps_line(line, &e) && fn(&e, arg))
-			return;
+		/*
+		 * An overlong line is skipped, not parsed as its prefix:
+		 * the prefix can look like a valid mapping while the path
+		 * it names is cut off.  The next iteration resumes after
+		 * the newline.
+		 */
+		if (len < sizeof line) {
+			memcpy(line, p, len);
+			line[len] = 0;
+			if (g2m_parse_maps_line(line, len, &e.start, &e.end,
+					       &e.offset, &e.readable,
+					       &e.path_truncated, e.path,
+					       sizeof e.path)
+			    && fn(&e, arg))
+				return;
+		}
 		if (!nl)
 			return;
 		p = nl + 1;
@@ -231,6 +312,7 @@ static int g2m_mapping_scan(const struct g2m_maps_entry *e, void *arg)
 		return 0;
 	}
 	if (q->have_hit && !q->have_base && e->offset == 0
+	    && !e->path_truncated && !q->hit.path_truncated
 	    && strcmp(e->path, q->hit.path) == 0) {
 		q->base = *e;
 		q->have_base = 1;
@@ -261,14 +343,16 @@ static int g2m_mapping_for(const struct g2m_maps_snapshot *snap,
 
 	memset(&q, 0, sizeof q);
 	q.address = address;
-	g2m_maps_snapshot_scan(snap, g2m_mapping_scan, &q);
+	g2m_maps_snapshot_scan(snap->data, snap->len,
+				  g2m_mapping_scan, &q);
 	if (!q.have_hit || q.hit.path[0] != '/')
 		return 0;
 	if (q.hit.offset > q.hit.start)
 		return 0;
 	q.fallback = q.hit.start - q.hit.offset;
 	q.pass = 1;
-	g2m_maps_snapshot_scan(snap, g2m_mapping_scan, &q);
+	g2m_maps_snapshot_scan(snap->data, snap->len,
+				  g2m_mapping_scan, &q);
 	if (q.have_base && q.base.readable) {
 		*base_out = q.base.start;
 		*end_out = q.base.end;
@@ -317,7 +401,8 @@ static int g2m_range_readable(const struct g2m_maps_snapshot *snap,
 	memset(&q, 0, sizeof q);
 	q.address = address;
 	q.length = length;
-	g2m_maps_snapshot_scan(snap, g2m_range_scan, &q);
+	g2m_maps_snapshot_scan(snap->data, snap->len, g2m_range_scan,
+				  &q);
 	if (!q.found)
 		return 0;
 	if (end_out)
@@ -640,4 +725,57 @@ G2M_EXPORT int g2m_caller_is_glibc(const void *return_address)
 G2M_EXPORT void g2m_caller_class_reset(void)
 {
 	__atomic_add_fetch(&g2m_caller_cache_epoch, 1, __ATOMIC_ACQ_REL);
+}
+
+/*
+ * Test hooks (tests/caller_class.c).  A process cannot make the kernel
+ * print a hostile /proc/self/maps line, so the parser is reached directly.
+ * LEN excludes the newline.  g2m_test_caller_class_scan_maps runs the
+ * production snapshot scanner over LEN bytes of DATA and returns how many
+ * lines it accepted, which is where overlong-line skipping is observable.
+ */
+G2M_EXPORT int g2m_test_caller_class_parse_maps_line(
+	const char *line, size_t len, uintptr_t *start, uintptr_t *end,
+	uintptr_t *offset, int *readable, int *path_truncated,
+	char *path, size_t pathsz)
+{
+	struct g2m_maps_entry e;
+	int r = g2m_parse_maps_line(line, len, &e.start, &e.end, &e.offset,
+				   &e.readable, &e.path_truncated, path,
+				   pathsz);
+
+	if (!r)
+		return 0;
+	if (start)
+		*start = e.start;
+	if (end)
+		*end = e.end;
+	if (offset)
+		*offset = e.offset;
+	if (readable)
+		*readable = e.readable;
+	if (path_truncated)
+		*path_truncated = e.path_truncated;
+	return 1;
+}
+
+struct g2m_test_maps_count {
+	int count;
+};
+
+static int g2m_test_maps_count_line(const struct g2m_maps_entry *e, void *arg)
+{
+	struct g2m_test_maps_count *c = arg;
+
+	(void)e;
+	c->count++;
+	return 0;
+}
+
+G2M_EXPORT int g2m_test_caller_class_scan_maps(const char *data, size_t len)
+{
+	struct g2m_test_maps_count c = { 0 };
+
+	g2m_maps_snapshot_scan(data, len, g2m_test_maps_count_line, &c);
+	return c.count;
 }

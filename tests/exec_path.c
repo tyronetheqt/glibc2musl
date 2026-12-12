@@ -115,8 +115,13 @@ static void check_forwarded(const char *path)
 #define ELF_IMAGE 4096
 
 typedef int (*needs_glibc_fn)(uintptr_t, uintptr_t);
+typedef int (*parse_maps_fn)(const char *, size_t, uintptr_t *, uintptr_t *,
+			     uintptr_t *, int *, int *, char *, size_t);
+typedef int (*scan_maps_fn)(const char *, size_t);
 
 static needs_glibc_fn needs_glibc;
+static parse_maps_fn parse_maps;
+static scan_maps_fn scan_maps;
 
 struct elf_map {
 	void *region;
@@ -389,6 +394,136 @@ static void test_foreign_class(void)
 	check_elf_image(data, sizeof data, 0);
 }
 
+/*
+ * Hostile /proc/self/maps content through the parser and reader test
+ * hooks.  The kernel cannot be made to print malformed or overlong maps
+ * lines, so this is the only way to exercise those paths.
+ */
+#define TEST_MAPS_PATH 192
+
+struct parsed_maps {
+	uintptr_t start;
+	uintptr_t end;
+	uintptr_t offset;
+	int readable;
+	int truncated;
+};
+
+static int maps_parse(const char *line, size_t len, char *path, size_t pathsz,
+		      struct parsed_maps *p)
+{
+	memset(p, 0, sizeof *p);
+	return parse_maps(line, len, &p->start, &p->end, &p->offset,
+			  &p->readable, &p->truncated, path, pathsz);
+}
+
+static void expect_maps_line(const char *line, int want)
+{
+	struct parsed_maps p;
+	char path[TEST_MAPS_PATH];
+
+	CHECK(maps_parse(line, strlen(line), path, sizeof path, &p) == want);
+}
+
+static void test_maps_parser(void)
+{
+	struct parsed_maps p;
+	char path[TEST_MAPS_PATH];
+	char small[8];
+	char data[8192];
+	const char *good =
+		"7f000000-7f001000 r-xp 00001000 08:01 123456 /usr/lib/x.so";
+	const char *two =
+		"7f000000-7f001000 r-xp 0 00:00 0 /a\n"
+		"7f001000-7f002000 rw-p 0 00:00 0 /b\n";
+	size_t n;
+
+	CHECK(parse_maps != NULL);
+	CHECK(scan_maps != NULL);
+	if (!parse_maps || !scan_maps)
+		return;
+
+	/* Well-formed lines keep every field. */
+	CHECK(maps_parse(good, strlen(good), path, sizeof path, &p) == 1);
+	CHECK(p.start == (uintptr_t)0x7f000000);
+	CHECK(p.end == (uintptr_t)0x7f001000);
+	CHECK(p.offset == (uintptr_t)0x1000);
+	CHECK(p.readable == 1);
+	CHECK(p.truncated == 0);
+	CHECK(strcmp(path, "/usr/lib/x.so") == 0);
+
+	/* No pathname, a pathname with spaces, non-readable perms. */
+	expect_maps_line("7f002000-7f003000 rw-p 00000000 00:00 0", 1);
+	expect_maps_line("7f002000-7f003000 r--p 00000000 00:00 0 /tmp/a b", 1);
+	expect_maps_line("7f002000-7f003000 ---p 00000000 00:00 0 [stack]", 1);
+
+	/* Short, truncated and malformed lines. */
+	expect_maps_line("", 0);
+	expect_maps_line("7f000000-", 0);
+	expect_maps_line("7f000000-7f001000", 0);
+	expect_maps_line("7f000000-7f001000 r-xp", 0);
+	expect_maps_line("7f000000-7f001000 r-xp 0000", 0);
+	expect_maps_line("7f000000-7f001000 r-xp 0000 00:00", 0);
+	expect_maps_line("zzzzzzzz-7f001000 r-xp 0000 00:00 0", 0);
+	expect_maps_line("7f000000-zzzzzzzz r-xp 0000 00:00 0", 0);
+	expect_maps_line("7f001000-7f000000 r-xp 0000 00:00 0", 0);
+	expect_maps_line("7f000000-7f001000 r-xq 0000 00:00 0", 0);
+	expect_maps_line("7f000000-7f001000 r-xp 0000 0000 0", 0);
+	expect_maps_line("7f000000-7f001000 r-xp 0000 00:00 xyz", 0);
+
+	/* Overflowing hex fields are rejected, never wrapped. */
+	expect_maps_line("fffffffffffffffff-1000 r-xp 0 00:00 0", 0);
+	expect_maps_line("0-fffffffffffffffff r-xp 0 00:00 0", 0);
+	expect_maps_line("0-1000 r-xp fffffffffffffffff 00:00 0", 0);
+
+	/* The pathname is bounded by the caller's buffer. */
+	{
+		const char *longer =
+			"7f000000-7f001000 r-xp 0 00:00 0 /1234567890";
+		const char *exact =
+			"7f000000-7f001000 r-xp 0 00:00 0 /123456";
+
+		CHECK(maps_parse(longer, strlen(longer), small,
+				 sizeof small, &p) == 1);
+		CHECK(strcmp(small, "/123456") == 0);
+		CHECK(p.truncated == 1);
+		CHECK(maps_parse(exact, strlen(exact), small,
+				 sizeof small, &p) == 1);
+		CHECK(strcmp(small, "/123456") == 0);
+		CHECK(p.truncated == 0);
+	}
+
+	/* An 8 KiB line is rejected before its tail is read. */
+	n = (size_t)snprintf(data, sizeof data,
+			     "7f000000-7f001000 r-xp 00000000 00:00 0 /tmp/");
+	memset(data + n, 'a', sizeof data - n - 1);
+	data[sizeof data - 1] = 0;
+	CHECK(maps_parse(data, strlen(data), path, sizeof path, &p) == 0);
+
+	/* An embedded NUL is not a line terminator. */
+	memcpy(data, good, strlen(good) + 1);
+	n = strlen(good);
+	data[10] = 0;
+	CHECK(maps_parse(data, n, path, sizeof path, &p) == 0);
+
+	/* Reader: normal lines, with and without a final newline. */
+	CHECK(scan_maps(two, strlen(two)) == 2);
+	CHECK(scan_maps(two, strlen(two) - 1) == 2);
+
+	/*
+	 * An overlong line whose prefix is a complete, valid mapping must
+	 * be skipped as a whole, not parsed as that prefix; the following
+	 * line still counts.  The old prefix parser reported two here.
+	 */
+	n = (size_t)snprintf(data, sizeof data,
+			     "7f000000-7f001000 r-xp 00000000 00:00 0 /tmp/");
+	memset(data + n, 'a', 5000);
+	n += 5000;
+	memcpy(data + n, "\n7f001000-7f002000 rw-p 0 00:00 0 /b\n", 38);
+	CHECK(scan_maps(data, n + 38) == 1);
+	CHECK(scan_maps(data, n) == 0);
+}
+
 int main(void)
 {
 	const char *recorded = getenv("G2M_EXEC_PATH");
@@ -407,11 +542,16 @@ int main(void)
 
 	needs_glibc = (needs_glibc_fn)dlsym(RTLD_DEFAULT,
 					   "g2m_test_object_needs_glibc");
+	parse_maps = (parse_maps_fn)dlsym(
+		RTLD_DEFAULT, "g2m_test_exec_path_parse_maps_line");
+	scan_maps = (scan_maps_fn)dlsym(
+		RTLD_DEFAULT, "g2m_test_exec_path_scan_maps");
 	CHECK(needs_glibc != NULL);
 	if (needs_glibc) {
 		test_elf_reader();
 		test_foreign_class();
 	}
+	test_maps_parser();
 
 	/* The loader recorded the program path, and the hook returns it. */
 	CHECK(recorded != NULL);

@@ -65,6 +65,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -90,6 +91,13 @@ extern const ElfW(Ehdr) __ehdr_start;
  */
 static int run_as_interp;
 
+/*
+ * The original AT_PHDR/AT_PHENT/AT_PHNUM, saved before the rewrite below.
+ * When a prelink-style preloader (Wine's) is in charge, it maps the real
+ * program itself and these describe that program, not /proc/self/exe.
+ */
+static unsigned long interp_phdr, interp_phent, interp_phnum;
+
 int __wrap___libc_start_main(int (*)(int, char **, char **), int, char **,
 	void (*)(void), void (*)(void), void (*)(void));
 int __real___libc_start_main(int (*)(int, char **, char **), int, char **,
@@ -107,12 +115,16 @@ int __wrap___libc_start_main(int (*main_fn)(int, char **, char **), int argc,
 		if (auxv[0] == AT_BASE && auxv[1]) run_as_interp = 1;
 	if (run_as_interp)
 		for (auxv = (size_t *)(envp + 1); auxv[0]; auxv += 2) {
-			if (auxv[0] == AT_PHDR)
+			if (auxv[0] == AT_PHDR) {
+				interp_phdr = auxv[1];
 				auxv[1] = (size_t)&__ehdr_start + __ehdr_start.e_phoff;
-			else if (auxv[0] == AT_PHENT)
+			} else if (auxv[0] == AT_PHENT) {
+				interp_phent = auxv[1];
 				auxv[1] = __ehdr_start.e_phentsize;
-			else if (auxv[0] == AT_PHNUM)
+			} else if (auxv[0] == AT_PHNUM) {
+				interp_phnum = auxv[1];
 				auxv[1] = __ehdr_start.e_phnum;
+			}
 		}
 	return __real___libc_start_main(main_fn, argc, argv, init, fini, ldso);
 }
@@ -134,6 +146,399 @@ static int auxv_value(unsigned long type, unsigned long *val)
 	errno = 0;
 	*val = getauxval(type);
 	return errno == 0;
+}
+
+static char *concat3(const char *a, const char *b, const char *c);
+
+/*
+ * In-place handoff for prelink-style preloaders (Wine's wine{64,}-preloader).
+ *
+ * Wine's preloader is exec'd as the main program even though it is a static
+ * helper with no PT_INTERP of its own.  It reserves Wine's address space at
+ * fixed addresses, maps the real wine binary and that binary's ELF
+ * interpreter (us), then rewrites the auxiliary vector to describe the wine
+ * binary (AT_PHDR/AT_ENTRY) and the interpreter (AT_BASE), shifts argv, and
+ * jumps to our entry point.  It expects the interpreter to keep running in
+ * that address space as if the kernel had set it up.
+ *
+ * Re-exec'ing /proc/self/exe (which is the preloader) would run the
+ * preloader a second time with the shifted argv and discard every
+ * reservation it made, so when the auxiliary vector describes a program
+ * other than /proc/self/exe we instead map musl's loader into the existing
+ * address space and enter it as the interpreter of that program: musl then
+ * loads the wine binary's dependencies, applies its relocations, and jumps
+ * to AT_ENTRY, exactly as it would for a normal interpreter invocation.
+ */
+
+/* Auxiliary vector of the initial stack: argc, argv, envp, then the pairs. */
+static size_t *find_auxv(char **argv, int argc)
+{
+	char **envp = argv + argc + 1;
+
+	while (*envp) envp++;
+	return (size_t *)(envp + 1);
+}
+
+/*
+ * Does the saved auxiliary vector describe /proc/self/exe itself?  The
+ * kernel always derives AT_PHDR/AT_PHENT/AT_PHNUM from the program it
+ * exec'd, so in a plain interpreter invocation they match that file's
+ * header exactly.  A preloader that maps a different program and rewrites
+ * the vector breaks that identity.  Unreadable or hostile input keeps the
+ * old behaviour.
+ */
+static int auxv_describes_exe(void)
+{
+	int fd, match = 1;
+	ElfW(Ehdr) eh;
+	size_t i;
+
+	if (!interp_phdr) return 1;
+	fd = open("/proc/self/exe", O_RDONLY);
+	if (fd < 0) return 1;
+	if (pread(fd, &eh, sizeof eh, 0) != sizeof eh ||
+	    memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+	    eh.e_phentsize != sizeof(ElfW(Phdr)) ||
+	    eh.e_phnum == 0 || eh.e_phnum > 4096) {
+		close(fd);
+		return 1;
+	}
+	if (eh.e_phnum != interp_phnum || eh.e_phentsize != interp_phent) {
+		match = 0;
+	} else for (i = 0; i < eh.e_phnum; i++) {
+		ElfW(Phdr) ph;
+		off_t off = (off_t)(eh.e_phoff + i * sizeof ph);
+		if (pread(fd, &ph, sizeof ph, off) != sizeof ph) {
+			match = 1;	/* cannot verify: keep old path */
+			break;
+		}
+		if (memcmp(&ph, (void *)(interp_phdr + i * sizeof ph),
+			   sizeof ph)) {
+			match = 0;
+			break;
+		}
+	}
+	close(fd);
+	return match;
+}
+
+/*
+ * Can the saved program headers be handed to musl as an already-mapped main
+ * program?  musl computes the load address from PT_PHDR and reads the
+ * dynamic section from PT_DYNAMIC, so both (and a PT_LOAD) must be there.
+ */
+static int auxv_usable(void)
+{
+	const ElfW(Phdr) *ph = (const ElfW(Phdr) *)interp_phdr;
+	size_t i;
+	int has_phdr = 0, has_dynamic = 0, has_load = 0;
+
+	if (!interp_phdr || interp_phent != sizeof(ElfW(Phdr)) ||
+	    interp_phnum == 0 || interp_phnum > 1024)
+		return 0;
+	for (i = 0; i < interp_phnum; i++) {
+		if (ph[i].p_type == PT_PHDR) has_phdr = 1;
+		else if (ph[i].p_type == PT_DYNAMIC) has_dynamic = 1;
+		else if (ph[i].p_type == PT_LOAD) has_load = 1;
+	}
+	return has_phdr && has_dynamic && has_load;
+}
+
+/*
+ * Map an ELF loader into the current address space the way the kernel maps a
+ * PT_INTERP: every PT_LOAD at its p_vaddr, the tail of the last file page
+ * zeroed, and the bss backed by anonymous memory.  On success returns the
+ * load bias and the entry point.
+ */
+static int map_musl_loader(const char *path, unsigned long *base_out,
+			   unsigned long *entry_out)
+{
+	int fd;
+	ElfW(Ehdr) eh;
+	ElfW(Phdr) ph[64];
+	size_t page = (size_t)getpagesize();
+	size_t i, align = page, min_vaddr = ~(size_t)0, max_vaddr = 0;
+	size_t span, want, bias, mapped_start, mapped_end, res_end;
+	unsigned char *res, *base;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) return 0;
+	if (pread(fd, &eh, sizeof eh, 0) != sizeof eh ||
+	    memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+	    eh.e_ident[EI_CLASS] != (sizeof(void *) == 8 ? ELFCLASS64 :
+				     ELFCLASS32) || eh.e_type != ET_DYN ||
+	    eh.e_phentsize != sizeof(ElfW(Phdr)) ||
+	    eh.e_phnum == 0 || eh.e_phnum > sizeof ph / sizeof ph[0] ||
+	    pread(fd, ph, eh.e_phnum * sizeof ph[0], (off_t)eh.e_phoff) !=
+		    (ssize_t)(eh.e_phnum * sizeof ph[0])) {
+		close(fd);
+		return 0;
+	}
+	for (i = 0; i < eh.e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
+		if (ph[i].p_vaddr > SIZE_MAX - ph[i].p_memsz) {
+			close(fd);
+			return 0;
+		}
+		if (ph[i].p_align > align) align = ph[i].p_align;
+		if (ph[i].p_vaddr < min_vaddr) min_vaddr = ph[i].p_vaddr;
+		if (ph[i].p_vaddr + ph[i].p_memsz > max_vaddr)
+			max_vaddr = ph[i].p_vaddr + ph[i].p_memsz;
+	}
+	if (min_vaddr == ~(size_t)0 || max_vaddr <= min_vaddr ||
+	    max_vaddr > SIZE_MAX - page || (align & (align - 1))) {
+		close(fd);
+		return 0;
+	}
+	min_vaddr &= ~(page - 1);
+	max_vaddr = (max_vaddr + page - 1) & ~(page - 1);
+	span = max_vaddr - min_vaddr;
+	if (span > SIZE_MAX - align) {
+		close(fd);
+		return 0;
+	}
+
+	res = mmap(0, span + align, PROT_NONE,
+		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (res == MAP_FAILED) {
+		close(fd);
+		return 0;
+	}
+	res_end = (size_t)res + span + align;
+	want = (size_t)res;
+	if (want < min_vaddr) {
+		munmap(res, span + align);
+		close(fd);
+		return 0;
+	}
+	bias = ((want - min_vaddr) + align - 1) & ~(align - 1);
+	base = (unsigned char *)bias;
+	mapped_start = bias + min_vaddr;
+	mapped_end = bias + max_vaddr;
+	if (mapped_start > (size_t)res)
+		munmap(res, mapped_start - (size_t)res);
+	if (mapped_end < res_end)
+		munmap((void *)mapped_end, res_end - mapped_end);
+
+	for (i = 0; i < eh.e_phnum; i++) {
+		size_t start, file_end, alloc_end, off, fsz;
+		int prot;
+
+		if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
+		fsz = ph[i].p_filesz;
+		if (fsz > ph[i].p_memsz) fsz = ph[i].p_memsz;
+		start = bias + (ph[i].p_vaddr & ~(page - 1));
+		alloc_end = bias + ((ph[i].p_vaddr + ph[i].p_memsz +
+				     page - 1) & ~(page - 1));
+		file_end = start;
+		if (fsz) {
+			file_end = bias + ((ph[i].p_vaddr + fsz +
+					    page - 1) & ~(page - 1));
+			if (file_end > alloc_end) file_end = alloc_end;
+		}
+		prot = ((ph[i].p_flags & PF_R) ? PROT_READ : 0) |
+		       ((ph[i].p_flags & PF_W) ? PROT_WRITE : 0) |
+		       ((ph[i].p_flags & PF_X) ? PROT_EXEC : 0);
+		off = ph[i].p_offset & ~(page - 1);
+		if (file_end > start &&
+		    mmap((void *)start, file_end - start, prot,
+			 MAP_PRIVATE | MAP_FIXED, fd, (off_t)off) == MAP_FAILED)
+			goto fail;
+		if (fsz && ph[i].p_memsz > fsz) {
+			size_t zero = bias + ph[i].p_vaddr + fsz;
+			size_t zend = bias + ph[i].p_vaddr + ph[i].p_memsz;
+			if (zend > file_end) zend = file_end;
+			if (zend > zero) {
+				size_t zpage = zero & ~(page - 1);
+				if (!(prot & PROT_WRITE) &&
+				    mprotect((void *)zpage, page,
+					     prot | PROT_WRITE))
+					goto fail;
+				memset((void *)zero, 0, zend - zero);
+				if (!(prot & PROT_WRITE))
+					mprotect((void *)zpage, page, prot);
+			}
+		}
+		if (alloc_end > file_end &&
+		    mmap((void *)file_end, alloc_end - file_end, prot,
+			 MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0) ==
+			    MAP_FAILED)
+			goto fail;
+	}
+	close(fd);
+	*base_out = (unsigned long)base;
+	*entry_out = (unsigned long)base + eh.e_entry;
+	return 1;
+fail:
+	close(fd);
+	return 0;
+}
+
+/*
+ * Address to publish as AT_PHDR.  It is normally the preloader's table, but
+ * musl names itself after the main program's interpreter when PT_INTERP is
+ * present, and then looks for /etc/ld-musl-<arch>.path relative to that
+ * interpreter's directory instead of its own.  A private copy with
+ * PT_INTERP hidden keeps ldso.name at musl's default, so the normal path
+ * configuration is found, exactly as when the kernel invokes musl as the
+ * interpreter.  PT_PHDR is adjusted so musl still derives the true load
+ * address from the copy; on allocation failure the original table is used.
+ */
+static size_t handoff_phdr(void)
+{
+	ElfW(Phdr) *ph = (ElfW(Phdr) *)interp_phdr, *copy;
+	size_t i, base = 0;
+	int have_phdr = 0, have_interp = 0;
+
+	for (i = 0; i < interp_phnum; i++) {
+		if (ph[i].p_type == PT_PHDR) {
+			base = interp_phdr - ph[i].p_vaddr;
+			have_phdr = 1;
+		} else if (ph[i].p_type == PT_INTERP) {
+			have_interp = 1;
+		}
+	}
+	if (!have_phdr || !have_interp) return interp_phdr;
+	copy = malloc(interp_phnum * sizeof *copy);
+	if (!copy) return interp_phdr;
+	memcpy(copy, ph, interp_phnum * sizeof *copy);
+	for (i = 0; i < interp_phnum; i++) {
+		if (copy[i].p_type == PT_INTERP)
+			copy[i].p_type = PT_NULL;
+		else if (copy[i].p_type == PT_PHDR)
+			copy[i].p_vaddr = (ElfW(Addr))(size_t)copy - base;
+	}
+	return (size_t)copy;
+}
+
+/*
+ * Build the initial stack vector musl will see: argc/argv unchanged, the
+ * environment with LD_PRELOAD/LD_LIBRARY_PATH set to our values (replacing
+ * any inherited ones), and the auxiliary vector with AT_BASE pointing at the
+ * freshly mapped musl loader and the program headers restored to the ones
+ * the preloader supplied.
+ *
+ * The vector is written just below the current stack pointer so the program
+ * stack can keep growing down into the normal stack area.  Only small leaf
+ * calls may run after it is written: anything with a real stack frame would
+ * overwrite it (the margin covers the red zone and those leaves).  The
+ * LD_* strings are therefore left to the heap instead of being copied and
+ * freed here; this process is replaced right after, so they live as long as
+ * they are needed.
+ */
+static size_t *build_handoff_stack(int argc, char **argv,
+				   unsigned long musl_base,
+				   const char *preloads, const char *paths)
+{
+	extern char **environ;
+	size_t *auxv = find_auxv(argv, argc);
+	size_t i, nenv = 0, naux = 0, words, need, sp, *p, *buf;
+	size_t phdr_addr = handoff_phdr();
+	size_t pre_idx = SIZE_MAX, path_idx = SIZE_MAX;
+	char *pre_env, *path_env;
+
+	for (i = 0; environ[i]; i++) {
+		if (pre_idx == SIZE_MAX &&
+		    !strncmp(environ[i], "LD_PRELOAD=", 11))
+			pre_idx = i;
+		else if (path_idx == SIZE_MAX &&
+			 !strncmp(environ[i], "LD_LIBRARY_PATH=", 16))
+			path_idx = i;
+		nenv++;
+	}
+	while (auxv[2 * naux]) naux++;
+
+	pre_env = concat3("LD_PRELOAD=", preloads, NULL);
+	path_env = concat3("LD_LIBRARY_PATH=", paths, NULL);
+	if (!pre_env || !path_env) {
+		free(pre_env);
+		free(path_env);
+		return 0;
+	}
+	words = 1 + (size_t)(argc + 1) + (nenv + 3) + (2 * naux + 2);
+	need = words * sizeof(size_t);
+
+#if defined(__x86_64__)
+	__asm__ __volatile__("movq %%rsp, %0" : "=r"(sp));
+#else
+	__asm__ __volatile__("movl %%esp, %0" : "=r"(sp));
+#endif
+	buf = (size_t *)((sp - need - 512) & ~(size_t)15);
+
+	p = buf;
+	*p++ = (size_t)argc;
+	for (i = 0; i < (size_t)argc; i++) *p++ = (size_t)argv[i];
+	*p++ = 0;
+	for (i = 0; i < nenv; i++) {
+		if (i == pre_idx) {
+			*p++ = (size_t)pre_env;
+		} else if (i == path_idx) {
+			*p++ = (size_t)path_env;
+		} else if ((pre_idx != SIZE_MAX &&
+			    !strncmp(environ[i], "LD_PRELOAD=", 11)) ||
+			   (path_idx != SIZE_MAX &&
+			    !strncmp(environ[i], "LD_LIBRARY_PATH=", 16))) {
+			/* duplicate of a variable we already set */
+		} else {
+			*p++ = (size_t)environ[i];
+		}
+	}
+	if (pre_idx == SIZE_MAX) *p++ = (size_t)pre_env;
+	if (path_idx == SIZE_MAX) *p++ = (size_t)path_env;
+	*p++ = 0;
+	for (i = 0; i < naux; i++) {
+		size_t type = auxv[2 * i], val = auxv[2 * i + 1];
+
+		switch (type) {
+		case AT_BASE: val = musl_base; break;
+		case AT_PHDR: val = phdr_addr; break;
+		case AT_PHENT: val = interp_phent; break;
+		case AT_PHNUM: val = interp_phnum; break;
+		}
+		*p++ = type;
+		*p++ = val;
+	}
+	*p++ = AT_NULL;
+	*p++ = 0;
+	return buf;
+}
+
+static void __attribute__((noreturn))
+jump_to_loader(unsigned long entry, void *sp)
+{
+#if defined(__x86_64__)
+	__asm__ __volatile__("movq %0, %%rsp\n\tjmp *%1"
+			     : : "r"(sp), "r"(entry) : "memory");
+#else
+	__asm__ __volatile__("movl %0, %%esp\n\tjmp *%1"
+			     : : "r"(sp), "r"(entry) : "memory");
+#endif
+	__builtin_unreachable();
+}
+
+static void __attribute__((noreturn))
+handoff_to_musl(const char *musl_loader, const char *preloads, int argc,
+		char **argv, const char *paths)
+{
+	unsigned long base, entry;
+	size_t *sp;
+
+	if (!map_musl_loader(musl_loader, &base, &entry)) {
+		eprint("cannot map %s", musl_loader);
+		exit(127);
+	}
+	if (getenv("G2M_DEBUG")) {
+		eprint("preloader handoff to musl loader at %lx", base);
+		eprint("library path: %s", paths);
+		eprint("preload: %s", preloads);
+	}
+	/* Nothing with a real stack frame may run after build succeeds. */
+	sp = build_handoff_stack(argc, argv, base, preloads, paths);
+	if (!sp) {
+		eprint("out of memory");
+		exit(127);
+	}
+	jump_to_loader(entry, sp);
 }
 
 /*
@@ -252,6 +657,7 @@ int main(int argc, char **argv)
 	char *preloads = 0, *paths = 0;
 	char **newargv = 0;
 	int n = 0;
+	int handoff = 0;
 	int status = 127;
 	char default_loader[] = G2M_MUSL_LOADER;
 	char opt_preload[] = "--preload";
@@ -335,6 +741,12 @@ int main(int argc, char **argv)
 		first_arg = 0;
 		args_start = 1;
 		setenv("G2M_EXEC_PATH", prog, 1);
+		/* A preloader mapped a program other than /proc/self/exe and
+		 * jumped to us as its interpreter: re-exec'ing the exe would
+		 * lose the address space it prepared.  Continue into musl in
+		 * place instead (see handoff_to_musl). */
+		if (interp_phdr && auxv_usable() && !auxv_describes_exe())
+			handoff = 1;
 	}
 
 	/* An explicit G2M_MUSL_LOADER naming the program itself would make
@@ -369,6 +781,9 @@ int main(int argc, char **argv)
 	}
 	preloads = append_list(preloads, user_preload);
 	preloads = append_list(preloads, getenv("LD_PRELOAD"));
+
+	if (handoff)
+		handoff_to_musl(musl_loader, preloads, argc, argv, paths);
 
 	newargv = calloc((size_t)(argc - first_arg) + 16, sizeof(char *));
 	if (!newargv || !paths || !preloads || !prog) {

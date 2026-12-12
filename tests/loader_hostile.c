@@ -141,7 +141,8 @@ static int run_raw(char *const argv[], int *hang, int *sig)
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-enum { AUX_PATCH_NONE, AUX_PATCH_SECURE, AUX_PATCH_UID, AUX_PATCH_GID };
+enum { AUX_PATCH_NONE, AUX_PATCH_SECURE, AUX_PATCH_UID, AUX_PATCH_GID,
+	AUX_PATCH_PHNUM };
 
 static int peek_word(pid_t pid, unsigned long addr, unsigned long *out)
 {
@@ -174,7 +175,7 @@ static int run_auxv_patched(int patch, const char *path, const char *libdir,
 {
 	int pfd[2] = { -1, -1 };
 	pid_t pid;
-	int status = 0, rc = -1, patched = 0;
+	int status = 0, rc = -1, patched = 0, termsig = 0;
 	unsigned long sp, argc, p, type, val;
 	struct user_regs_struct regs;
 	int i;
@@ -234,6 +235,8 @@ static int run_auxv_patched(int patch, const char *path, const char *libdir,
 			nv = val + 1;
 		else if (type == AT_GID && patch == AUX_PATCH_GID)
 			nv = val + 1;
+		else if (type == AT_PHNUM && patch == AUX_PATCH_PHNUM)
+			nv = val + 1;
 		if (nv != val) {
 			if (poke_word(pid, p + 8, nv))
 				goto out;
@@ -255,9 +258,21 @@ static int run_auxv_patched(int patch, const char *path, const char *libdir,
 			rc = WEXITSTATUS(status);
 			break;
 		}
-		if (!WIFSTOPPED(status) ||
-		    ptrace(PTRACE_CONT, pid, 0, WSTOPSIG(status)) != 0)
+		if (WIFSIGNALED(status)) {
+			termsig = WTERMSIG(status);
 			break;
+		}
+		if (!WIFSTOPPED(status))
+			break;
+		/* An exec stop (the loader re-exec'ing) is a SIGTRAP
+		 * notification, not a signal to deliver. */
+		{
+			int sig = WSTOPSIG(status);
+			if (sig == SIGTRAP)
+				sig = 0;
+			if (ptrace(PTRACE_CONT, pid, 0, sig) != 0)
+				break;
+		}
 	}
 out:
 	if (pid > 0) {
@@ -267,7 +282,12 @@ out:
 	}
 	if (pfd[0] >= 0) {
 		ssize_t n = read(pfd[0], errbuf, errlen - 1);
-		errbuf[n > 0 ? (size_t)n : 0] = 0;
+		size_t off = n > 0 ? (size_t)n : 0;
+
+		errbuf[off] = 0;
+		if (termsig && off < errlen - 32)
+			snprintf(errbuf + off, errlen - off, " (signal %d)",
+				 termsig);
 		close(pfd[0]);
 	}
 	return rc;
@@ -377,6 +397,158 @@ static size_t build_interp_elf(unsigned char *buf, size_t cap)
 	memcpy(buf + ioff, interp, ilen);
 	return total;
 }
+
+/*
+ * Synthetic preloader support.
+ *
+ * Wine's preloader is a static helper that the wine binary execs as the main
+ * program.  It reserves Wine's address space, maps the wine binary and that
+ * binary's PT_INTERP (the loader stub), rewrites the auxiliary vector to
+ * describe both, shifts argv, and jumps to the stub.  /proc/self/exe stays
+ * the preloader, so the auxv AT_PHDR no longer matches it -- the property
+ * the stub uses to recognise the handoff.
+ *
+ * The probe below is the "wine binary" entry: it runs after the stub has
+ * handed the already-mapped program to musl in place, and only checks that
+ * AT_BASE now names a mapped ELF loader (musl).  It is written in assembly
+ * so it can be copied verbatim into a crafted ELF without relocations; it
+ * must not reference any data or libc function.
+ */
+#if defined(__x86_64__)
+__asm__(
+".text\n"
+".globl g2m_preloader_probe\n"
+".type g2m_preloader_probe,@function\n"
+"g2m_preloader_probe:\n"
+"	mov %rsp,%rsi\n"
+"	mov (%rsi),%rcx\n"		/* argc */
+"	lea 16(%rsi,%rcx,8),%rdx\n"	/* envp */
+"1:	cmpq $0,(%rdx)\n"
+"	je 2f\n"
+"	add $8,%rdx\n"
+"	jmp 1b\n"
+"2:	add $8,%rdx\n"			/* auxv */
+"3:	mov (%rdx),%rax\n"
+"	test %rax,%rax\n"
+"	je 9f\n"
+"	cmpq $7,%rax\n"			/* AT_BASE */
+"	je 4f\n"
+"	add $16,%rdx\n"
+"	jmp 3b\n"
+"4:	mov 8(%rdx),%rax\n"
+"	test %rax,%rax\n"
+"	je 9f\n"
+"	cmpl $0x464c457f,(%rax)\n"	/* ELF magic at AT_BASE */
+"	jne 9f\n"
+"	xor %edi,%edi\n"
+"	jmp 5f\n"
+"9:	mov $1,%edi\n"
+"5:	mov $60,%eax\n"			/* exit */
+"	syscall\n"
+"	hlt\n"
+".size g2m_preloader_probe,.-g2m_preloader_probe\n"
+".globl g2m_preloader_probe_end\n"
+"g2m_preloader_probe_end:\n");
+extern const unsigned char g2m_preloader_probe[], g2m_preloader_probe_end[];
+
+/* Build the synthetic preloader-like main program: ET_EXEC with one
+ * fixed-address PT_LOAD at 0x400000, PT_PHDR, PT_INTERP pointing at the
+ * loader stub, and a minimal PT_DYNAMIC (a one-entry hash table, a symbol
+ * table and a string table, since musl's dladdr() walks the main program's
+ * symbols).  The entry is the probe.  A PT_NULL entry pads the program
+ * header table so an auxv AT_PHNUM one larger than the file's e_phnum is
+ * still safe to parse. */
+static size_t build_preloader_elf(unsigned char *buf, size_t cap)
+{
+	enum { NPH = 5 };
+	const char *interp = loadpath;
+	size_t ilen = strlen(interp) + 1;
+	size_t phoff = sizeof(Elf64_Ehdr);
+	size_t ioff = phoff + NPH * sizeof(Elf64_Phdr);
+	size_t hoff = (ioff + ilen + 7) & ~(size_t)7;
+	size_t soff = hoff + 4 * sizeof(uint32_t);
+	size_t symoff = (soff + 1 + 7) & ~(size_t)7;
+	size_t doff = (symoff + sizeof(Elf64_Sym) + 7) & ~(size_t)7;
+	size_t dend = doff + 8 * sizeof(Elf64_Sxword);
+	size_t coff = (dend + 15) & ~(size_t)15;
+	size_t clen = (size_t)(g2m_preloader_probe_end - g2m_preloader_probe);
+	size_t total = (coff + clen + 0xfff) & ~(size_t)0xfff;
+	Elf64_Sxword *dyn;
+
+	if (total > cap)
+		return 0;
+	memset(buf, 0, total);
+	put_ehdr(buf, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		 EM_X86_64, 0x400000 + coff, phoff, sizeof(Elf64_Phdr), NPH);
+	put_phdr(buf + phoff + PH(0), PT_LOAD, PF_R | PF_X, 0, 0x400000,
+		 total, total, 0x1000);
+	put_phdr(buf + phoff + PH(1), PT_PHDR, PF_R, phoff,
+		 0x400000 + phoff, NPH * sizeof(Elf64_Phdr),
+		 NPH * sizeof(Elf64_Phdr), 8);
+	put_phdr(buf + phoff + PH(2), PT_INTERP, PF_R, ioff,
+		 0x400000 + ioff, ilen, ilen, 1);
+	put_phdr(buf + phoff + PH(3), PT_DYNAMIC, PF_R, doff,
+		 0x400000 + doff, dend - doff, dend - doff, 8);
+	put_phdr(buf + phoff + PH(4), PT_NULL, 0, 0, 0, 0, 0, 0);
+	memcpy(buf + ioff, interp, ilen);
+	{	/* nbucket, nchain, bucket[0], chain[0] */
+		uint32_t hash[4] = { 1, 1, 0, 0 };
+		memcpy(buf + hoff, hash, sizeof hash);
+	}
+	dyn = (Elf64_Sxword *)(buf + doff);
+	*dyn++ = DT_HASH;   *dyn++ = 0x400000 + hoff;
+	*dyn++ = DT_STRTAB; *dyn++ = 0x400000 + soff;
+	*dyn++ = DT_SYMTAB; *dyn++ = 0x400000 + symoff;
+	*dyn++ = DT_NULL;   *dyn++ = 0;
+	memcpy(buf + coff, g2m_preloader_probe, clen);
+	return total;
+}
+
+/* Run the synthetic preloader twice: as a plain interpreter invocation
+ * (control: the stub re-execs the program as a command, AT_BASE is 0 and
+ * the probe fails) and with AT_PHNUM patched under ptrace so the auxv no
+ * longer matches /proc/self/exe (the preloader handoff: the stub must
+ * continue into musl in place, leaving AT_BASE pointing at musl). */
+static void check_preloader_handoff(void)
+{
+	unsigned char b[8192];
+	char path[1024], err[512];
+	const char *libdir = getenv("G2M_LIBDIR");
+	size_t n = build_preloader_elf(b, sizeof b);
+	int fd, rc, hang, sig;
+
+	if (!libdir || !*libdir)
+		libdir = shimdir;
+	if (!n) {
+		CHECK(!"preloader ELF does not fit");
+		return;
+	}
+	snprintf(path, sizeof path, "%s/preloader-like", tmpdir);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	CHECK(fd >= 0);
+	if (fd < 0)
+		return;
+	CHECK(write(fd, b, n) == (ssize_t)n);
+	close(fd);
+	CHECK(chmod(path, 0755) == 0);
+
+	{
+		char *av[] = { path, NULL };
+		rc = run_argv(av, &hang, &sig);
+		CHECK(!hang);
+		CHECK(sig == 0);
+		CHECK(rc == 1);
+	}
+
+	rc = run_auxv_patched(AUX_PATCH_PHNUM, path, libdir, err, sizeof err);
+	CHECK(rc == 0);
+	if (rc != 0)
+		fprintf(stderr, "preloader handoff: rc=%d stderr=%s\n", rc, err);
+	unlink(path);
+}
+#else
+static void check_preloader_handoff(void) { }
+#endif
 
 /* A valid program reachable only through a 4095-byte path: readlink of
  * /proc/self/exe must fill PATH_MAX without being mistaken for truncation.
@@ -679,6 +851,8 @@ int main(void)
 			unlink(path);
 		}
 	}
+
+	check_preloader_handoff();
 
 	/* argv[0] == "" with --help must not crash. */
 	rc = run_argv(argv0, &hang, &sig);

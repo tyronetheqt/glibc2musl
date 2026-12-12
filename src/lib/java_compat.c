@@ -198,8 +198,15 @@ static void g2m_baseline_model(void)
  * real libgcc is known to be mapped.  No constructor is used deliberately:
  * running before libgcc is loaded would make its initializer's
  * "__cpu_vendor is already set" guard skip the full detection.
+ *
+ * musl's i386 do_init_fini calls init-array constructors with the stack only
+ * 4-byte aligned, but the x86 psABI lets GCC assume 16.  The 16-byte
+ * __cpu_model copies below then use movaps/movdqa on a misaligned stack and
+ * take #GP, so dlopen of e.g. libgallium (which pulls in libgcc_s) crashes
+ * here.  Realign the stack on entry; this is harmless on x86-64.
  */
-G2M_EXPORT int __cpu_indicator_init(void)
+G2M_EXPORT __attribute__((force_align_arg_pointer))
+int __cpu_indicator_init(void)
 {
 	if (!g2m_libgcc_init)
 		dl_iterate_phdr(g2m_cpu_scan_object, 0);

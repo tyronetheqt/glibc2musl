@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Composed the loader stub with preloader-style start-ups, hardened /proc/self/maps parsing, and fixed SSE stack alignment in __cpu_indicator_init.
 - Virtualized realpath of /proc/self/exe so Wine can locate its own directory under the shim.
 - Added the fenv family, i386 strtof128/strfromf128 without tf helpers, and AT_EXECFN virtualization.
 - Fixed i386 ucontext signal-mask and fpstate offsets and the makecontext trampoline; implemented nftw/ftw with glibc FTW_* semantics and exported __strndup.

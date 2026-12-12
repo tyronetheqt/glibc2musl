@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* libgcc's public model layout (gcc/common/config/i386/cpuinfo.h). */
 struct g2m_processor_model {
@@ -20,6 +22,46 @@ struct g2m_processor_model {
 	unsigned int subtype;
 	unsigned int features[1];
 };
+
+/*
+ * Call fn with the stack misaligned the way musl's i386 do_init_fini calls
+ * init-array constructors (4-byte aligned instead of the psABI's 16).  This
+ * is how libgallium's dlopen reaches __cpu_indicator_init through libgcc_s.
+ * Top-level assembly keeps the compiler's own call ABI from realigning the
+ * stack back up.
+ */
+#if defined(__x86_64__)
+__asm__(
+	".text\n"
+	".globl g2m_call_misaligned\n"
+	".type g2m_call_misaligned, @function\n"
+	"g2m_call_misaligned:\n"
+	"\tcall *%rdi\n"
+	"\tret\n"
+	".size g2m_call_misaligned, .-g2m_call_misaligned\n");
+#elif defined(__i386__)
+__asm__(
+	".text\n"
+	".globl g2m_call_misaligned\n"
+	".type g2m_call_misaligned, @function\n"
+	"g2m_call_misaligned:\n"
+	"\tcall *4(%esp)\n"
+	"\tret\n"
+	".size g2m_call_misaligned, .-g2m_call_misaligned\n");
+#endif
+
+#if defined(__x86_64__) || defined(__i386__)
+int g2m_call_misaligned(int (*fn)(void));
+#endif
+
+static int call_misaligned(int (*fn)(void))
+{
+#if defined(__x86_64__) || defined(__i386__)
+	return g2m_call_misaligned(fn);
+#else
+	return fn();
+#endif
+}
 
 int main(void)
 {
@@ -31,6 +73,8 @@ int main(void)
 	struct g2m_processor_model *model;
 	unsigned int vendor, features;
 	unsigned int eax, ebx, ecx, edx;
+	pid_t pid;
+	int status;
 
 	if (!libdir) {
 		puts("G2M_LIBDIR is not set");
@@ -49,6 +93,36 @@ int main(void)
 	model = (struct g2m_processor_model *)dlsym(handle, "__cpu_model");
 	if (!init || !model) {
 		puts("__cpu_indicator_init or __cpu_model is missing");
+		return 1;
+	}
+
+	/*
+	 * A misaligned caller must not crash.  The fixture cannot load a
+	 * libgcc_s that exports the versioned __cpu_indicator_init/
+	 * __cpu_model pair, so the movaps path inside the shim is not
+	 * reachable here, but the entry point's stack-realignment contract
+	 * is.  Run it in a child so a fault is a reported failure instead of
+	 * a dead test binary.
+	 */
+	pid = fork();
+	if (pid < 0) {
+		puts("fork failed");
+		return 1;
+	}
+	if (pid == 0)
+		_exit(call_misaligned(init) == 0 ? 0 : 2);
+	if (waitpid(pid, &status, 0) != pid) {
+		puts("waitpid failed");
+		return 1;
+	}
+	if (WIFSIGNALED(status)) {
+		printf("__cpu_indicator_init crashed with a misaligned stack: signal %d\n",
+		       WTERMSIG(status));
+		return 1;
+	}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		printf("__cpu_indicator_init failed with a misaligned stack: status %#x\n",
+		       status);
 		return 1;
 	}
 
