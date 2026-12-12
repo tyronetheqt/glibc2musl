@@ -25,6 +25,16 @@
  * returns G2M_EXEC_PATH when it is set; every other auxv entry is
  * forwarded to musl unchanged.
  *
+ * realpath is interposed for the same Wine use: musl's realpath resolves
+ * the kernel's loader target through an internal readlink call that
+ * classifies as musl, so the readlink hook above never sees it.  For the
+ * exact /proc exe paths realpath returns G2M_EXEC_PATH directly.  No
+ * caller classification is applied: the recorded path is the true program
+ * path for musl callers too, and canonicalize_file_name reaches realpath
+ * from musl-classified shim code.  The buffer contract is glibc's: the
+ * caller's buffer is returned when given, a malloc'd copy when NULL, and
+ * ENAMETOOLONG when the recorded path does not fit in PATH_MAX bytes.
+ *
  * The exec family is redirected as well.  Electron child processes re-exec
  * /proc/self/exe; without help the new program's pathname (and therefore its
  * $ORIGIN in the loader) is /proc/self, so bundled libraries next to the
@@ -821,6 +831,62 @@ G2M_EXPORT ssize_t readlinkat(int dirfd, const char *path, char *buf,
 		return -1;
 	}
 	return real(dirfd, path, buf, bufsiz);
+}
+
+
+static void *g2m_realpath_sym;
+
+/*
+ * realpath(3) of /proc/self/exe is how Wine locates its own directory.  The
+ * kernel target is the musl loader, and musl's realpath resolves it with an
+ * internal readlink call that classifies as musl, so interpose realpath
+ * itself.
+ *
+ * Classification rule: match by path alone, without a caller test.  The
+ * recorded path is the true program path for every caller (a musl caller is
+ * not given a different answer about the process's identity), and
+ * canonicalize_file_name reaches this function from musl-classified shim
+ * code.  Only the exact /proc exe paths are matched; every other path is
+ * forwarded unchanged.
+ *
+ * G2M_EXEC_PATH is already canonical - the loader records realpath(prog) or
+ * the kernel's /proc/self/exe target - so it is returned as recorded rather
+ * than resolved again.  realpathat is not exported by musl or glibc, so
+ * there is nothing else to interpose; __realpath_chk and
+ * canonicalize_file_name both call realpath and are covered by this hook.
+ */
+G2M_EXPORT char *realpath(const char *path, char *resolved)
+{
+	typedef char *(*g2m_realpath_fn)(const char *, char *);
+	const char *target;
+	size_t len;
+	g2m_realpath_fn real;
+
+	if (g2m_is_own_exe_path(path)) {
+		target = secure_getenv("G2M_EXEC_PATH");
+		if (target && target[0] == '/') {
+			len = strlen(target);
+			if (len >= PATH_MAX) {
+				errno = ENAMETOOLONG;
+				return NULL;
+			}
+			if (!resolved) {
+				resolved = malloc(len + 1);
+				if (!resolved) {
+					errno = ENOMEM;
+					return NULL;
+				}
+			}
+			memmove(resolved, target, len + 1);
+			return resolved;
+		}
+	}
+	real = (g2m_realpath_fn)g2m_next_sym(&g2m_realpath_sym, "realpath");
+	if (!real) {
+		errno = ENOSYS;
+		return NULL;
+	}
+	return real(path, resolved);
 }
 
 

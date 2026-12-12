@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Virtualized realpath of /proc/self/exe so Wine can locate its own directory under the shim.
 - Added the fenv family, i386 strtof128/strfromf128 without tf helpers, and AT_EXECFN virtualization.
 - Fixed i386 ucontext signal-mask and fpstate offsets and the makecontext trampoline; implemented nftw/ftw with glibc FTW_* semantics and exported __strndup.
 - Fixed i386 `mmap` ABI bridging: glibc callers pass a 32-bit `off_t` while

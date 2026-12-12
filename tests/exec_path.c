@@ -67,6 +67,22 @@ static unsigned long raw_auxval(unsigned long type)
 	return 0;
 }
 
+/*
+ * The canonical kernel target of /proc/self/exe.  The realpath hook only
+ * rewrites the exact /proc exe paths, so resolving the raw readlink target
+ * is forwarded and yields what an unvirtualized realpath would return.
+ */
+static int kernel_exe_realpath(char *out)
+{
+	char raw[PATH_MAX];
+	ssize_t n = raw_readlink("/proc/self/exe", raw, sizeof raw - 1);
+
+	if (n <= 0)
+		return -1;
+	raw[n] = 0;
+	return realpath(raw, out) ? 0 : -1;
+}
+
 /* The interposed call must behave exactly like the kernel for PATH. */
 static void check_forwarded(const char *path)
 {
@@ -424,6 +440,27 @@ int main(void)
 	      memcmp(buf, recorded, (size_t)n) == 0);
 	check_forwarded("/proc/1/exe");
 
+	/* realpath of the same paths reports the recorded program too. */
+	CHECK(realpath("/proc/self/exe", buf) == buf);
+	CHECK(recorded && strcmp(buf, recorded) == 0);
+	CHECK(realpath(pidpath, buf) == buf);
+	CHECK(recorded && strcmp(buf, recorded) == 0);
+	{
+		char *rp = realpath("/proc/self/exe", NULL);
+
+		CHECK(rp != NULL);
+		CHECK(recorded && rp && strcmp(rp, recorded) == 0);
+		free(rp);
+	}
+	/* canonicalize_file_name is implemented through realpath. */
+	{
+		char *rp = canonicalize_file_name("/proc/self/exe");
+
+		CHECK(rp != NULL);
+		CHECK(recorded && rp && strcmp(rp, recorded) == 0);
+		free(rp);
+	}
+
 	/* Truncation: at most BUFSIZ bytes, never a NUL terminator. */
 	CHECK(setenv("G2M_EXEC_PATH", longpath, 1) == 0);
 	len = strlen(longpath);
@@ -448,6 +485,26 @@ int main(void)
 	/* bufsiz 0 stores nothing and never returns the recorded path. */
 	n = readlink("/proc/self/exe", buf, 0);
 	CHECK(n <= 0);
+
+	/* A recorded path of PATH_MAX or more cannot be represented. */
+	{
+		char *huge = malloc(PATH_MAX + 1);
+
+		CHECK(huge != NULL);
+		if (huge) {
+			memset(huge, 'a', PATH_MAX);
+			huge[0] = '/';
+			huge[PATH_MAX] = 0;
+			CHECK(setenv("G2M_EXEC_PATH", huge, 1) == 0);
+			errno = 0;
+			CHECK(realpath("/proc/self/exe", buf) == NULL);
+			CHECK(errno == ENAMETOOLONG);
+			errno = 0;
+			CHECK(realpath("/proc/self/exe", NULL) == NULL);
+			CHECK(errno == ENAMETOOLONG);
+			free(huge);
+		}
+	}
 
 	/*
 	 * The hook reads G2M_EXEC_PATH with secure_getenv.  In this ordinary
@@ -474,10 +531,44 @@ int main(void)
 	unlink(link);
 	rmdir(dir);
 
+	/* realpath of any other path is forwarded unchanged. */
+	{
+		char cwd[PATH_MAX];
+
+		CHECK(getcwd(cwd, sizeof cwd) != NULL);
+		CHECK(realpath("/proc/self/cwd", buf) != NULL);
+		CHECK(strcmp(buf, cwd) == 0);
+		CHECK(realpath(".", buf) != NULL);
+		CHECK(strcmp(buf, cwd) == 0);
+	}
+	errno = 0;
+	CHECK(realpath(NULL, buf) == NULL);
+	CHECK(errno == EINVAL);
+	errno = 0;
+	CHECK(realpath("", buf) == NULL);
+	CHECK(errno == ENOENT);
+
 	/* Without the recorded path the hook forwards even for exe. */
 	CHECK(unsetenv("G2M_EXEC_PATH") == 0);
 	check_forwarded("/proc/self/exe");
 	check_forwarded(pidpath);
+	{
+		char want[PATH_MAX];
+		char *rp;
+
+		CHECK(kernel_exe_realpath(want) == 0);
+		CHECK(realpath("/proc/self/exe", buf) != NULL);
+		CHECK(strcmp(buf, want) == 0);
+		rp = realpath("/proc/self/exe", NULL);
+		CHECK(rp != NULL);
+		CHECK(rp && strcmp(rp, want) == 0);
+		free(rp);
+		/* A relative recorded value is not treated as a path. */
+		CHECK(setenv("G2M_EXEC_PATH", "relative/path", 1) == 0);
+		CHECK(realpath("/proc/self/exe", buf) != NULL);
+		CHECK(strcmp(buf, want) == 0);
+		CHECK(unsetenv("G2M_EXEC_PATH") == 0);
+	}
 
 	/*
 	 * Wine reads AT_EXECFN through getauxval.  The recorded path must
