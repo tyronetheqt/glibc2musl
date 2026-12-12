@@ -21,6 +21,12 @@
 #include <utmp.h>
 #include <utmpx.h>
 
+#ifdef __i386__
+/* __WORDSIZE_TIME64_COMPAT32 keeps utmp at the 32-bit-time layout. */
+_Static_assert(sizeof(struct utmp) == 384, "glibc i386 struct utmp");
+_Static_assert(sizeof(struct utmpx) == 384, "glibc i386 struct utmpx");
+#endif
+
 static int failures;
 
 static void check(int cond, const char *what)

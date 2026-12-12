@@ -115,7 +115,8 @@ struct etherent {
 #define	G2M_TTY_ON	0x01
 #define	G2M_TTY_SECURE	0x02
 
-/* Layouts checked against glibc 2.41 on x86-64. */
+/* Layouts checked against glibc 2.41: LP64 on x86-64, ILP32 on i386. */
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct passwd) == 48, "glibc x86-64 passwd layout");
 _Static_assert(offsetof(struct passwd, pw_gecos) == 24,
 	       "glibc x86-64 passwd layout");
@@ -136,6 +137,36 @@ _Static_assert(sizeof(struct etherent) == 16,
 	       "glibc x86-64 etherent layout");
 _Static_assert(offsetof(struct etherent, e_addr) == 8,
 	       "glibc x86-64 etherent layout");
+#else
+/*
+ * i386: pointers, size_t and long are 4 bytes.  Sources: struct passwd
+ * (nss/pwd.h), group (nss/grp.h), spwd (nss/shadow.h), aliasent
+ * (nss/aliases.h), sgrp (nss/gshadow.h), rpcent (inet/rpc/netdb.h),
+ * fstab (misc/fstab.h), ttyent (misc/ttyent.h) and etherent
+ * (include/netinet/ether.h).  struct ether_addr is 6 bytes, so
+ * etherent is padded to the 4-byte pointer alignment.
+ */
+_Static_assert(sizeof(struct passwd) == 28, "glibc i386 passwd layout");
+_Static_assert(offsetof(struct passwd, pw_gecos) == 16,
+	       "glibc i386 passwd layout");
+_Static_assert(sizeof(struct group) == 16, "glibc i386 group layout");
+_Static_assert(sizeof(struct spwd) == 36, "glibc i386 spwd layout");
+_Static_assert(sizeof(struct aliasent) == 16, "glibc i386 aliasent layout");
+_Static_assert(offsetof(struct aliasent, alias_local) == 12,
+	       "glibc i386 aliasent layout");
+_Static_assert(sizeof(struct sgrp) == 16, "glibc i386 sgrp layout");
+_Static_assert(sizeof(struct rpcent) == 12, "glibc i386 rpcent layout");
+_Static_assert(sizeof(struct fstab) == 28, "glibc i386 fstab layout");
+_Static_assert(offsetof(struct fstab, fs_freq) == 20,
+	       "glibc i386 fstab layout");
+_Static_assert(sizeof(struct ttyent) == 24, "glibc i386 ttyent layout");
+_Static_assert(offsetof(struct ttyent, ty_comment) == 20,
+	       "glibc i386 ttyent layout");
+_Static_assert(sizeof(struct etherent) == 12,
+	       "glibc i386 etherent layout");
+_Static_assert(offsetof(struct etherent, e_addr) == 4,
+	       "glibc i386 etherent layout");
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Parser primitives (adapted from files-parse.c)                      */

@@ -116,6 +116,12 @@ g2m_fatal (const char *message)
 /*
  * Layout from glibc's include/scratch_buffer.h.  The union keeps the
  * inline area aligned for any type and 1024 bytes large.
+ *
+ * glibc's max_align_t on i386 has alignment 16 because GCC's <stddef.h>
+ * adds a __float128 member on that target; musl's own max_align_t only
+ * has alignment 8.  The inline area is therefore forced to 16-byte
+ * alignment so the mirror matches glibc (1040 bytes, __space at 16) on
+ * both targets instead of silently moving __space to 8 on i386.
  */
 struct scratch_buffer
 {
@@ -125,17 +131,25 @@ struct scratch_buffer
 	{
 		max_align_t __align;
 		char __c[1024];
-	} __space;
+	} __space __attribute__ ((aligned (16)));
 };
 
 _Static_assert (offsetof (struct scratch_buffer, data) == 0,
 		"scratch_buffer data offset");
+#if G2M_WORDSIZE == 64
 _Static_assert (offsetof (struct scratch_buffer, length) == 8,
-		"scratch_buffer length offset");
+		"glibc x86-64 scratch_buffer length offset");
 _Static_assert (offsetof (struct scratch_buffer, __space) == 16,
-		"scratch_buffer space offset");
+		"glibc x86-64 scratch_buffer space offset");
+#else
+/* i386: data 0, length 4, then the 16-aligned 1024-byte inline area. */
+_Static_assert (offsetof (struct scratch_buffer, length) == 4,
+		"glibc i386 scratch_buffer length offset");
+_Static_assert (offsetof (struct scratch_buffer, __space) == 16,
+		"glibc i386 scratch_buffer space offset");
+#endif
 _Static_assert (sizeof (struct scratch_buffer) == 1040,
-		"scratch_buffer size");
+		"glibc scratch_buffer size");
 
 static void
 scratch_buffer_init (struct scratch_buffer *buffer)
@@ -277,9 +291,16 @@ struct alloc_buffer
 
 _Static_assert (offsetof (struct alloc_buffer, __alloc_buffer_current) == 0,
 		"alloc_buffer current offset");
+#if G2M_WORDSIZE == 64
 _Static_assert (offsetof (struct alloc_buffer, __alloc_buffer_end) == 8,
-		"alloc_buffer end offset");
-_Static_assert (sizeof (struct alloc_buffer) == 16, "alloc_buffer size");
+		"glibc x86-64 alloc_buffer end offset");
+_Static_assert (sizeof (struct alloc_buffer) == 16, "glibc x86-64 alloc_buffer size");
+#else
+/* i386: two uintptr_t fields are 4 bytes each. */
+_Static_assert (offsetof (struct alloc_buffer, __alloc_buffer_end) == 4,
+		"glibc i386 alloc_buffer end offset");
+_Static_assert (sizeof (struct alloc_buffer) == 8, "glibc i386 alloc_buffer size");
+#endif
 
 #define G2M_ALLOC_BUFFER_INVALID_POINTER ((uintptr_t) 0)
 
@@ -407,13 +428,26 @@ struct dynarray_finalize_result
 
 _Static_assert (offsetof (struct dynarray_header, used) == 0,
 		"dynarray_header used offset");
+#if G2M_WORDSIZE == 64
 _Static_assert (offsetof (struct dynarray_header, allocated) == 8,
-		"dynarray_header allocated offset");
+		"glibc x86-64 dynarray_header allocated offset");
 _Static_assert (offsetof (struct dynarray_header, array) == 16,
-		"dynarray_header array offset");
-_Static_assert (sizeof (struct dynarray_header) == 24, "dynarray_header size");
+		"glibc x86-64 dynarray_header array offset");
+_Static_assert (sizeof (struct dynarray_header) == 24,
+		"glibc x86-64 dynarray_header size");
 _Static_assert (sizeof (struct dynarray_finalize_result) == 16,
-		"dynarray_finalize_result size");
+		"glibc x86-64 dynarray_finalize_result size");
+#else
+/* i386: size_t and pointers are 4 bytes. */
+_Static_assert (offsetof (struct dynarray_header, allocated) == 4,
+		"glibc i386 dynarray_header allocated offset");
+_Static_assert (offsetof (struct dynarray_header, array) == 8,
+		"glibc i386 dynarray_header array offset");
+_Static_assert (sizeof (struct dynarray_header) == 12,
+		"glibc i386 dynarray_header size");
+_Static_assert (sizeof (struct dynarray_finalize_result) == 8,
+		"glibc i386 dynarray_finalize_result size");
+#endif
 
 static bool
 dynarray_error (struct dynarray_header *list)

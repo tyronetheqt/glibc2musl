@@ -1,15 +1,23 @@
 /*
- * glibc-compatible ucontext for x86_64.
+ * glibc-compatible ucontext.
  *
  * getcontext(), setcontext() and swapcontext() are implemented in
- * ucontext_x86_64.S; makecontext() and the stack setup live here.
+ * ucontext_x86_64.S / ucontext_i386.S; makecontext() and the stack setup
+ * live here on x86_64 and in ucontext_i386.S on i386.
  *
- * The context layout is glibc's public x86_64 ABI.  musl's
+ * x86_64: the context layout is glibc's public x86_64 ABI.  musl's
  * <signal.h> describes the same prefix of the structure, so contexts
  * created here work with either libc's headers.  The trailing CET
  * shadow-stack area (__ssp) of glibc's ucontext_t is deliberately not
  * touched: it is zero-initialised by callers and only used when the
  * process runs with shadow stacks enabled.
+ *
+ * i386: Linux glibc and musl share the same prefix (uc_flags, uc_link,
+ * uc_stack, uc_mcontext with 19 gregs and an fpregs pointer, uc_sigmask,
+ * __fpregs_mem); glibc only appends its 16-byte CET __ssp area, which is
+ * also left untouched.  One context object therefore serves both libcs
+ * and no caller classification is needed.  See ucontext_i386.S for the
+ * offset table.
  *
  * makecontext() is adapted from the GNU C Library's x86-64
  * <sysdeps/unix/sysv/linux/x86_64/makecontext.c>.
@@ -45,6 +53,30 @@
 #include <stdint.h>
 #include <ucontext.h>
 
+#if defined(__i386__)
+/* glibc's greg indices (i386), shared with ucontext_i386.S. */
+enum {
+	G2M_REG_GS = 0,
+	G2M_REG_FS,
+	G2M_REG_ES,
+	G2M_REG_DS,
+	G2M_REG_EDI,
+	G2M_REG_ESI,
+	G2M_REG_EBP,
+	G2M_REG_ESP,
+	G2M_REG_EBX,
+	G2M_REG_EDX,
+	G2M_REG_ECX,
+	G2M_REG_EAX,
+	G2M_REG_TRAPNO,
+	G2M_REG_ERR,
+	G2M_REG_EIP,
+	G2M_REG_CS,
+	G2M_REG_EFL,
+	G2M_REG_UESP,
+	G2M_REG_SS
+};
+#else
 /* glibc's greg indices (x86_64), shared with ucontext_x86_64.S. */
 enum {
 	G2M_REG_R8 = 0,
@@ -71,7 +103,35 @@ enum {
 	G2M_REG_OLDMASK,
 	G2M_REG_CR2
 };
+#endif
 
+#if defined(__i386__)
+/* The offsets hard-coded in ucontext_i386.S must match the headers.
+ * Everything up to __fpregs_mem is shared with glibc's Linux i386 ABI. */
+_Static_assert(offsetof(ucontext_t, uc_mcontext) == 20,
+	       "ucontext_t layout mismatch");
+_Static_assert(offsetof(ucontext_t, uc_mcontext)
+	       + offsetof(mcontext_t, gregs) == 20,
+	       "ucontext_t gregs offset mismatch");
+_Static_assert(sizeof(((mcontext_t *)0)->gregs) == 19 * sizeof(int),
+	       "ucontext_t gregset_t size mismatch");
+_Static_assert(offsetof(ucontext_t, uc_mcontext)
+	       + offsetof(mcontext_t, fpregs) == 96,
+	       "ucontext_t fpregs offset mismatch");
+_Static_assert(offsetof(ucontext_t, uc_mcontext)
+	       + offsetof(mcontext_t, oldmask) == 100,
+	       "ucontext_t oldmask offset mismatch");
+_Static_assert(offsetof(ucontext_t, uc_mcontext)
+	       + offsetof(mcontext_t, cr2) == 104,
+	       "ucontext_t cr2 offset mismatch");
+_Static_assert(offsetof(ucontext_t, uc_sigmask) == 108,
+	       "ucontext_t uc_sigmask offset mismatch");
+_Static_assert(offsetof(ucontext_t, __fpregs_mem) == 236,
+	       "ucontext_t __fpregs_mem offset mismatch");
+_Static_assert(offsetof(ucontext_t, __fpregs_mem) + 112
+	       <= sizeof(ucontext_t),
+	       "ucontext_t fpstate does not fit");
+#else
 /* Trampoline at the base of a makecontext() stack (ucontext_x86_64.S). */
 extern void __g2m_start_context(void);
 
@@ -93,7 +153,9 @@ _Static_assert(offsetof(ucontext_t, uc_sigmask) == 296,
 	       "ucontext_t uc_sigmask offset mismatch");
 _Static_assert(offsetof(ucontext_t, __fpregs_mem) == 424,
 	       "ucontext_t __fpregs_mem offset mismatch");
+#endif
 
+#if defined(__x86_64__)
 /*
  * void makecontext (ucontext_t *ucp, void (*func) (), int argc, ...)
  *
@@ -166,3 +228,4 @@ G2M_EXPORT void makecontext(ucontext_t *ucp, void (*func)(), int argc, ...)
 /* glibc exports the double-underscore names as well. */
 G2M_EXPORT void __makecontext(ucontext_t *ucp, void (*func)(), int argc, ...)
 	__attribute__((alias("makecontext")));
+#endif /* __x86_64__ */

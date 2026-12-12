@@ -39,6 +39,19 @@
 #define PATH_MAX 4096
 #endif
 
+/*
+ * i386: the shim interposes glibc's 32-bit-off_t fseeko, so internal code
+ * must use musl's 64-bit implementation explicitly (the call would
+ * otherwise pass an 8-byte off_t where the interposer reads 4).
+ */
+#if G2M_WORDSIZE == 32
+extern int g2m_fseeko64_native(FILE *, off_t, int)
+	__attribute__((visibility("hidden")));
+#define G2M_FSEEKO(f, o, w) g2m_fseeko64_native((f), (o), (w))
+#else
+#define G2M_FSEEKO(f, o, w) fseeko((f), (o), (w))
+#endif
+
 #define G2M_UT_LINESIZE 32
 #define G2M_UT_NAMESIZE 32
 #define G2M_UT_HOSTSIZE 256
@@ -190,6 +203,22 @@ static const char *g2m_wtmp_path(void)
 	return (path != NULL && *path != '\0') ? path : G2M_PATH_WTMP;
 }
 
+/*
+ * ut_tv is always the 32-bit-time compatibility layout (glibc defines
+ * __WORDSIZE_TIME64_COMPAT32 on i386 as well as x86-64), while musl's
+ * gettimeofday yields a 64-bit timeval on i386.  Store the low 32 bits,
+ * exactly what glibc's own logwtmp does with its timeval.
+ */
+static void g2m_utmp_set_tv(struct g2m_utmp *ut)
+{
+	struct timeval tv;
+
+	if (gettimeofday(&tv, NULL) == 0) {
+		ut->ut_tv.tv_sec = (uint32_t)tv.tv_sec;
+		ut->ut_tv.tv_usec = (int32_t)tv.tv_usec;
+	}
+}
+
 static void g2m_copy_field(char *dst, const char *src, size_t size)
 {
 	size_t len = 0;
@@ -206,7 +235,7 @@ G2M_EXPORT void setutent(void)
 {
 	pthread_mutex_lock(&g2m_utmp_lock);
 	if (g2m_utmp_open(1) == 0) {
-		fseeko(g2m_utmp_stream, 0, SEEK_SET);
+		G2M_FSEEKO(g2m_utmp_stream, 0, SEEK_SET);
 		clearerr(g2m_utmp_stream);
 	}
 	pthread_mutex_unlock(&g2m_utmp_lock);
@@ -314,7 +343,7 @@ G2M_EXPORT struct g2m_utmp *pututline(const struct g2m_utmp *utmp)
 		goto out;
 	}
 
-	if (fseeko(g2m_utmp_stream, 0, SEEK_SET) != 0)
+	if (G2M_FSEEKO(g2m_utmp_stream, 0, SEEK_SET) != 0)
 		goto out;
 	clearerr(g2m_utmp_stream);
 	while (fread(&tmp, sizeof tmp, 1, g2m_utmp_stream) == 1) {
@@ -326,10 +355,10 @@ G2M_EXPORT struct g2m_utmp *pututline(const struct g2m_utmp *utmp)
 	}
 
 	if (found) {
-		if (fseeko(g2m_utmp_stream, pos, SEEK_SET) != 0)
+		if (G2M_FSEEKO(g2m_utmp_stream, pos, SEEK_SET) != 0)
 			goto out;
 	} else {
-		if (fseeko(g2m_utmp_stream, 0, SEEK_END) != 0)
+		if (G2M_FSEEKO(g2m_utmp_stream, 0, SEEK_END) != 0)
 			goto out;
 	}
 
@@ -497,7 +526,6 @@ G2M_EXPORT void updwtmp(const char *file, const struct g2m_utmp *utmp)
 G2M_EXPORT void logwtmp(const char *line, const char *name, const char *host)
 {
 	struct g2m_utmp ut;
-	struct timeval tv;
 
 	memset(&ut, 0, sizeof ut);
 	ut.ut_type = (name != NULL && *name != '\0') ? G2M_USER_PROCESS
@@ -509,10 +537,7 @@ G2M_EXPORT void logwtmp(const char *line, const char *name, const char *host)
 		g2m_copy_field(ut.ut_user, name, G2M_UT_NAMESIZE);
 	if (host != NULL)
 		g2m_copy_field(ut.ut_host, host, G2M_UT_HOSTSIZE);
-	if (gettimeofday(&tv, NULL) == 0) {
-		ut.ut_tv.tv_sec = (uint32_t)tv.tv_sec;
-		ut.ut_tv.tv_usec = (int32_t)tv.tv_usec;
-	}
+	g2m_utmp_set_tv(&ut);
 	updwtmp(g2m_wtmp_path(), &ut);
 }
 
@@ -527,7 +552,6 @@ G2M_EXPORT void login(const struct g2m_utmp *entry)
 G2M_EXPORT int logout(const char *line)
 {
 	struct g2m_utmp found, *entry;
-	struct timeval tv;
 	int ret = -1;
 
 	if (line == NULL)
@@ -546,10 +570,7 @@ G2M_EXPORT int logout(const char *line)
 
 	if (ret == 0) {
 		found.ut_type = G2M_DEAD_PROCESS;
-		if (gettimeofday(&tv, NULL) == 0) {
-			found.ut_tv.tv_sec = (uint32_t)tv.tv_sec;
-			found.ut_tv.tv_usec = (int32_t)tv.tv_usec;
-		}
+		g2m_utmp_set_tv(&found);
 		pututline(&found);
 		updwtmp(g2m_wtmp_path(), &found);
 	}

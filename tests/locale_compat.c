@@ -25,16 +25,31 @@
 
 /* The glibc headers themselves must describe the layout the shim builds:
  * 13 data pointers, the three ctype tables, then 13 name pointers. */
+#if defined(__x86_64__)
 _Static_assert(offsetof(struct __locale_struct, __ctype_b) == 0x68,
-	       "glibc __ctype_b offset");
+	       "glibc x86-64 __ctype_b offset");
 _Static_assert(offsetof(struct __locale_struct, __ctype_tolower) == 0x70,
-	       "glibc __ctype_tolower offset");
+	       "glibc x86-64 __ctype_tolower offset");
 _Static_assert(offsetof(struct __locale_struct, __ctype_toupper) == 0x78,
-	       "glibc __ctype_toupper offset");
+	       "glibc x86-64 __ctype_toupper offset");
 _Static_assert(offsetof(struct __locale_struct, __names) == 0x80,
-	       "glibc __names offset");
+	       "glibc x86-64 __names offset");
 _Static_assert(sizeof(struct __locale_struct) == 232,
-	       "glibc locale_t size");
+	       "glibc x86-64 locale_t size");
+#else
+/* i386: 13 four-byte pointers, then the ctype tables at 52/56/60 and
+ * __names at 64; 116 bytes total. */
+_Static_assert(offsetof(struct __locale_struct, __ctype_b) == 52,
+	       "glibc i386 __ctype_b offset");
+_Static_assert(offsetof(struct __locale_struct, __ctype_tolower) == 56,
+	       "glibc i386 __ctype_tolower offset");
+_Static_assert(offsetof(struct __locale_struct, __ctype_toupper) == 60,
+	       "glibc i386 __ctype_toupper offset");
+_Static_assert(offsetof(struct __locale_struct, __names) == 64,
+	       "glibc i386 __names offset");
+_Static_assert(sizeof(struct __locale_struct) == 116,
+	       "glibc i386 locale_t size");
+#endif
 
 static int failures;
 

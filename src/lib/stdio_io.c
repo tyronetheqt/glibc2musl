@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,47 @@
 
 /* Opaque glibc stream type used by the list-management entry points. */
 struct _IO_FILE_plus;
+
+/*
+ * i386: glibc's off_t is 32-bit while musl's is 64-bit, so the _IO_ seek
+ * entry points keep the caller's width and use musl's real functions
+ * through helpers from stdio.c.  On x86-64 both are off_t and the macros
+ * below are the plain calls.
+ */
+#if G2M_WORDSIZE == 32
+typedef int32_t g2m_caller_off_t;
+extern off_t g2m_ftello64_native(FILE *)
+	__attribute__((visibility("hidden")));
+extern int g2m_fseeko64_native(FILE *, off_t, int)
+	__attribute__((visibility("hidden")));
+extern int g2m_stat_to_caller(const struct stat *, void *)
+	__attribute__((visibility("hidden")));
+extern int g2m_fgetpos_native(FILE *, void *)
+	__attribute__((visibility("hidden")));
+extern int g2m_fsetpos_native(FILE *, const void *)
+	__attribute__((visibility("hidden")));
+extern int g2m_fpos_to_caller(const void *, void *)
+	__attribute__((visibility("hidden")));
+extern void g2m_fpos_from_caller(const void *, void *)
+	__attribute__((visibility("hidden")));
+#define G2M_FTELL(fp) g2m_ftello64_native(fp)
+#define G2M_FSEEK(fp, off, dir) g2m_fseeko64_native(fp, (off), (dir))
+#else
+typedef off_t g2m_caller_off_t;
+#define G2M_FTELL(fp) ftello(fp)
+#define G2M_FSEEK(fp, off, dir) fseeko(fp, (off), (dir))
+#endif
+
+static g2m_caller_off_t g2m_off_to_caller(off_t v)
+{
+#if G2M_WORDSIZE == 32
+	if (v > INT32_MAX || v < INT32_MIN) {
+		errno = EOVERFLOW;
+		return (g2m_caller_off_t)-1;
+	}
+#endif
+	return (g2m_caller_off_t)v;
+}
 
 /*
  * musl's stdio_ext read-buffer introspection (stdio_ext.h is not installed
@@ -68,12 +110,35 @@ G2M_EXPORT FILE *_IO_fopen(const char *filename, const char *mode)
 
 G2M_EXPORT int _IO_fgetpos(FILE *fp, fpos_t *pos)
 {
+#if G2M_WORDSIZE == 32
+	/* The caller's fpos_t is glibc's 12-byte object; the native one is
+	   16 bytes and must be converted, not written through. */
+	fpos_t native;
+	int r = g2m_fgetpos_native(fp, &native);
+
+	if (r != 0)
+		return r;
+	r = g2m_fpos_to_caller(&native, pos);
+	if (r != 0) {
+		errno = r;
+		return -1;
+	}
+	return 0;
+#else
 	return fgetpos(fp, pos);
+#endif
 }
 
 G2M_EXPORT int _IO_fsetpos(FILE *fp, const fpos_t *pos)
 {
+#if G2M_WORDSIZE == 32
+	fpos_t native;
+
+	g2m_fpos_from_caller(pos, &native);
+	return g2m_fsetpos_native(fp, &native);
+#else
 	return fsetpos(fp, pos);
+#endif
 }
 
 G2M_EXPORT long int _IO_ftell(FILE *fp)
@@ -365,17 +430,17 @@ G2M_EXPORT int _IO_sputbackc(FILE *fp, int c)
  */
 G2M_EXPORT int _IO_sungetc(FILE *fp)
 {
-	off_t pos = ftello(fp);
+	off_t pos = G2M_FTELL(fp);
 	int c;
 
 	if (pos <= 0)
 		return EOF;
-	if (fseeko(fp, pos - 1, SEEK_SET) != 0)
+	if (G2M_FSEEK(fp, pos - 1, SEEK_SET) != 0)
 		return EOF;
 	c = getc(fp);
 	if (c == EOF)
 		return EOF;
-	if (fseeko(fp, pos - 1, SEEK_SET) != 0)
+	if (G2M_FSEEK(fp, pos - 1, SEEK_SET) != 0)
 		return EOF;
 	return c;
 }
@@ -715,7 +780,15 @@ G2M_EXPORT ssize_t _IO_file_write(FILE *fp, const void *buf, ssize_t n)
 
 G2M_EXPORT int _IO_file_stat(FILE *fp, void *st)
 {
+#if G2M_WORDSIZE == 32
+	struct stat native;
+
+	if (fstat(fileno(fp), &native) != 0)
+		return -1;
+	return g2m_stat_to_caller(&native, st);
+#else
 	return fstat(fileno(fp), (struct stat *)st);
+#endif
 }
 
 G2M_EXPORT int _IO_file_sync(FILE *fp)
@@ -823,47 +896,47 @@ G2M_EXPORT void _IO_wsetb(FILE *fp, wchar_t *b, wchar_t *eb, int a)
 	errno = ENOTSUP;
 }
 
-G2M_EXPORT off_t _IO_file_seek(FILE *fp, off_t offset, int dir)
+G2M_EXPORT g2m_caller_off_t _IO_file_seek(FILE *fp, g2m_caller_off_t offset, int dir)
 {
-	if (fseeko(fp, offset, dir) != 0)
-		return (off_t)-1;
-	return (off_t)ftello(fp);
+	if (G2M_FSEEK(fp, offset, dir) != 0)
+		return (g2m_caller_off_t)-1;
+	return g2m_off_to_caller(G2M_FTELL(fp));
 }
 
-G2M_EXPORT off_t _IO_file_seekoff(FILE *fp, off_t offset, int dir, int mode)
+G2M_EXPORT g2m_caller_off_t _IO_file_seekoff(FILE *fp, g2m_caller_off_t offset, int dir, int mode)
 {
 	if (mode == 0)
-		return (off_t)ftello(fp);
-	if (fseeko(fp, offset, dir) != 0)
-		return (off_t)-1;
-	return (off_t)ftello(fp);
+		return g2m_off_to_caller(G2M_FTELL(fp));
+	if (G2M_FSEEK(fp, offset, dir) != 0)
+		return (g2m_caller_off_t)-1;
+	return g2m_off_to_caller(G2M_FTELL(fp));
 }
 
-G2M_EXPORT off_t _IO_seekoff(FILE *fp, off_t offset, int dir, int mode)
+G2M_EXPORT g2m_caller_off_t _IO_seekoff(FILE *fp, g2m_caller_off_t offset, int dir, int mode)
 {
 	if (mode == 0)
-		return (off_t)ftello(fp);
-	if (fseeko(fp, offset, dir) != 0)
-		return (off_t)-1;
-	return (off_t)ftello(fp);
+		return g2m_off_to_caller(G2M_FTELL(fp));
+	if (G2M_FSEEK(fp, offset, dir) != 0)
+		return (g2m_caller_off_t)-1;
+	return g2m_off_to_caller(G2M_FTELL(fp));
 }
 
-G2M_EXPORT off_t _IO_seekpos(FILE *fp, off_t pos, int mode)
+G2M_EXPORT g2m_caller_off_t _IO_seekpos(FILE *fp, g2m_caller_off_t pos, int mode)
 {
 	if (mode == 0)
-		return (off_t)ftello(fp);
-	if (fseeko(fp, pos, SEEK_SET) != 0)
-		return (off_t)-1;
-	return (off_t)ftello(fp);
+		return g2m_off_to_caller(G2M_FTELL(fp));
+	if (G2M_FSEEK(fp, pos, SEEK_SET) != 0)
+		return (g2m_caller_off_t)-1;
+	return g2m_off_to_caller(G2M_FTELL(fp));
 }
 
-G2M_EXPORT off_t _IO_wfile_seekoff(FILE *fp, off_t offset, int dir, int mode)
+G2M_EXPORT g2m_caller_off_t _IO_wfile_seekoff(FILE *fp, g2m_caller_off_t offset, int dir, int mode)
 {
 	if (mode == 0)
-		return (off_t)ftello(fp);
-	if (fseeko(fp, offset, dir) != 0)
-		return (off_t)-1;
-	return (off_t)ftello(fp);
+		return g2m_off_to_caller(G2M_FTELL(fp));
+	if (G2M_FSEEK(fp, offset, dir) != 0)
+		return (g2m_caller_off_t)-1;
+	return g2m_off_to_caller(G2M_FTELL(fp));
 }
 
 struct _IO_marker;
@@ -914,7 +987,7 @@ static struct marker_slot *marker_alloc(struct _IO_marker *marker, FILE *fp)
 	slot->used = 1;
 	slot->marker = marker;
 	slot->fp = fp;
-	slot->pos = ftello(fp);
+	slot->pos = G2M_FTELL(fp);
 	return slot;
 }
 
@@ -961,7 +1034,7 @@ G2M_EXPORT int _IO_marker_delta(struct _IO_marker *mark)
 
 	if (slot == NULL || slot->pos < 0)
 		return EOF;
-	cur = ftello(slot->fp);
+	cur = G2M_FTELL(slot->fp);
 	if (cur < 0)
 		return EOF;
 	return clamp_int(slot->pos - cur);
@@ -990,7 +1063,7 @@ G2M_EXPORT int _IO_seekmark(FILE *fp, struct _IO_marker *mark, int delta)
 	(void)delta;			/* glibc ignores delta here too */
 	if (slot == NULL || slot->fp != fp || slot->pos < 0)
 		return EOF;
-	return fseeko(fp, slot->pos, SEEK_SET) == 0 ? 0 : EOF;
+	return G2M_FSEEK(fp, slot->pos, SEEK_SET) == 0 ? 0 : EOF;
 }
 
 G2M_EXPORT int _IO_seekwmark(FILE *fp, struct _IO_marker *mark, int delta)
@@ -1064,13 +1137,13 @@ G2M_EXPORT int _IO_str_pbackfail(FILE *fp, int c)
 	return ungetc(c, fp);
 }
 
-G2M_EXPORT off_t _IO_str_seekoff(FILE *fp, off_t offset, int dir, int mode)
+G2M_EXPORT g2m_caller_off_t _IO_str_seekoff(FILE *fp, g2m_caller_off_t offset, int dir, int mode)
 {
 	if (mode == 0)
-		return (off_t)ftello(fp);
-	if (fseeko(fp, offset, dir) != 0)
-		return (off_t)-1;
-	return (off_t)ftello(fp);
+		return g2m_off_to_caller(G2M_FTELL(fp));
+	if (G2M_FSEEK(fp, offset, dir) != 0)
+		return (g2m_caller_off_t)-1;
+	return g2m_off_to_caller(G2M_FTELL(fp));
 }
 
 G2M_EXPORT wint_t _IO_wdefault_uflow(FILE *fp)

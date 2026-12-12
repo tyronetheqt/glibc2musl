@@ -146,7 +146,10 @@ typedef int (*msgsnd_fn)(int, const void *, size_t, int);
 typedef void (*seterr_fn)(struct test_rpc_msg *, struct test_rpc_err *);
 typedef int (*ivaliduser_fn)(FILE *, uint32_t, const char *, const char *);
 typedef void (*assert_fn)(const char *, const char *, int, const char *);
+/* binary128 is x86-64 only in the shim (i386 has no tf helpers). */
+#if defined(__x86_64__)
 typedef _Float128 (*wcstof128_internal_fn)(const wchar_t *, wchar_t **, int);
+#endif
 typedef void (*fc_for_stat_fn)(struct fcd *, const struct stat *);
 typedef bool (*fc_for_path_fn)(struct fcd *, const char *);
 typedef bool (*fc_for_fp_fn)(struct fcd *, FILE *);
@@ -617,8 +620,10 @@ static void test_ivaliduser(void)
 
 static void test_misc_symbols(void)
 {
+#if defined(__x86_64__)
 	wcstof128_internal_fn wcstf128 =
 		(wcstof128_internal_fn)get_sym("__wcstof128_internal");
+#endif
 	void *obstack_ptr = get_sym("_obstack");
 
 	CHECK(obstack_ptr != NULL, "_obstack missing");
@@ -631,6 +636,7 @@ static void test_misc_symbols(void)
 	CHECK(get_sym("__libc_rpc_getport") != NULL,
 	      "__libc_rpc_getport missing");
 
+#if defined(__x86_64__)
 	if (wcstf128 != NULL) {
 		wchar_t *end = NULL;
 		_Float128 v = wcstf128(L"1.5", &end, 0);
@@ -638,6 +644,7 @@ static void test_misc_symbols(void)
 		CHECK(v == (_Float128)1.5 && end != NULL && *end == L'\0',
 		      "__wcstof128_internal(1.5) failed");
 	}
+#endif
 }
 
 int main(void)

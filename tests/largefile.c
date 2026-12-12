@@ -20,6 +20,24 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/*
+ * i386 glibc layout checks: the shim's mirrors are asserted against these
+ * same numbers.  struct stat is 88 bytes (not the 104 of the generic
+ * non-x86 definition) and stat64 is 96.
+ */
+#ifdef __i386__
+_Static_assert(sizeof(struct stat) == 88, "glibc i386 struct stat");
+_Static_assert(sizeof(struct stat64) == 96, "glibc i386 struct stat64");
+_Static_assert(sizeof(fpos_t) == 12, "glibc i386 fpos_t");
+_Static_assert(sizeof(fpos64_t) == 16, "glibc i386 fpos64_t");
+_Static_assert(sizeof(struct dirent) == 268, "glibc i386 struct dirent");
+_Static_assert(sizeof(struct dirent64) == 276, "glibc i386 struct dirent64");
+_Static_assert(sizeof(struct statfs64) == 84, "glibc i386 statfs64");
+_Static_assert(sizeof(struct statvfs64) == 96, "glibc i386 statvfs64");
+_Static_assert(sizeof(struct rlimit) == 8, "glibc i386 rlimit");
+_Static_assert(sizeof(struct rlimit64) == 16, "glibc i386 rlimit64");
+#endif
+
 /* <fcntl.h> declares these only when _FORTIFY_SOURCE is active. */
 extern int __open_2(const char *, int);
 extern int __open64_2(const char *, int);

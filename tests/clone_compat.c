@@ -72,8 +72,14 @@ static unsigned long get_fs(void)
 {
 	unsigned long v = 0;
 
+#if defined(__x86_64__)
 	if (syscall(SYS_arch_prctl, ARCH_GET_FS, &v) != 0)
 		return 0;
+#else
+	/* i386 has no arch_prctl: the thread pointer is %gs and its TCB self
+	 * pointer sits at offset 0 (musl's __get_tp is movl %gs:0). */
+	__asm__ volatile ("movl %%gs:0, %0" : "=r" (v));
+#endif
 	return v;
 }
 
@@ -145,6 +151,23 @@ static void test_vfork_clone(void)
 
 /* ---- the zygote flag set: CLONE_FS|SIGCHLD|CLONE_VM|CLONE_VFORK|SETTLS */
 
+#if !defined(__x86_64__)
+/* i386 CLONE_SETTLS takes a struct user_desc for set_thread_area (the
+ * kernel ABI), not a thread pointer.  Same layout as the kernel's. */
+struct g2m_user_desc {
+	unsigned int entry_number;
+	unsigned long base_addr;
+	unsigned int limit;
+	unsigned int seg_32bit:1;
+	unsigned int contents:2;
+	unsigned int read_exec_only:1;
+	unsigned int limit_in_pages:1;
+	unsigned int seg_not_present:1;
+	unsigned int useable:1;
+	unsigned int empty:25;
+};
+#endif
+
 struct tls_ctx {
 	unsigned long parent_fs;
 	volatile unsigned long child_fs;
@@ -179,9 +202,35 @@ static void test_zygote_flags(void)
 	 * is under test is that CLONE_SETTLS is accepted and reaches the
 	 * kernel (musl's clone would return EINVAL here).
 	 */
+#if defined(__x86_64__)
 	pid = clone(tls_child, stack_top(st),
 		    CLONE_FS | SIGCHLD | CLONE_VM | CLONE_VFORK | CLONE_SETTLS,
 		    &c, NULL, (void *)c.parent_fs);
+#else
+	{
+		struct g2m_user_desc ud;
+
+		/* clone's set_thread_area cannot allocate an LDT entry, so
+		 * reserve one for this very TCB first: the descriptor points
+		 * at the current thread pointer, so %gs:0 keeps working. */
+		memset(&ud, 0, sizeof ud);
+		ud.entry_number = -1u;
+		ud.base_addr = c.parent_fs;
+		ud.limit = 0xfffff;
+		ud.seg_32bit = 1;
+		ud.limit_in_pages = 1;
+		ud.useable = 1;
+		if (syscall(SYS_set_thread_area, &ud) != 0) {
+			fprintf(stderr, "clone_compat: set_thread_area: %s\n",
+				strerror(errno));
+			munmap(st, STACK_SIZE);
+			return;
+		}
+		pid = clone(tls_child, stack_top(st),
+			    CLONE_FS | SIGCHLD | CLONE_VM | CLONE_VFORK
+			    | CLONE_SETTLS, &c, NULL, &ud);
+	}
+#endif
 	CHECK(pid > 0);
 	if (pid > 0)
 		interposer_seen = 1;

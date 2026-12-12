@@ -391,7 +391,12 @@ struct XDR {
 	unsigned int x_handy;
 };
 
+#if defined(__x86_64__)
 _Static_assert(sizeof(XDR) == 48, "glibc x86-64 XDR layout");
+#else
+/* i386: six 4-byte words. */
+_Static_assert(sizeof(XDR) == 24, "glibc i386 XDR layout");
+#endif
 
 extern void g2m_test_xdrmem_create(XDR *, caddr_t, u_int, enum xdr_op);
 extern bool_t g2m_test_xdr_string(XDR *, char **, u_int);

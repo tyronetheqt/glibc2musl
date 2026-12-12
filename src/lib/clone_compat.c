@@ -16,12 +16,14 @@
  * trampoline in clone_compat.S; musl callers are forwarded to RTLD_NEXT
  * with musl's own variadic convention.
  *
- * x86-64 only (the project's scope).  No flag combination is rejected
- * beyond glibc's own NULL checks: the trampoline only relies on the
- * kernel-provided stack and TLS, so the kernel's EINVAL is authoritative.
- * CLONE_THREAD is passed through but not exercised by the tests, and the
- * child does not maintain musl's thread bookkeeping (glibc's clone does not
- * maintain NPTL bookkeeping either; pthread_create does).
+ * Supported on x86-64 and i386.  No flag combination is rejected beyond
+ * glibc's own NULL checks: the trampoline only relies on the kernel-provided
+ * stack and TLS, so the kernel's EINVAL is authoritative.  On i386
+ * CLONE_SETTLS takes a struct user_desc pointer for set_thread_area (the
+ * kernel ABI), exactly as glibc passes it.  CLONE_THREAD is passed through
+ * but not exercised by the tests, and the child does not maintain musl's
+ * thread bookkeeping (glibc's clone does not maintain NPTL bookkeeping
+ * either; pthread_create does).
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -31,6 +33,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -52,6 +55,17 @@ extern long g2m_clone_raw(unsigned long flags, void *stack,
  */
 #define G2M_MAPS_LINE 512
 #define G2M_MAPS_PATH 192
+
+/*
+ * ELF class of the running ABI: a process only ever maps objects of its
+ * own class, so the reader accepts Elf64 headers on x86-64 (LP64) and
+ * Elf32 headers on i386 (ILP32).  ElfW() selects the matching structs.
+ */
+#if G2M_WORDSIZE == 64
+#define G2M_ELFCLASS ELFCLASS64
+#else
+#define G2M_ELFCLASS ELFCLASS32
+#endif
 
 static int g2m_parse_hex(const char **pp, uintptr_t *out)
 {
@@ -193,25 +207,25 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 /* Does the ELF object whose header is at BASE list libc.so.6 in DT_NEEDED? */
 static int g2m_object_needs_glibc(uintptr_t base)
 {
-	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
-	const Elf64_Phdr *ph;
-	const Elf64_Dyn *dyn = NULL, *d;
-	Elf64_Addr strtab = 0;
-	Elf64_Xword strsz = 0;
+	const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)base;
+	const ElfW(Phdr) *ph;
+	const ElfW(Dyn) *dyn = NULL, *d;
+	ElfW(Addr) strtab = 0;
+	ElfW(Xword) strsz = 0;
 	uintptr_t lo = UINTPTR_MAX, hi = 0;
 	uintptr_t st;
 	uintptr_t bias;
 	int i;
 
 	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0
-	    || eh->e_ident[EI_CLASS] != ELFCLASS64
-	    || eh->e_phentsize != sizeof(Elf64_Phdr) || !eh->e_phnum
+	    || eh->e_ident[EI_CLASS] != G2M_ELFCLASS
+	    || eh->e_phentsize != sizeof(ElfW(Phdr)) || !eh->e_phnum
 	    || eh->e_phnum > 128)
 		return 0;
 	/* The header address is the load bias only for ET_DYN; ET_EXEC
 	 * segments are already absolute. */
 	bias = eh->e_type == ET_EXEC ? 0 : base;
-	ph = (const Elf64_Phdr *)(base + eh->e_phoff);
+	ph = (const ElfW(Phdr) *)(base + eh->e_phoff);
 	for (i = 0; i < eh->e_phnum; i++) {
 		if (ph[i].p_type == PT_LOAD) {
 			uintptr_t start = bias + ph[i].p_vaddr;
@@ -224,7 +238,7 @@ static int g2m_object_needs_glibc(uintptr_t base)
 			if (end > hi)
 				hi = end;
 		} else if (ph[i].p_type == PT_DYNAMIC) {
-			dyn = (const Elf64_Dyn *)(bias + ph[i].p_vaddr);
+			dyn = (const ElfW(Dyn) *)(bias + ph[i].p_vaddr);
 		}
 	}
 	if (!dyn)
@@ -375,10 +389,17 @@ static void g2m_clone_log(int glibc_caller, unsigned long flags,
 	p = g2m_log_put(p, " tls=");
 	p = g2m_log_hex(p, (unsigned long)(uintptr_t)tls);
 	{
-		unsigned long fs = 0;
-		__asm__ volatile ("movq %%fs:0, %0" : "=r" (fs));
-		p = g2m_log_put(p, " fs0=");
-		p = g2m_log_hex(p, fs);
+		/* The thread pointer lives in %fs on x86-64 and in %gs on
+		 * i386 (musl's __get_tp is movl %gs:0 there); word 0 is the
+		 * TCB self pointer on both. */
+		unsigned long tp = 0;
+#if defined(__x86_64__)
+		__asm__ volatile ("movq %%fs:0, %0" : "=r" (tp));
+#else
+		__asm__ volatile ("movl %%gs:0, %0" : "=r" (tp));
+#endif
+		p = g2m_log_put(p, " tp=");
+		p = g2m_log_hex(p, tp);
 	}
 	p = g2m_log_put(p, " ret=");
 	p = g2m_log_dec(p, ret);

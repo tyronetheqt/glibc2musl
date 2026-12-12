@@ -10,6 +10,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __i386__
+/* glibc i386's caller-visible FTS/FTSENT layout (the shim asserts the same
+   numbers on its side). */
+_Static_assert(sizeof(FTS) == 44, "glibc i386 FTS");
+_Static_assert(sizeof(FTSENT) == 72, "glibc i386 FTSENT");
+_Static_assert(__builtin_offsetof(FTSENT, fts_number) == 12, "fts_number");
+_Static_assert(__builtin_offsetof(FTSENT, fts_ino) == 40, "fts_ino");
+_Static_assert(__builtin_offsetof(FTSENT, fts_statp) == 64, "fts_statp");
+_Static_assert(__builtin_offsetof(FTSENT, fts_name) == 68, "fts_name");
+#endif
+
 #define DEEP_DEPTH 60
 
 /* Does LIST contain exactly the COUNT expected names and nothing else? */

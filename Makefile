@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # glibc2musl
 #
-# Builds:
+# Builds (TARGET=x86_64, the default):
 #   build/ld-linux-x86-64.so.2   loader stub (static)
 #   build/lib/libglibc2musl.so.1 compatibility shim (preloaded)
 #   build/lib/lib*.so.*         extra library-name shims
+#
+# With TARGET=i386 the loader is build/ld-linux.so.2 instead; use a separate
+# BUILD directory per target (e.g. BUILD=build-i386).
 
 VERSION := 0.2.0
 
@@ -32,14 +35,42 @@ HARDEN_LDFLAGS ?= -Wl,-z,relro,-z,now -Wl,-z,noexecstack -Wl,-z,defs
 CFLAGS  += $(HARDEN_CFLAGS)
 LDFLAGS += $(HARDEN_LDFLAGS)
 
+# Target architecture: x86_64 (default) or i386.  It selects the loader
+# output name, the default musl loader path and the architecture-specific
+# assembly in the shim.  CC must match the target; for i386 that means a
+# compiler that produces 32-bit ELF against an i386 musl sysroot (for
+# example an -m32 wrapper), and validate-toolchain checks that it does.
+TARGET ?= x86_64
+
 # musl loader used by the shim; override for a non-standard installation.
+ifeq ($(TARGET),x86_64)
+G2M_ARCH    := x86_64
+LOADER_NAME := ld-linux-x86-64.so.2
 MUSL_LOADER ?= /lib/ld-musl-x86_64.so.1
+# No extra linker flags: every shared recipe option is portable.
+SHIM_LDFLAGS :=
+else ifeq ($(TARGET),i386)
+G2M_ARCH    := i386
+LOADER_NAME := ld-linux.so.2
+MUSL_LOADER ?= /lib/ld-musl-i386.so.1
+# The minimal 32-bit compiler runtime (libgcc32) is not PIC, so shared
+# links must permit text relocations.  The static-pie loader needs no
+# such relaxation and keeps the default hardening.
+SHIM_LDFLAGS := -Wl,-z,notext
+else
+$(error TARGET must be x86_64 or i386, not '$(TARGET)')
+endif
 
 LOADER_SRC := src/loader/loader.c
-LOADER     := $(BUILD)/ld-linux-x86-64.so.2
+LOADER     := $(BUILD)/$(LOADER_NAME)
 
 SHIM_SRC   := $(wildcard src/lib/*.c)
 SHIM_ASM   := $(wildcard src/lib/*.S)
+ifeq ($(G2M_ARCH),i386)
+# ucontext_x86_64.S is 64-bit assembly.  The i386 implementation is
+# ucontext_i386.S, which is empty on x86-64 via its own #if.
+SHIM_ASM := $(filter-out src/lib/ucontext_x86_64.S,$(SHIM_ASM))
+endif
 SHIM       := $(BUILD)/lib/libglibc2musl.so.1
 
 # Extra shims: glibc library names musl does not treat as itself.  Each is a
@@ -53,6 +84,13 @@ EXTRA_SHIM_MAP := \
 	libselinux.so.1:src/shims/selinux.c \
 	libutempter.so.0:src/shims/utempter.c \
 	libsigsegv.so.2:src/shims/sigsegv.c
+
+# Extra shims that are not yet architecture-neutral.  sigsegv.c reads the
+# x86-64 REG_RSP register name; it is left out of the i386 build until the
+# source is ported (src/shims is outside the i386 port's scope).
+ifeq ($(G2M_ARCH),i386)
+EXTRA_SHIM_MAP := $(filter-out libsigsegv.so.2:%,$(EXTRA_SHIM_MAP))
+endif
 
 EXTRA_SHIMS := $(foreach m,$(EXTRA_SHIM_MAP),$(firstword $(subst :, ,$(m))))
 EXTRA_SHIM_SRCS := $(foreach m,$(EXTRA_SHIM_MAP),$(lastword $(subst :, ,$(m))))
@@ -83,10 +121,29 @@ validate-build:
 	@scripts/validate-build-dir.sh '$(CURDIR)' '$(BUILD)'
 
 validate-toolchain:
+ifeq ($(G2M_ARCH),x86_64)
 	@printf '%s\n' '#include <features.h>' \
 		'#if !defined(__linux__) || !defined(__x86_64__) || !defined(__LP64__) || defined(__GLIBC__) || defined(__BIONIC__) || defined(__UCLIBC__)' \
 		'#error Use an x86-64 musl toolchain (on Gentoo: distrobox-host-exec make).' \
 		'#endif' | $(CC) $(CPPFLAGS) $(CFLAGS) -E -x c - >/dev/null
+else
+	@printf '%s\n' '#include <features.h>' \
+		'#if !defined(__linux__) || !defined(__i386__) || defined(__LP64__) || defined(__GLIBC__) || defined(__BIONIC__) || defined(__UCLIBC__)' \
+		'#error Use an i386 musl toolchain (32-bit ELF for the i386 musl sysroot).' \
+		'#endif' | $(CC) $(CPPFLAGS) $(CFLAGS) -E -x c - >/dev/null
+	@tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/g2m-toolchain.XXXXXXXX") || exit 1; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	printf 'int main(void){return 0;}\n' >"$$tmp/probe.c"; \
+	$(CC) $(CPPFLAGS) $(CFLAGS) "$$tmp/probe.c" -o "$$tmp/probe" >/dev/null 2>&1 || { \
+		echo "validate-toolchain: $(CC) cannot link a 32-bit i386 musl program (need an i386 musl sysroot)" >&2; \
+		exit 1; }; \
+	set -- $$(od -An -tu1 -N20 "$$tmp/probe"); \
+	if [ "$$1 $$2 $$3 $$4" != '127 69 76 70' ] || [ "$$5" != 1 ] || \
+		[ "$${19}" != 3 ] || [ "$${20}" != 0 ]; then \
+		echo "validate-toolchain: $(CC) does not produce 32-bit i386 ELF (want ELFCLASS32, EM_386)" >&2; \
+		exit 1; \
+	fi
+endif
 
 $(LOADER): $(LOADER_SRC) Makefile | validate-build validate-toolchain
 	@mkdir -p $(dir $@)
@@ -99,11 +156,11 @@ $(SHIM): $(SHIM_SRC) $(SHIM_ASM) $(wildcard include/*.h) Makefile | validate-bui
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -fPIC -shared \
 		-Wl,-soname,libglibc2musl.so.1 -Wl,-z,defs \
-		-o $@ $(SHIM_SRC) $(SHIM_ASM) $(LDFLAGS)
+		-o $@ $(SHIM_SRC) $(SHIM_ASM) $(LDFLAGS) $(SHIM_LDFLAGS)
 
 $(EXTRA_LIBS): $(EXTRA_SHIM_SRCS) $(SHIM) Makefile
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(LDFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(LDFLAGS) $(SHIM_LDFLAGS) \
 		-Wl,-soname,$(notdir $@) -Wl,-z,defs -o $@ \
 		$(call shim_source,$(notdir $@)) \
 		-Wl,--no-as-needed $(SHIM) -Wl,-rpath,'$$ORIGIN'
@@ -112,11 +169,15 @@ $(LIBM): $(LIBM_SRC) $(wildcard include/*.h) Makefile | validate-build validate-
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -fPIC -shared \
 		-Wl,-soname,libmvec.so.1 -Wl,-z,defs \
-		-o $@ $(LIBM_SRC) $(LDFLAGS)
+		-o $@ $(LIBM_SRC) $(LDFLAGS) $(SHIM_LDFLAGS)
 
 # Release entry points.  `check` runs everything that can run with the
 # available fixtures; the explicit check-* targets report missing fixtures
-# instead of silently passing.
+# instead of silently passing.  The test scripts pin x86-64 glibc fixtures
+# and interpreter names, so the full matrix is for the default target; with
+# TARGET=i386 use all, install, clean and dist (the glibc-linked suites need
+# an i386 glibc dev sysroot that does not exist yet).
+ifeq ($(G2M_ARCH),x86_64)
 check: all check-arch check-native check-clean check-install check-mvec check-shimlibs
 	@status=0; \
 	BUILD="$(abspath $(BUILD))" CC="$(CC)" CFLAGS="$(CFLAGS)" \
@@ -126,6 +187,10 @@ check: all check-arch check-native check-clean check-install check-mvec check-sh
 		77) echo "make check: shim tests skipped (glibc test fixture not available)";; \
 		*) exit $$status;; \
 	esac
+else
+check: all
+	@echo "make check: TARGET=i386: build verified (no i386 glibc test fixture yet)"
+endif
 
 check-native: | validate-build validate-toolchain
 	@BUILD="$(abspath $(BUILD))" CC="$(CC)" CFLAGS="$(CFLAGS)" tests/native.sh
@@ -323,6 +388,7 @@ help:
 		'  help            show this help' \
 		'' \
 		'Variables:' \
+		'  TARGET                target architecture: x86_64 (default) or i386' \
 		'  CC CFLAGS LDFLAGS BUILD PREFIX LIBDIR DOCDIR DESTDIR MUSL_LOADER' \
 		'  G2M_GLIBC_SYSROOT     glibc development sysroot for shim tests' \
 		'  G2M_GLIBC_CC          glibc-targeting compiler command for runtime tests' \

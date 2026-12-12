@@ -15,7 +15,8 @@
  * (vendor/glibc-src/glibc-2.41/iconv/gconv.h and the installed copy under
  * vendor/glibc-deb/root/usr/include/gconv.h).  musl has no gconv.h, so the
  * definitions are repeated here with static assertions pinning the x86-64
- * LP64 layout.  No GNU C Library source was copied: the parser below is a
+ * LP64 layout and the i386 ILP32 layout.  No GNU C Library source was
+ * copied: the parser below is a
  * fresh implementation of the documented charset-triplet syntax.
  *
  * Honest limits (see also the function comments):
@@ -125,34 +126,75 @@ struct g2m_gconv_spec {
 };
 
 _Static_assert(sizeof(mbstate_t) == 8, "glibc __mbstate_t is 8 bytes");
+
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct g2m_gconv_step) == 104,
-	       "glibc __gconv_step size changed");
+	       "glibc x86-64 __gconv_step size changed");
 _Static_assert(offsetof(struct g2m_gconv_step, __from_name) == 24,
-	       "glibc __gconv_step.__from_name offset changed");
+	       "glibc x86-64 __gconv_step.__from_name offset changed");
 _Static_assert(offsetof(struct g2m_gconv_step, __to_name) == 32,
-	       "glibc __gconv_step.__to_name offset changed");
+	       "glibc x86-64 __gconv_step.__to_name offset changed");
 _Static_assert(offsetof(struct g2m_gconv_step, __fct) == 40,
-	       "glibc __gconv_step.__fct offset changed");
+	       "glibc x86-64 __gconv_step.__fct offset changed");
 _Static_assert(offsetof(struct g2m_gconv_step, __data) == 96,
-	       "glibc __gconv_step.__data offset changed");
+	       "glibc x86-64 __gconv_step.__data offset changed");
 _Static_assert(sizeof(struct g2m_gconv_step_data) == 48,
-	       "glibc __gconv_step_data size changed");
+	       "glibc x86-64 __gconv_step_data size changed");
 _Static_assert(offsetof(struct g2m_gconv_step_data, __flags) == 16,
-	       "glibc __gconv_step_data.__flags offset changed");
+	       "glibc x86-64 __gconv_step_data.__flags offset changed");
 _Static_assert(offsetof(struct g2m_gconv_step_data, __statep) == 32,
-	       "glibc __gconv_step_data.__statep offset changed");
+	       "glibc x86-64 __gconv_step_data.__statep offset changed");
 _Static_assert(offsetof(struct g2m_gconv_step_data, __state) == 40,
-	       "glibc __gconv_step_data.__state offset changed");
+	       "glibc x86-64 __gconv_step_data.__state offset changed");
 _Static_assert(sizeof(struct g2m_gconv_info) == 16,
-	       "glibc __gconv_info size changed");
+	       "glibc x86-64 __gconv_info size changed");
 _Static_assert(sizeof(struct g2m_gconv_spec) == 24,
-	       "glibc gconv_spec size changed");
+	       "glibc x86-64 gconv_spec size changed");
 _Static_assert(offsetof(struct g2m_gconv_spec, tocode) == 8,
-	       "glibc gconv_spec.tocode offset changed");
+	       "glibc x86-64 gconv_spec.tocode offset changed");
 _Static_assert(offsetof(struct g2m_gconv_spec, translit) == 16,
-	       "glibc gconv_spec.translit offset changed");
+	       "glibc x86-64 gconv_spec.translit offset changed");
 _Static_assert(offsetof(struct g2m_gconv_spec, ignore) == 17,
-	       "glibc gconv_spec.ignore offset changed");
+	       "glibc x86-64 gconv_spec.ignore offset changed");
+#else
+/*
+ * i386: pointers and size_t are 4 bytes, so every pointer field shrinks.
+ * Derived from glibc 2.41 iconv/gconv.h (__gconv_step,
+ * __gconv_step_data, __gconv_info) and iconv/gconv_int.h (gconv_spec):
+ * __gconv_step is 60 with __from_name at 12 and __data at 56;
+ * __gconv_step_data is 32 with __flags at 8, __statep at 20 and
+ * __state (a 2-word mbstate_t) at 24; __gconv_info is two words (8);
+ * gconv_spec is two pointers plus two bools (12).
+ */
+_Static_assert(sizeof(struct g2m_gconv_step) == 60,
+	       "glibc i386 __gconv_step size changed");
+_Static_assert(offsetof(struct g2m_gconv_step, __from_name) == 12,
+	       "glibc i386 __gconv_step.__from_name offset changed");
+_Static_assert(offsetof(struct g2m_gconv_step, __to_name) == 16,
+	       "glibc i386 __gconv_step.__to_name offset changed");
+_Static_assert(offsetof(struct g2m_gconv_step, __fct) == 20,
+	       "glibc i386 __gconv_step.__fct offset changed");
+_Static_assert(offsetof(struct g2m_gconv_step, __data) == 56,
+	       "glibc i386 __gconv_step.__data offset changed");
+_Static_assert(sizeof(struct g2m_gconv_step_data) == 32,
+	       "glibc i386 __gconv_step_data size changed");
+_Static_assert(offsetof(struct g2m_gconv_step_data, __flags) == 8,
+	       "glibc i386 __gconv_step_data.__flags offset changed");
+_Static_assert(offsetof(struct g2m_gconv_step_data, __statep) == 20,
+	       "glibc i386 __gconv_step_data.__statep offset changed");
+_Static_assert(offsetof(struct g2m_gconv_step_data, __state) == 24,
+	       "glibc i386 __gconv_step_data.__state offset changed");
+_Static_assert(sizeof(struct g2m_gconv_info) == 8,
+	       "glibc i386 __gconv_info size changed");
+_Static_assert(sizeof(struct g2m_gconv_spec) == 12,
+	       "glibc i386 gconv_spec size changed");
+_Static_assert(offsetof(struct g2m_gconv_spec, tocode) == 4,
+	       "glibc i386 gconv_spec.tocode offset changed");
+_Static_assert(offsetof(struct g2m_gconv_spec, translit) == 8,
+	       "glibc i386 gconv_spec.translit offset changed");
+_Static_assert(offsetof(struct g2m_gconv_spec, ignore) == 9,
+	       "glibc i386 gconv_spec.ignore offset changed");
+#endif
 
 
 /* GNU libiconv's <iconv.h> numbers iconvctl() requests contiguously.  In

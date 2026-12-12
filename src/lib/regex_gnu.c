@@ -41,7 +41,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* glibc's public struct re_pattern_buffer layout on x86-64. */
+/* glibc's public struct re_pattern_buffer layout.  Every field is
+ * pointer-sized, so the same declaration is 64 bytes on x86-64 and 32 on
+ * i386. */
 struct g2m_glibc_regex {
 	void *buffer;
 	unsigned long allocated;
@@ -69,18 +71,43 @@ struct g2m_glibc_registers {
 /* Application-visible regoff_t for the GNU API is glibc's 32-bit int. */
 typedef int g2m_regoff_t;
 
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct g2m_glibc_regex) == 64,
-	       "glibc re_pattern_buffer layout changed");
+	       "glibc x86-64 re_pattern_buffer layout changed");
 _Static_assert(offsetof(struct g2m_glibc_regex, re_nsub) == 48,
-	       "glibc re_nsub offset changed");
+	       "glibc x86-64 re_nsub offset changed");
 _Static_assert(sizeof(struct g2m_glibc_match) == 8,
-	       "glibc regmatch_t layout changed");
+	       "glibc x86-64 regmatch_t layout changed");
 _Static_assert(sizeof(struct g2m_glibc_registers) == 24,
-	       "glibc re_registers layout changed");
+	       "glibc x86-64 re_registers layout changed");
+#else
+/* i386: posix/regex.h - all fields are 4 bytes, re_nsub at 24; regmatch_t
+ * is two ints; struct re_registers is { unsigned int num_regs; int *start;
+ * int *end; } = 12 bytes with start at 4 and end at 8. */
+_Static_assert(sizeof(struct g2m_glibc_regex) == 32,
+	       "glibc i386 re_pattern_buffer layout changed");
+_Static_assert(offsetof(struct g2m_glibc_regex, re_nsub) == 24,
+	       "glibc i386 re_nsub offset changed");
+_Static_assert(sizeof(struct g2m_glibc_match) == 8,
+	       "glibc i386 regmatch_t layout changed");
+_Static_assert(sizeof(struct g2m_glibc_registers) == 12,
+	       "glibc i386 re_registers layout changed");
+_Static_assert(offsetof(struct g2m_glibc_registers, start) == 4,
+	       "glibc i386 re_registers.start offset changed");
+_Static_assert(offsetof(struct g2m_glibc_registers, end) == 8,
+	       "glibc i386 re_registers.end offset changed");
+#endif
 
-/* Must stay in sync with src/lib/regex_compat.c. */
+/* Must stay in sync with src/lib/regex_compat.c.  The handle words are
+ * glibc's 32-bit `unsigned long' fields on i386, so the magic is
+ * word-sized there. */
+#if G2M_WORDSIZE == 64
 #define G2M_RE_MAGIC UINT64_C(0x67326d7265676578) /* "g2mregex" */
 #define G2M_RE_MAGIC_XOR UINT64_C(0x9e3779b97f4a7c15)
+#else
+#define G2M_RE_MAGIC UINT32_C(0x67326d72) /* "g2mr" */
+#define G2M_RE_MAGIC_XOR UINT32_C(0x9e3779b9)
+#endif
 
 #define G2M_GNU_KIND UINT32_C(0x47324d57) /* "G2MW" */
 
@@ -615,9 +642,10 @@ static int g2m_map_syntax(unsigned long syntax, const char *pattern,
 
 /* ---- glibc-layout handles -------------------------------------------- */
 
-static uint64_t g2m_handle_magic2(const void *priv)
+static uintptr_t g2m_handle_magic2(const void *priv)
 {
-	return G2M_RE_MAGIC ^ (uint64_t)(uintptr_t)priv ^ G2M_RE_MAGIC_XOR;
+	return (uintptr_t)G2M_RE_MAGIC ^ (uintptr_t)priv ^
+	       (uintptr_t)G2M_RE_MAGIC_XOR;
 }
 
 static struct g2m_gnu_state *g2m_gnu_state(const struct g2m_glibc_regex *h)

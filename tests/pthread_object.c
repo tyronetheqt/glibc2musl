@@ -60,13 +60,19 @@ static pthread_mutex_t recursive_static = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
 static pthread_mutex_t errorcheck_static = PTHREAD_ERRORCHECK_MUTEX_INITIALIZER_NP;
 static pthread_mutex_t normal_static = PTHREAD_MUTEX_INITIALIZER;
 
-/* glibc's view of pthread_mutex_t for the fields this bridge reads. */
+/* glibc's view of pthread_mutex_t for the fields this bridge reads.
+ * __kind sits at 16 on x86-64 but at 12 on i386 (struct_mutex.h). */
 struct glibc_mutex_view {
 	int lock;
 	unsigned int count;
 	int owner;
+#if __WORDSIZE == 64
 	unsigned int nusers;
 	int kind;
+#else
+	int kind;
+	unsigned int nusers;
+#endif
 };
 
 static void test_recursive_static(void)
@@ -401,6 +407,13 @@ struct foreign_tp_ctx {
 	int unlock2_rc;
 };
 
+/*
+ * i386 has no arch_prctl: the thread pointer is set with set_thread_area and
+ * read from %gs, and clone's arguments are passed in a different order.  The
+ * x86-64 test below is skipped there; the shim's i386 gettid path is the
+ * same int $0x80 code either way.
+ */
+#if __WORDSIZE == 64
 static int foreign_tp_child(void *arg)
 {
 	struct foreign_tp_ctx *c = arg;
@@ -464,6 +477,11 @@ static void test_foreign_tp(void)
 	CHECK(c.unlock2_rc == 0);
 	munmap(stack, G2M_STACK_SIZE);
 }
+#else /* __WORDSIZE != 64 */
+static void test_foreign_tp(void)
+{
+}
+#endif
 
 
 /*
@@ -569,17 +587,27 @@ static void test_explicit_stacksize(void)
 
 /* ---- glibc pthread_attr_t layout bridge ------------------------------ */
 
-/* glibc's x86-64 struct pthread_attr, as stored in pthread_attr_t. */
+/* glibc's struct pthread_attr, as stored in pthread_attr_t.  The internal
+ * struct is 56 bytes on x86-64 but 32 on i386 (the public pthread_attr_t is
+ * 36 there), with guardsize/stackaddr/stacksize/extension at 12/16/20/24. */
 struct glibc_attr_view {
 	int sched_priority;
 	int schedpolicy;
 	int flags;
+#if __WORDSIZE == 64
 	int pad;
 	size_t guardsize;
 	void *stackaddr;
 	size_t stacksize;
 	void *extension;
 	void *unused;
+#else
+	size_t guardsize;
+	void *stackaddr;
+	size_t stacksize;
+	void *extension;
+	void *unused;
+#endif
 };
 
 #define GA_DETACHSTATE 0x0001
@@ -629,8 +657,15 @@ static void test_attr_glibc_layout(void)
 	size_t size = 0;
 	int state = -1, inherit = -1, scope = -1;
 
+#if __WORDSIZE == 64
 	_Static_assert(sizeof(struct glibc_attr_view) == sizeof(pthread_attr_t),
-		       "glibc and musl pthread_attr_t sizes differ");
+		       "glibc and musl x86-64 pthread_attr_t sizes differ");
+#else
+	_Static_assert(sizeof(struct glibc_attr_view) == 32,
+		       "glibc i386 struct pthread_attr is 32 bytes");
+	_Static_assert(sizeof(pthread_attr_t) == 36,
+		       "i386 pthread_attr_t is 36 bytes");
+#endif
 
 	note("test_attr_glibc_layout");
 	canary_fill(&c);

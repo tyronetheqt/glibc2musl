@@ -15,10 +15,11 @@
  * glibc's "group" flag instead of a locale; grouping is not implemented
  * by musl's converters, so the flag is ignored too.
  *
- * The _FloatN wrappers follow the x86-64 glibc ABI.  On this target
- * _Float32 is float, _Float64 and _Float32x are double, and _Float64x is
- * long double (glibc <bits/floatn.h>); in glibc itself strfromf32x is a
- * weak alias of strfromd and strfromf64 is one of strfromd as well.
+ * The _FloatN wrappers follow the x86 glibc ABI.  On both x86-64 and
+ * i386 _Float32 is float, _Float64 and _Float32x are double, and
+ * _Float64x is long double (glibc <bits/floatn.h>); in glibc itself
+ * strfromf32x is a weak alias of strfromd and strfromf64 is one of
+ * strfromd as well.
  * The wrappers therefore use float/double/double/long double, not the
  * "one long double for everything" shortcut.
  *
@@ -501,7 +502,7 @@ G2M_EXPORT int strfroml(char *s, size_t n, const char *format, long double fp)
 }
 
 /* _Float32 is float, _Float64 and _Float32x are double, _Float64x is
- * long double on x86-64. */
+ * long double on x86 (both x86-64 and i386). */
 G2M_EXPORT int strfromf32(char *s, size_t n, const char *format, float fp)
 {
 	return strfromf(s, n, format, fp);
@@ -701,7 +702,11 @@ G2M_EXPORT long double __strtold_nan(const char *nptr, char **endptr, char c)
 		struct {
 			uint64_t sig;
 			uint16_t se;
-			uint16_t pad[3];
+			/* x87 long double is 10 bytes of value plus
+			 * padding: 6 bytes on x86-64, 2 on i386.  Size the
+			 * padding from the type so the struct matches
+			 * sizeof(long double) on both targets. */
+			uint16_t pad[sizeof(long double) / 2 - 5];
 		} w;
 	} u;
 
@@ -711,6 +716,6 @@ G2M_EXPORT long double __strtold_nan(const char *nptr, char **endptr, char c)
 	u.w.sig = 0xc000000000000000ULL |
 		  (payload & 0x3fffffffffffffffULL);
 	u.w.se = 0x7fff;
-	u.w.pad[0] = u.w.pad[1] = u.w.pad[2] = 0;
+	memset(u.w.pad, 0, sizeof u.w.pad);
 	return u.ld;
 }

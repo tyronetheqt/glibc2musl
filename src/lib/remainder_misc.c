@@ -9,7 +9,7 @@
  *   __mbrtowc, __libc_ns_makecanon/__libc_ns_samename, __libc_msgrcv,
  *   __libc_msgsnd, __libc_clntudp_bufcreate, __libc_rpc_getport,
  *   _seterr_reply, __ivaliduser, _obstack, mcount/_mcount/
- *   _dl_mcount_wrapper and __wcstof128_internal.
+ *   _dl_mcount_wrapper and __wcstof128_internal (x86-64 only).
  *
  * Several of these are deliberately partial:
  *   - IDNA implements RFC 3492 Punycode for labels.  It does not perform the
@@ -84,14 +84,30 @@ __assert(const char *assertion, const char *file, int line,
 /*
  * Layout of glibc's struct file_change_detection (include/file_change_
  * detection.h): off64_t size, ino64_t ino, struct __timespec64 mtime,
- * struct __timespec64 ctime.  On x86-64 Linux all of these use 64-bit
- * fields, so struct timespec from musl has the same layout.
+ * struct __timespec64 ctime.
+ *
+ * struct __timespec64 (include/struct___timespec64.h) is not musl's
+ * timespec on i386.  There __TIMESIZE == 32, so glibc defines it as
+ * { __time64_t tv_sec; __int32_t tv_nsec; __int32_t :32; } - 16 bytes with
+ * tv_nsec at 8 - while musl's 16-byte timespec puts tv_nsec at 12 (it
+ * mirrors the kernel's 64-bit tv_sec/tv_nsec pair with padding in between
+ * on little-endian).  On x86-64 both are { long; long } with tv_nsec at 8.
  */
+#if G2M_WORDSIZE == 64
+typedef struct timespec g2m_timespec64;
+#else
+typedef struct {
+	int64_t tv_sec;
+	int32_t tv_nsec;
+	int32_t __pad;
+} g2m_timespec64;
+#endif
+
 struct file_change_detection {
 	off_t size;
 	ino_t ino;
-	struct timespec mtime;
-	struct timespec ctime;
+	g2m_timespec64 mtime;
+	g2m_timespec64 ctime;
 };
 
 _Static_assert(sizeof(struct file_change_detection) == 48,
@@ -1047,12 +1063,24 @@ G2M_EXPORT int __libc_msgsnd(int msqid, const void *msgp, size_t msgsz,
 
 /*
  * The RPC types are private to rpc_compat.c, but the wrappers below only
- * need pointers and a struct timeval, so declare what is used.
+ * need pointers and a timeval, so declare what is used.  The timeval is
+ * passed by value and must have the caller's layout: glibc i386 is time32
+ * (two 32-bit longs, 8 bytes) while musl's is 16 bytes.  Must match
+ * g2m_rpc_timeval in rpc_compat.c.
  */
 typedef struct CLIENT CLIENT;
 
+#if G2M_WORDSIZE == 64 || G2M_TIME_BITS == 64
+typedef struct timeval g2m_rpc_timeval;
+#else
+typedef struct {
+	int32_t tv_sec;
+	int32_t tv_usec;
+} g2m_rpc_timeval;
+#endif
+
 extern CLIENT *clntudp_bufcreate(struct sockaddr_in *, unsigned long,
-				 unsigned long, struct timeval, int *,
+				 unsigned long, g2m_rpc_timeval, int *,
 				 unsigned int, unsigned int);
 extern unsigned short pmap_getport(struct sockaddr_in *, unsigned long,
 				   unsigned long, unsigned int);
@@ -1060,7 +1088,7 @@ extern unsigned short pmap_getport(struct sockaddr_in *, unsigned long,
 G2M_EXPORT CLIENT *__libc_clntudp_bufcreate(struct sockaddr_in *raddr,
 					   unsigned long program,
 					   unsigned long version,
-					   struct timeval wait, int *sockp,
+					   g2m_rpc_timeval wait, int *sockp,
 					   unsigned int sendsz,
 					   unsigned int recvsz)
 {
@@ -1151,15 +1179,32 @@ struct g2m_rpc_err {
 	} ru;
 };
 
-_Static_assert(sizeof(struct g2m_rpc_msg) == 96, "glibc rpc_msg layout");
-_Static_assert(sizeof(struct g2m_rpc_err) == 24, "glibc rpc_err layout");
+#if G2M_WORDSIZE == 64
+_Static_assert(sizeof(struct g2m_rpc_msg) == 96, "glibc x86-64 rpc_msg layout");
+_Static_assert(sizeof(struct g2m_rpc_err) == 24, "glibc x86-64 rpc_err layout");
 _Static_assert(offsetof(struct g2m_rpc_msg, ru) == 16,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct g2m_rpc_msg,
 			ru.RM_rmb.ru.RP_ar.ar_stat) == 48,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct g2m_rpc_msg, ru.RM_rmb.ru.RP_ar.ru) == 56,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
+#else
+/*
+ * i386 (sunrpc/rpc/rpc_msg.h, rpc/clnt.h): u_long, pointers and enums are
+ * 4 bytes.  rpc_msg is 48 (ru at 8, ar_stat at 24, ar.ru at 28); rpc_err
+ * is 12 (status plus a two-long union).
+ */
+_Static_assert(sizeof(struct g2m_rpc_msg) == 48, "glibc i386 rpc_msg layout");
+_Static_assert(sizeof(struct g2m_rpc_err) == 12, "glibc i386 rpc_err layout");
+_Static_assert(offsetof(struct g2m_rpc_msg, ru) == 8,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct g2m_rpc_msg,
+			ru.RM_rmb.ru.RP_ar.ar_stat) == 24,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct g2m_rpc_msg, ru.RM_rmb.ru.RP_ar.ru) == 28,
+	       "glibc i386 rpc_msg layout");
+#endif
 
 enum {
 	G2M_RPC_SUCCESS = 0,
@@ -1384,6 +1429,12 @@ G2M_EXPORT void _dl_mcount_wrapper(void *selfpc)
 /* Float128 wide-character conversion                                   */
 /* ------------------------------------------------------------------ */
 
+/*
+ * binary128 is x86-64 only in this shim: on i386 the libgcc tf
+ * soft-float helpers needed for _Float128 conversions are unavailable
+ * to the port (see src/lib/float128_math.c).
+ */
+#if defined(__x86_64__)
 extern _Float128 wcstof128(const wchar_t *__restrict,
 			  wchar_t **__restrict);
 
@@ -1394,3 +1445,4 @@ G2M_EXPORT _Float128 __wcstof128_internal(const wchar_t *nptr,
 	(void)group;
 	return wcstof128(nptr, endptr);
 }
+#endif

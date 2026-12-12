@@ -96,6 +96,7 @@ struct gaicb {
 	int __glibc_reserved[5];
 };
 
+#if G2M_WORDSIZE == 64
 _Static_assert(offsetof(struct gaicb, ar_result) == 24,
 	       "glibc x86-64 gaicb layout changed");
 _Static_assert(offsetof(struct gaicb, __return) == 32,
@@ -106,14 +107,76 @@ _Static_assert(sizeof(struct gaicb) == 56,
 /* The fields used here sit at the same offsets in glibc's and musl's
    sigevent, and both objects are 64 bytes; the whole struct is copied. */
 _Static_assert(offsetof(struct sigevent, sigev_value) == 0,
-	       "sigevent ABI mismatch");
+	       "x86-64 sigevent ABI mismatch");
 _Static_assert(offsetof(struct sigevent, sigev_signo) == 8,
-	       "sigevent ABI mismatch");
+	       "x86-64 sigevent ABI mismatch");
 _Static_assert(offsetof(struct sigevent, sigev_notify) == 12,
-	       "sigevent ABI mismatch");
+	       "x86-64 sigevent ABI mismatch");
 _Static_assert(offsetof(struct sigevent, sigev_notify_function) == 16,
-	       "sigevent ABI mismatch");
-_Static_assert(sizeof(struct sigevent) == 64, "sigevent ABI mismatch");
+	       "x86-64 sigevent ABI mismatch");
+_Static_assert(sizeof(struct sigevent) == 64, "x86-64 sigevent ABI mismatch");
+#else
+/* i386 (resolv/netdb.h, posix/signal.h): four pointers + int + int[5] =
+   40 bytes, ar_result at 12 and __return at 16.
+
+   sigevent is 64 bytes on both libcs, but the 4-byte union sigval puts
+   sigev_signo at 4, sigev_notify at 8 and the notify union (function at
+   its head) at 12.  glibc's bits/types/sigevent_t.h and musl's
+   include/signal.h agree on those offsets, so the whole-struct copy is
+   still valid. */
+_Static_assert(offsetof(struct gaicb, ar_result) == 12,
+	       "glibc i386 gaicb layout changed");
+_Static_assert(offsetof(struct gaicb, __return) == 16,
+	       "glibc i386 gaicb layout changed");
+_Static_assert(sizeof(struct gaicb) == 40,
+	       "glibc i386 gaicb layout changed");
+
+_Static_assert(offsetof(struct sigevent, sigev_value) == 0,
+	       "i386 sigevent ABI mismatch");
+_Static_assert(offsetof(struct sigevent, sigev_signo) == 4,
+	       "i386 sigevent ABI mismatch");
+_Static_assert(offsetof(struct sigevent, sigev_notify) == 8,
+	       "i386 sigevent ABI mismatch");
+_Static_assert(offsetof(struct sigevent, sigev_notify_function) == 12,
+	       "i386 sigevent ABI mismatch");
+_Static_assert(sizeof(struct sigevent) == 64, "i386 sigevent ABI mismatch");
+#endif
+
+/*
+ * gai_suspend is a glibc-only interface, so TIMEOUT always points at a
+ * glibc struct timespec.  On i386 time32 that is two 32-bit words
+ * ({ time_t tv_sec; long tv_nsec; }, 8 bytes total); on i386 time64 it is
+ * { 64-bit tv_sec; 32-bit tv_nsec; 32-bit pad; }.  musl's timespec is 16
+ * bytes in both cases but keeps tv_nsec at offset 12, so read the glibc
+ * fields explicitly.  On x86-64 the layouts coincide.
+ */
+static struct timespec g2m_caller_timespec(const struct timespec *ts)
+{
+	struct timespec out;
+
+#if G2M_WORDSIZE == 64
+	out = *ts;
+#elif G2M_TIME_BITS == 32
+	{
+		int32_t w[2];
+
+		memcpy(w, ts, sizeof w);
+		out.tv_sec = w[0];
+		out.tv_nsec = w[1];
+	}
+#else
+	{
+		int64_t sec;
+		int32_t nsec;
+
+		memcpy(&sec, (const char *)ts, sizeof sec);
+		memcpy(&nsec, (const char *)ts + 8, sizeof nsec);
+		out.tv_sec = sec;
+		out.tv_nsec = nsec;
+	}
+#endif
+	return out;
+}
 
 /* A request is queued until a worker pops it, then running until done. */
 enum gai_request_state {
@@ -616,6 +679,7 @@ G2M_EXPORT int gai_suspend(const struct gaicb *const list[], int ent,
 			   const struct timespec *timeout)
 {
 	struct timespec deadline;
+	struct timespec rel;
 	int registered = 0;
 	int registered_count = 0;
 	int result;
@@ -623,8 +687,10 @@ G2M_EXPORT int gai_suspend(const struct gaicb *const list[], int ent,
 	int i;
 
 	pthread_once(&gai_once, gai_init);
-	if (timeout)
-		gai_deadline_in(&deadline, timeout);
+	if (timeout) {
+		rel = g2m_caller_timespec(timeout);
+		gai_deadline_in(&deadline, &rel);
+	}
 
 	pthread_mutex_lock(&gai_lock);
 	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldstate);

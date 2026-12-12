@@ -54,6 +54,16 @@
 #define G2M_FUTEX_WAIT 0
 #define G2M_FUTEX_WAKE 1
 
+/*
+ * ELF class of the running ABI: Elf64 headers on x86-64 (LP64), Elf32
+ * headers on i386 (ILP32).  ElfW() below selects the matching structs.
+ */
+#if defined(__LP64__)
+#define G2M_ELFCLASS ELFCLASS64
+#else
+#define G2M_ELFCLASS ELFCLASS32
+#endif
+
 /* glibc's PTHREAD_MUTEX_ADAPTIVE_NP; musl headers do not name it. */
 #ifndef PTHREAD_MUTEX_ADAPTIVE_NP
 #define PTHREAD_MUTEX_ADAPTIVE_NP 3
@@ -276,7 +286,7 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 				} else if (have) {
 					if (off == 0 && strcmp(path, cpath) == 0
 					    && end - start
-					       >= sizeof(Elf64_Ehdr)) {
+					       >= sizeof(ElfW(Ehdr))) {
 						*base_out = start;
 						g2m_raw_close((int)fd);
 						return 1;
@@ -287,7 +297,7 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 					 * holds a full ELF header. */
 					if (fallback >= start && fallback < end
 					    && end - fallback
-					       >= sizeof(Elf64_Ehdr))
+					       >= sizeof(ElfW(Ehdr)))
 						have_fallback = 1;
 				}
 			}
@@ -309,12 +319,12 @@ static int g2m_mapping_for(uintptr_t addr, uintptr_t *base_out)
 }
 
 /* Does DYNAMIC, mapped at BIAS, list libc.so.6 in DT_NEEDED? */
-static int g2m_dyn_needs_glibc(uintptr_t bias, const Elf64_Dyn *dyn,
+static int g2m_dyn_needs_glibc(uintptr_t bias, const ElfW(Dyn) *dyn,
 			      uintptr_t lo, uintptr_t hi)
 {
-	const Elf64_Dyn *d;
-	Elf64_Addr strtab = 0;
-	Elf64_Xword strsz = 0;
+	const ElfW(Dyn) *d;
+	ElfW(Addr) strtab = 0;
+	ElfW(Xword) strsz = 0;
 	uintptr_t st;
 
 	if (!dyn)
@@ -360,22 +370,22 @@ static int g2m_dyn_needs_glibc(uintptr_t bias, const Elf64_Dyn *dyn,
 /* Does the ELF object whose header is at BASE list libc.so.6 in DT_NEEDED? */
 static int g2m_object_needs_glibc(uintptr_t base)
 {
-	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
-	const Elf64_Phdr *ph;
-	const Elf64_Dyn *dyn = NULL;
+	const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)base;
+	const ElfW(Phdr) *ph;
+	const ElfW(Dyn) *dyn = NULL;
 	uintptr_t lo = UINTPTR_MAX, hi = 0;
 	uintptr_t bias;
 	int i;
 
 	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0
-	    || eh->e_ident[EI_CLASS] != ELFCLASS64
-	    || eh->e_phentsize != sizeof(Elf64_Phdr) || !eh->e_phnum
+	    || eh->e_ident[EI_CLASS] != G2M_ELFCLASS
+	    || eh->e_phentsize != sizeof(ElfW(Phdr)) || !eh->e_phnum
 	    || eh->e_phnum > 128)
 		return 0;
 	/* The header address is the load bias only for ET_DYN; ET_EXEC
 	 * segments are already absolute. */
 	bias = eh->e_type == ET_EXEC ? 0 : base;
-	ph = (const Elf64_Phdr *)(base + eh->e_phoff);
+	ph = (const ElfW(Phdr) *)(base + eh->e_phoff);
 	for (i = 0; i < eh->e_phnum; i++) {
 		if (ph[i].p_type == PT_LOAD) {
 			uintptr_t start = bias + ph[i].p_vaddr;
@@ -388,7 +398,7 @@ static int g2m_object_needs_glibc(uintptr_t base)
 			if (end > hi)
 				hi = end;
 		} else if (ph[i].p_type == PT_DYNAMIC) {
-			dyn = (const Elf64_Dyn *)(bias + ph[i].p_vaddr);
+			dyn = (const ElfW(Dyn) *)(bias + ph[i].p_vaddr);
 		}
 	}
 	return g2m_dyn_needs_glibc(bias, dyn, lo, hi);
@@ -415,7 +425,7 @@ static int g2m_snapshot_count;
 
 static int g2m_snapshot_cb(struct dl_phdr_info *info, size_t size, void *data)
 {
-	const Elf64_Phdr *dynph = NULL;
+	const ElfW(Phdr) *dynph = NULL;
 	uintptr_t lo = UINTPTR_MAX, hi = 0;
 	int i;
 	int count;
@@ -423,7 +433,7 @@ static int g2m_snapshot_cb(struct dl_phdr_info *info, size_t size, void *data)
 	(void)data;
 
 	for (i = 0; i < info->dlpi_phnum; i++) {
-		const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
 
 		if (ph->p_type == PT_LOAD) {
 			uintptr_t start = (uintptr_t)info->dlpi_addr + ph->p_vaddr;
@@ -446,7 +456,7 @@ static int g2m_snapshot_cb(struct dl_phdr_info *info, size_t size, void *data)
 	g2m_snapshot[count].end = hi;
 	g2m_snapshot[count].glibc =
 		g2m_dyn_needs_glibc((uintptr_t)info->dlpi_addr,
-				   dynph ? (const Elf64_Dyn *)((uintptr_t)info->dlpi_addr
+				   dynph ? (const ElfW(Dyn) *)((uintptr_t)info->dlpi_addr
 							      + dynph->p_vaddr)
 					 : NULL,
 				   lo, hi);
@@ -863,16 +873,55 @@ static struct g2m_mutex_slot *g2m_slot_insert(struct g2m_real_pthread *r,
 }
 
 /*
- * glibc's pthread_mutex_t on x86-64, as far as the kind bits go:
- * __lock(0) __count(4) __owner(8) __nusers(12) __kind(16) ...
+ * glibc's struct __pthread_mutex_s, as far as the kind bits go.  The
+ * field order differs by architecture (sysdeps/x86/nptl/bits/struct_mutex.h
+ * puts __nusers before __kind only under __x86_64__):
+ *
+ *   x86-64: __lock(0) __count(4) __owner(8) __nusers(12) __kind(16) ...
+ *   i386:   __lock(0) __count(4) __owner(8) __kind(12) __nusers(16) ...
+ *
+ * glibc's own comment on __kind says it "must stay at this position in
+ * the structure to maintain binary compatibility with static
+ * initializers", so both offsets are load-bearing: a glibc-compiled
+ * PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP writes kind at 16 on x86-64 and
+ * at 12 on i386.
  */
 struct g2m_glibc_mutex {
-	int lock;
-	unsigned int count;
-	int owner;
-	unsigned int nusers;
-	int kind;
+	int lock;		/* 0 */
+	unsigned int count;	/* 4 */
+	int owner;		/* 8 */
+#if G2M_WORDSIZE == 64
+	unsigned int nusers;	/* 12 */
+	int kind;		/* 16 */
+#else
+	int kind;		/* 12 */
+	unsigned int nusers;	/* 16 */
+#endif
 };
+
+_Static_assert(offsetof(struct g2m_glibc_mutex, lock) == 0,
+	       "glibc mutex __lock offset");
+_Static_assert(offsetof(struct g2m_glibc_mutex, count) == 4,
+	       "glibc mutex __count offset");
+_Static_assert(offsetof(struct g2m_glibc_mutex, owner) == 8,
+	       "glibc mutex __owner offset");
+#if G2M_WORDSIZE == 64
+_Static_assert(offsetof(struct g2m_glibc_mutex, nusers) == 12,
+	       "glibc x86-64 mutex __nusers offset");
+_Static_assert(offsetof(struct g2m_glibc_mutex, kind) == 16,
+	       "glibc x86-64 mutex __kind offset");
+_Static_assert(sizeof(pthread_mutex_t) == 40,
+	       "glibc/musl x86-64 pthread_mutex_t size");
+#else
+_Static_assert(offsetof(struct g2m_glibc_mutex, kind) == 12,
+	       "glibc i386 mutex __kind offset");
+_Static_assert(offsetof(struct g2m_glibc_mutex, nusers) == 16,
+	       "glibc i386 mutex __nusers offset");
+_Static_assert(sizeof(pthread_mutex_t) == 24,
+	       "glibc/musl i386 pthread_mutex_t size");
+#endif
+_Static_assert(sizeof(struct g2m_glibc_mutex) <= sizeof(pthread_mutex_t),
+	       "the mutex mirror is only a prefix of pthread_mutex_t");
 
 #define G2M_GLIBC_KIND_MASK 3
 #define G2M_GLIBC_ROBUST 16
@@ -1019,10 +1068,19 @@ static int g2m_kernel_gettid(void)
 {
 	long r;
 
+#if G2M_WORDSIZE == 64
 	__asm__ __volatile__("syscall"
 			     : "=a"(r)
 			     : "a"((long)SYS_gettid)
 			     : "rcx", "r11", "memory");
+#else
+	/* i386: int $0x80, number in eax, result in eax.  gettid has no
+	 * arguments, so no argument register is touched. */
+	__asm__ __volatile__("int $0x80"
+			     : "=a"(r)
+			     : "a"((long)SYS_gettid)
+			     : "memory");
+#endif
 	return (int)r;
 }
 
@@ -1056,16 +1114,31 @@ static int g2m_thread_gettid(void)
  * Raw syscalls for the classification path and the registry lock.  In a
  * raw-clone child with a foreign thread pointer, musl's syscall wrappers
  * may write errno through that foreign TP; these helpers touch no TLS.
+ *
+ * x86-64 uses the syscall instruction (arguments rdi/rsi/rdx/r10, rcx and
+ * r11 clobbered).  i386 uses int $0x80 with the arguments in
+ * ebx/ecx/edx/esi/edi/ebp.  ebx holds the PIC GOT pointer in this DSO, so
+ * the first argument is exchanged through edi around the trap and swapped
+ * back afterwards (the same trick musl's arch/i386/syscall_arch.h uses
+ * for -fPIC builds); the kernel preserves every register but eax.
  */
 static long g2m_raw_openat(const char *path, int flags)
 {
 	long r;
 
+#if G2M_WORDSIZE == 64
 	__asm__ __volatile__("syscall"
 			     : "=a"(r)
 			     : "a"((long)SYS_openat), "D"((long)-100),
 			       "S"(path), "d"((long)flags)
 			     : "rcx", "r11", "memory");
+#else
+	__asm__ __volatile__("xchg %%ebx,%%edi; int $0x80; xchg %%ebx,%%edi"
+			     : "=a"(r)
+			     : "a"((long)SYS_openat), "D"((long)-100),
+			       "c"(path), "d"((long)flags)
+			     : "memory");
+#endif
 	return r;
 }
 
@@ -1073,11 +1146,19 @@ static long g2m_raw_read(int fd, void *buf, size_t n)
 {
 	long r;
 
+#if G2M_WORDSIZE == 64
 	__asm__ __volatile__("syscall"
 			     : "=a"(r)
 			     : "a"((long)SYS_read), "D"((long)fd),
 			       "S"(buf), "d"((long)n)
 			     : "rcx", "r11", "memory");
+#else
+	__asm__ __volatile__("xchg %%ebx,%%edi; int $0x80; xchg %%ebx,%%edi"
+			     : "=a"(r)
+			     : "a"((long)SYS_read), "D"((long)fd),
+			       "c"(buf), "d"((long)n)
+			     : "memory");
+#endif
 	return r;
 }
 
@@ -1085,23 +1166,40 @@ static long g2m_raw_close(int fd)
 {
 	long r;
 
+#if G2M_WORDSIZE == 64
 	__asm__ __volatile__("syscall"
 			     : "=a"(r)
 			     : "a"((long)SYS_close), "D"((long)fd)
 			     : "rcx", "r11", "memory");
+#else
+	__asm__ __volatile__("xchg %%ebx,%%edi; int $0x80; xchg %%ebx,%%edi"
+			     : "=a"(r)
+			     : "a"((long)SYS_close), "D"((long)fd)
+			     : "memory");
+#endif
 	return r;
 }
 
 static long g2m_raw_futex(void *addr, int op, int val)
 {
-	register long r10 __asm__("r10") = 0;
 	long r;
+
+#if G2M_WORDSIZE == 64
+	register long r10 __asm__("r10") = 0;
 
 	__asm__ __volatile__("syscall"
 			     : "=a"(r)
 			     : "a"((long)SYS_futex), "D"(addr), "S"((long)op),
 			       "d"((long)val), "r"(r10)
 			     : "rcx", "r11", "memory");
+#else
+	/* futex(uaddr, op, val, timeout): timeout is NULL (0) in esi. */
+	__asm__ __volatile__("xchg %%ebx,%%edi; int $0x80; xchg %%ebx,%%edi"
+			     : "=a"(r)
+			     : "a"((long)SYS_futex), "D"(addr), "c"((long)op),
+			       "d"((long)val), "S"(0L)
+			     : "memory");
+#endif
 	return r;
 }
 
@@ -1109,7 +1207,9 @@ static void g2m_mirror_owner(pthread_mutex_t *m, int owned)
 {
 	int tid = owned ? g2m_thread_gettid() : 0;
 
-	memcpy((char *)m + 8, &tid, sizeof tid);
+	/* __owner is at offset 8 on both x86 ABIs. */
+	memcpy((char *)m + offsetof(struct g2m_glibc_mutex, owner), &tid,
+	       sizeof tid);
 }
 
 /* Has the shadow's lock word been fully released?  (For a recursive mutex a
@@ -1151,6 +1251,28 @@ pthread_mutex_t *g2m_mutex_backing(pthread_mutex_t *m, int caller_glibc,
 	return NULL;
 }
 
+/*
+ * musl 1.2.6 field indices (src/internal/pthread_impl.h).  __SU is
+ * sizeof(size_t)/sizeof(int): 2 on x86-64, 1 on i386.  The indices the shim
+ * reads directly are word-based and land in the same bytes on both:
+ *
+ *   _m_type __i[0] (0)   _m_lock __vi[1] (4)   _m_waiters __vi[2] (8)
+ *   _c_shared __p[0] (0) _c_clock __i[4] (16)  _c_lock __vi[8] (32)
+ *   _rw_lock __vi[0] (0) _rw_waiters __vi[1] (4) _rw_shared __i[2] (8)
+ *
+ * The i386 attribute indices (__SU == 1) are _a_stacksize __s[0],
+ * _a_guardsize __s[1], _a_stackaddr __s[2], _a_detach __i[3], _a_sched
+ * __i[4], _a_policy __i[5], _a_prio __i[6]; the shim only touches attributes
+ * through musl's public accessors, never by field index, so they matter only
+ * as documentation.
+ */
+_Static_assert(offsetof(pthread_mutex_t, __u) + 2 * sizeof(int) == 8,
+	       "musl mutex _m_waiters offset");
+_Static_assert(offsetof(pthread_cond_t, __u) + 4 * sizeof(int) == 16,
+	       "musl cond _c_clock offset");
+_Static_assert(offsetof(pthread_rwlock_t, __u) + 2 * sizeof(int) == 8,
+	       "musl rwlock _rw_shared offset");
+
 /* musl's pthread_cond_t: _c_shared at 0, _c_clock at 16. */
 __attribute__((visibility("hidden")))
 int g2m_cond_shared(const pthread_cond_t *c)
@@ -1183,6 +1305,42 @@ int g2m_musl_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
 	return g2m_real()->cond_timedwait(c, m, ts);
 }
 
+/*
+ * Widen a caller's absolute deadline into musl's struct timespec.
+ *
+ * x86-64 and i386-time64 agree with musl.  On i386 with glibc's historic
+ * 32-bit time_t (G2M_TIME_BITS == 32) the glibc object is 8 bytes:
+ * 32-bit tv_sec followed by long tv_nsec.  musl i386 always has 64-bit
+ * time_t, so tv_nsec happens to sit at the same offset 4 but tv_sec must
+ * be sign-extended.  CALLER_GLIBC says which ABI the pointer came from;
+ * the entry points classify their own return address first, because a
+ * shared helper's return address points into the shim.
+ *
+ * Mixed time32/time64 callers in one process cannot be told apart by
+ * this test; the build's G2M_TIME_BITS selects the assumed glibc ABI.
+ */
+__attribute__((visibility("hidden")))
+void g2m_timespec_from_caller(const struct timespec *in, struct timespec *out,
+			     int caller_glibc)
+{
+#if G2M_WORDSIZE == 32 && G2M_TIME_BITS == 32
+	if (caller_glibc) {
+		struct {
+			int32_t tv_sec;
+			int32_t tv_nsec;
+		} g;
+
+		memcpy(&g, in, sizeof g);
+		out->tv_sec = (time_t)g.tv_sec;
+		out->tv_nsec = (long)g.tv_nsec;
+		return;
+	}
+#else
+	(void)caller_glibc;
+#endif
+	*out = *in;
+}
+
 static int g2m_drop_shadow(pthread_mutex_t *m)
 {
 	struct g2m_mutex_slot *slot = g2m_slot_find((uintptr_t)m);
@@ -1208,10 +1366,12 @@ static void g2m_debug_recursive_lock(pthread_mutex_t *m,
 
 	if (!g2m_debug_enabled() || !g2m_debug_take())
 		return;
-	memcpy(&kind, (char *)m + 16, sizeof kind);
+	memcpy(&kind, (char *)m + offsetof(struct g2m_glibc_mutex, kind),
+	       sizeof kind);
 	if ((kind & 3) != PTHREAD_MUTEX_RECURSIVE)
 		return;
-	memcpy(&owner, (char *)m + 8, sizeof owner);
+	memcpy(&owner, (char *)m + offsetof(struct g2m_glibc_mutex, owner),
+	       sizeof owner);
 	g2m_dbg_s("PO recursive lock m=");
 	g2m_dbg_x((uintptr_t)m);
 	g2m_dbg_s(" shadow=");
@@ -1303,6 +1463,18 @@ G2M_EXPORT int __pthread_mutex_init(pthread_mutex_t *m,
 	return g2m_mutex_init_impl(m, attr, G2M_CALLER_IS_GLIBC());
 }
 
+/*
+ * Only objects on the main stack are logged.  On x86-64 the stack lives
+ * above 0x7ff000000000.  On i386 user space ends at 0xc0000000 and the
+ * initial stack sits just below it, so the same "high address" filter is
+ * 0xbf000000 (the top 16 MiB).  This is diagnostic only.
+ */
+#if G2M_WORDSIZE == 64
+#define G2M_STACK_MUTEX_MIN ((uintptr_t)0x7ff000000000ULL)
+#else
+#define G2M_STACK_MUTEX_MIN ((uintptr_t)0xbf000000UL)
+#endif
+
 /* Log routing for main-stack mutexes (the Chromium tid-cache mutex). */
 static void g2m_debug_stack_mutex(pthread_mutex_t *m, int caller_glibc,
 				 struct g2m_mutex_slot *slot, uintptr_t ra)
@@ -1311,7 +1483,7 @@ static void g2m_debug_stack_mutex(pthread_mutex_t *m, int caller_glibc,
 	uintptr_t base = 0;
 	int mapped, needs = -1;
 
-	if (!g2m_debug_enabled() || (uintptr_t)m < 0x7ff000000000ULL)
+	if (!g2m_debug_enabled() || (uintptr_t)m < G2M_STACK_MUTEX_MIN)
 		return;
 	mapped = g2m_mapping_for(ra, &base);
 	if (mapped)
@@ -1345,8 +1517,10 @@ static void g2m_debug_stack_mutex(pthread_mutex_t *m, int caller_glibc,
 		g2m_dbg_s(" veskhits=");
 		g2m_dbg_d(mvesk);
 	}
-	memcpy(&owner, (char *)m + 8, sizeof owner);
-	memcpy(&kind, (char *)m + 16, sizeof kind);
+	memcpy(&owner, (char *)m + offsetof(struct g2m_glibc_mutex, owner),
+	       sizeof owner);
+	memcpy(&kind, (char *)m + offsetof(struct g2m_glibc_mutex, kind),
+	       sizeof kind);
 	memcpy(&lockw, (char *)m + 4, sizeof lockw);
 	g2m_dbg_s("PO stackmutex m=");
 	g2m_dbg_x((uintptr_t)m);
@@ -1478,9 +1652,18 @@ static int g2m_mutex_timedlock_impl(pthread_mutex_t *m,
 G2M_EXPORT int pthread_mutex_timedlock(pthread_mutex_t *m,
 				       const struct timespec *abstime)
 {
+	struct timespec ts;
+	int caller_glibc;
+
+#if G2M_WORDSIZE == 64 || G2M_TIME_BITS == 64
 	if (g2m_mutex_fast(m))
 		return g2m_real()->mutex_timedlock(m, abstime);
-	return g2m_mutex_timedlock_impl(m, abstime, G2M_CALLER_IS_GLIBC());
+#endif
+	/* On i386-time32 the caller's deadline needs the ABI check even for
+	 * a plain mutex, so the classification cannot be skipped there. */
+	caller_glibc = G2M_CALLER_IS_GLIBC();
+	g2m_timespec_from_caller(abstime, &ts, caller_glibc);
+	return g2m_mutex_timedlock_impl(m, &ts, caller_glibc);
 }
 
 static int g2m_mutex_unlock_impl(pthread_mutex_t *m, int caller_glibc)
@@ -1621,16 +1804,17 @@ G2M_EXPORT int pthread_cond_timedwait(pthread_cond_t *cond,
 				     const struct timespec *abstime)
 {
 	pthread_mutex_t *backing;
+	struct timespec ts;
+	uintptr_t ra = (uintptr_t)__builtin_return_address(0);
 	int err;
 
-	backing = g2m_cond_backing_at(mutex,
-				      (uintptr_t)__builtin_return_address(0),
-				      &err);
+	backing = g2m_cond_backing_at(mutex, ra, &err);
 	if (!backing)
 		return err;
 	if (g2m_cond_shared(cond) && backing != mutex)
 		return ENOTSUP;
-	return g2m_musl_cond_timedwait(cond, backing, abstime);
+	g2m_timespec_from_caller(abstime, &ts, g2m_caller_is_glibc_cached(ra));
+	return g2m_musl_cond_timedwait(cond, backing, &ts);
 }
 
 /* ---- mutex attribute entry points ------------------------------------ */
@@ -1860,54 +2044,146 @@ struct g2m_rwlock_slot {
 
 static struct g2m_rwlock_slot g2m_rwlock_slots[G2M_RWLOCK_SLOTS];
 
-/* glibc's struct __pthread_rwlock_arch_t, x86-64. */
+/*
+ * glibc's struct __pthread_rwlock_arch_t (sysdeps/x86/nptl/bits/
+ * struct_rwlock.h).  The first six futex words are the same on both
+ * x86 ABIs; after them the fields are reordered:
+ *
+ *   x86-64 (56 bytes): readers(0) writers(4) wrphase_futex(8)
+ *                      writers_futex(12) pad3(16) pad4(20) cur_writer(24)
+ *                      shared(28) rwelision(29) pad1[7](30) pad2(40)
+ *                      flags(48)  [union tail padding 52..55]
+ *   i386   (32 bytes): readers(0) writers(4) wrphase_futex(8)
+ *                      writers_futex(12) pad3(16) pad4(20) flags(24)
+ *                      shared(25) rwelision(26) pad2(27) cur_writer(28)
+ *
+ * glibc's own __PTHREAD_RWLOCK_FLAGS_OFFSET is 48 on x86-64 and 24 on
+ * i386 (sysdeps/i386/nptl/pthread-offsets.h), which pins the two layouts.
+ */
 struct g2m_glibc_rwlock {
-	int readers;
-	int writers;
-	int wrphase_futex;
-	int writers_futex;
-	int pad3;
-	int pad4;
-	unsigned char flags;
-	unsigned char shared;
-	unsigned char pad1;
-	unsigned char pad2;
-	int cur_writer;
+	unsigned int readers;		/* 0 */
+	unsigned int writers;		/* 4 */
+	unsigned int wrphase_futex;	/* 8 */
+	unsigned int writers_futex;	/* 12 */
+	unsigned int pad3;		/* 16 */
+	unsigned int pad4;		/* 20 */
+#if G2M_WORDSIZE == 64
+	int cur_writer;			/* 24 */
+	int shared;			/* 28 */
+	signed char rwelision;		/* 29 */
+	unsigned char pad1[7];		/* 30 */
+	unsigned long pad2;		/* 40 */
+	unsigned int flags;		/* 48 */
+	unsigned int tail_pad;		/* 52 (implicit padding in glibc) */
+#else
+	unsigned char flags;		/* 24 */
+	unsigned char shared;		/* 25 */
+	signed char rwelision;		/* 26 */
+	unsigned char pad2;		/* 27 */
+	int cur_writer;			/* 28 */
+#endif
 };
+
+_Static_assert(offsetof(struct g2m_glibc_rwlock, readers) == 0,
+	       "glibc rwlock __readers offset");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, writers) == 4,
+	       "glibc rwlock __writers offset");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, wrphase_futex) == 8,
+	       "glibc rwlock __wrphase_futex offset");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, writers_futex) == 12,
+	       "glibc rwlock __writers_futex offset");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, pad3) == 16,
+	       "glibc rwlock __pad3 offset");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, pad4) == 20,
+	       "glibc rwlock __pad4 offset");
+#if G2M_WORDSIZE == 64
+_Static_assert(offsetof(struct g2m_glibc_rwlock, cur_writer) == 24,
+	       "glibc x86-64 rwlock __cur_writer offset");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, shared) == 28,
+	       "glibc x86-64 rwlock __shared offset");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, flags) == 48,
+	       "glibc x86-64 rwlock __flags offset (pthread-offsets.h)");
+_Static_assert(sizeof(struct g2m_glibc_rwlock) == 56
+	       && sizeof(pthread_rwlock_t) == 56,
+	       "x86-64 pthread_rwlock_t is 56 bytes");
+#else
+_Static_assert(offsetof(struct g2m_glibc_rwlock, flags) == 24,
+	       "glibc i386 rwlock __flags offset (pthread-offsets.h)");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, shared) == 25,
+	       "glibc i386 rwlock __shared offset");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, cur_writer) == 28,
+	       "glibc i386 rwlock __cur_writer offset");
+_Static_assert(sizeof(struct g2m_glibc_rwlock) == 32
+	       && sizeof(pthread_rwlock_t) == 32,
+	       "i386 pthread_rwlock_t is 32 bytes");
+#endif
 
 /*
  * Process-shared rwlocks cannot be represented by the registry: it is
  * per-process storage, so two processes would each get their own shadow and
  * not exclude each other.  For PTHREAD_PROCESS_SHARED the caller's object is
- * used directly as a musl rwlock instead.  Both ABIs are 56 bytes on x86-64
- * and musl keeps all of its state in the first three words, so the object is
- * a valid musl rwlock; musl's shared futexes then work across the mapping.
+ * used directly as a musl rwlock instead.  glibc and musl agree on the size
+ * (56 bytes on x86-64, 32 on i386) and musl keeps all of its state in the
+ * first three words, so the object is a valid musl rwlock; musl's shared
+ * futexes then work across the mapping.
  *
- * A marker in the trailing padding (unused by glibc beyond its 32-byte
- * __data and by musl beyond word 2) identifies such an object without the
- * registry.  That is required after fork or in another process: the lock is
- * no longer all-zero while live, so it cannot be recognized by the adoption
- * check, and a registry lookup would miss.
+ * A marker in glibc's __pad3 (unused by glibc and by musl, see below)
+ * identifies such an object without the registry.  That is required after
+ * fork or in another process: the lock is no longer all-zero while live, so
+ * it cannot be recognized by the adoption check, and a registry lookup
+ * would miss.
  */
-#define G2M_RW_DIRECT_OFFSET 48
-#define G2M_RW_DIRECT_MAGIC UINT64_C(0x67324d52574c4b31) /* "g2MRWLK1" */
+/*
+ * The marker lives in glibc's __pad3 and __pad4, which are unused by every
+ * implementation that can share the object:
+ *
+ *   - musl 1.2.6 uses only the first three words of pthread_rwlock_t on
+ *     both ABIs (_rw_lock, _rw_waiters, _rw_shared; pthread_impl.h), i.e.
+ *     bytes 0..11;
+ *   - glibc 2.41 names __pad3/__pad4 as padding and no source file ever
+ *     references them (only the struct definition does); the live i386
+ *     fields after them are flags(24), shared(25), rwelision(26),
+ *     pad2(27) and cur_writer(28), and on x86-64 cur_writer(24),
+ *     shared(28), rwelision(29), pad2(40) and flags(48);
+ *   - the static initializers leave __pad3/__pad4 zero.
+ *
+ * A 64-bit magic (two 32-bit words, so no alignment assumption) therefore
+ * cannot collide with glibc's fields on either ABI, nor with musl's, and
+ * it fits in the 32-byte i386 object.  The old x86-64-only marker at offset
+ * 48 overlapped __flags (glibc's lock kind), which this scheme also avoids.
+ */
+#define G2M_RW_DIRECT_OFFSET 16
+#define G2M_RW_DIRECT_MAGIC0 UINT32_C(0x67324d52) /* "g2MR" */
+#define G2M_RW_DIRECT_MAGIC1 UINT32_C(0x574c4b31) /* "WLK1" */
 
+_Static_assert(offsetof(struct g2m_glibc_rwlock, pad3)
+	       == G2M_RW_DIRECT_OFFSET,
+	       "direct marker must start in glibc's __pad3");
+_Static_assert(offsetof(struct g2m_glibc_rwlock, pad4)
+	       == G2M_RW_DIRECT_OFFSET + 4,
+	       "direct marker must end in glibc's __pad4");
 _Static_assert(sizeof(pthread_rwlock_t) >= G2M_RW_DIRECT_OFFSET + 8,
 	       "pthread_rwlock_t is too small for the direct marker");
+_Static_assert(offsetof(pthread_rwlock_t, __u) + 2 * sizeof(int) + sizeof(int)
+	       <= G2M_RW_DIRECT_OFFSET,
+	       "direct marker must not overlap musl's _rw_* words");
 
 static int g2m_rwlock_direct(const pthread_rwlock_t *rw)
 {
-	uint64_t magic;
+	uint32_t magic[2];
 
-	memcpy(&magic, (const char *)rw + G2M_RW_DIRECT_OFFSET, sizeof magic);
-	return magic == G2M_RW_DIRECT_MAGIC;
+	memcpy(magic, (const char *)rw + G2M_RW_DIRECT_OFFSET, sizeof magic);
+	return magic[0] == G2M_RW_DIRECT_MAGIC0
+		&& magic[1] == G2M_RW_DIRECT_MAGIC1;
 }
 
 static void g2m_rwlock_mark_direct(pthread_rwlock_t *rw, int direct)
 {
-	uint64_t magic = direct ? G2M_RW_DIRECT_MAGIC : 0;
+	uint32_t magic[2];
 
-	memcpy((char *)rw + G2M_RW_DIRECT_OFFSET, &magic, sizeof magic);
+	magic[0] = direct ? G2M_RW_DIRECT_MAGIC0 : 0;
+	magic[1] = direct ? G2M_RW_DIRECT_MAGIC1 : 0;
+	memcpy((char *)rw + G2M_RW_DIRECT_OFFSET, magic, sizeof magic);
 }
 
 static size_t g2m_rw_slot_hash(uintptr_t address)
@@ -2312,51 +2588,93 @@ static size_t g2m_glibc_stacksize(void)
 }
 
 /*
- * glibc's x86-64 struct pthread_attr (sysdeps/nptl/internaltypes.h), as
- * stored in the public 56-byte pthread_attr_t:
+ * glibc's struct pthread_attr (sysdeps/nptl/internaltypes.h), as stored in
+ * the public pthread_attr_t.  The struct is a prefix of the public union,
+ * so its size and offsets follow the target's size_t/pointer width:
  *
- *    0  struct sched_param schedparam   (int sched_priority)
- *    4  int schedpolicy
- *    8  int flags
- *   16  size_t guardsize
- *   24  void *stackaddr                 (top of the stack, grows down)
- *   32  size_t stacksize
- *   40  struct pthread_attr_extension *extension
- *   48  void *unused
+ *   x86-64 (struct 56, public pthread_attr_t 56):
+ *      0  struct sched_param schedparam   (int sched_priority)
+ *      4  int schedpolicy
+ *      8  int flags
+ *     16  size_t guardsize
+ *     24  void *stackaddr                 (top of the stack, grows down)
+ *     32  size_t stacksize
+ *     40  struct pthread_attr_extension *extension
+ *     48  void *unused
+ *
+ *   i386 (struct 32, public pthread_attr_t 36):
+ *      0  int sched_priority
+ *      4  int schedpolicy
+ *      8  int flags
+ *     12  size_t guardsize
+ *     16  void *stackaddr
+ *     20  size_t stacksize
+ *     24  struct pthread_attr_extension *extension
+ *     28  void *unused
  *
  * The affinity map, its size and the signal mask live in the heap
  * extension.  This shim never allocates one and refuses those requests
  * (ENOTSUP), so a non-NULL extension is neither trusted nor freed.
  *
- * musl's pthread_attr_t is seven words with unrelated meanings, so for a
- * glibc-classified caller the object stays in glibc layout and is
- * translated to musl only inside pthread_create/pthread_getattr_np.
- * musl-classified callers are forwarded to musl unchanged.
+ * musl's pthread_attr_t has unrelated meanings for the same bytes (36 bytes
+ * on i386, 56 on x86-64), so for a glibc-classified caller the object stays
+ * in glibc layout and is translated to musl only inside
+ * pthread_create/pthread_getattr_np.  musl-classified callers are forwarded
+ * to musl unchanged.
  */
 struct g2m_glibc_attr {
 	int sched_priority;	/* 0 */
 	int schedpolicy;	/* 4 */
 	int flags;		/* 8 */
+#if G2M_WORDSIZE == 64
 	int pad;		/* 12 */
 	size_t guardsize;	/* 16 */
 	void *stackaddr;	/* 24 */
 	size_t stacksize;	/* 32 */
 	void *extension;	/* 40 */
 	void *unused;		/* 48 */
+#else
+	size_t guardsize;	/* 12 */
+	void *stackaddr;	/* 16 */
+	size_t stacksize;	/* 20 */
+	void *extension;	/* 24 */
+	void *unused;		/* 28 */
+#endif
 };
 
+_Static_assert(offsetof(struct g2m_glibc_attr, sched_priority) == 0,
+	       "glibc pthread_attr schedparam offset");
+_Static_assert(offsetof(struct g2m_glibc_attr, schedpolicy) == 4,
+	       "glibc pthread_attr schedpolicy offset");
+_Static_assert(offsetof(struct g2m_glibc_attr, flags) == 8,
+	       "glibc pthread_attr flags offset");
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct g2m_glibc_attr) == 56,
-	       "glibc x86-64 pthread_attr_t is 56 bytes");
+	       "glibc x86-64 struct pthread_attr is 56 bytes");
 _Static_assert(sizeof(pthread_attr_t) == 56,
 	       "musl x86-64 pthread_attr_t is 56 bytes");
 _Static_assert(offsetof(struct g2m_glibc_attr, guardsize) == 16,
-	       "glibc pthread_attr guardsize offset");
+	       "glibc x86-64 pthread_attr guardsize offset");
 _Static_assert(offsetof(struct g2m_glibc_attr, stackaddr) == 24,
-	       "glibc pthread_attr stackaddr offset");
+	       "glibc x86-64 pthread_attr stackaddr offset");
 _Static_assert(offsetof(struct g2m_glibc_attr, stacksize) == 32,
-	       "glibc pthread_attr stacksize offset");
+	       "glibc x86-64 pthread_attr stacksize offset");
 _Static_assert(offsetof(struct g2m_glibc_attr, extension) == 40,
-	       "glibc pthread_attr extension offset");
+	       "glibc x86-64 pthread_attr extension offset");
+#else
+_Static_assert(sizeof(struct g2m_glibc_attr) == 32,
+	       "glibc i386 struct pthread_attr is 32 bytes");
+_Static_assert(sizeof(pthread_attr_t) == 36,
+	       "glibc/musl i386 pthread_attr_t is 36 bytes");
+_Static_assert(offsetof(struct g2m_glibc_attr, guardsize) == 12,
+	       "glibc i386 pthread_attr guardsize offset");
+_Static_assert(offsetof(struct g2m_glibc_attr, stackaddr) == 16,
+	       "glibc i386 pthread_attr stackaddr offset");
+_Static_assert(offsetof(struct g2m_glibc_attr, stacksize) == 20,
+	       "glibc i386 pthread_attr stacksize offset");
+_Static_assert(offsetof(struct g2m_glibc_attr, extension) == 24,
+	       "glibc i386 pthread_attr extension offset");
+#endif
 
 /* ATTR_FLAG_* from glibc's sysdeps/nptl/internaltypes.h. */
 #define G2M_GA_DETACHSTATE 0x0001

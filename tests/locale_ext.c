@@ -286,7 +286,7 @@ static void test_strfrom(void)
 	CHECK(strfromd(b, sizeof b, "%fX", 1.0) == -1);
 
 	/* _FloatN aliases: _Float32=float, _Float64/_Float32x=double,
-	 * _Float64x=long double on x86-64. */
+	 * _Float64x=long double on x86 (x86-64 and i386 alike). */
 	memset(b, 'X', sizeof b);
 	CHECK(strfromf32(b, sizeof b, "%.1f", 1.25f) == 3);
 	CHECK(strcmp(b, "1.2") == 0);

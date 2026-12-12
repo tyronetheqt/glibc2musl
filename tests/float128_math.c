@@ -25,6 +25,20 @@
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
+#if !defined(__x86_64__)
+/*
+ * The shim provides the binary128 entry points on x86-64 only: on i386
+ * the libgcc tf soft-float helpers are unavailable to the port, so there
+ * is nothing to test (see src/lib/float128_math.c).
+ */
+#include <stdio.h>
+
+int main(void)
+{
+	puts("SKIP float128_math (binary128 bridge is x86-64 only)");
+	return 77;
+}
+#else
 #define _GNU_SOURCE
 #include <complex.h>
 #include <dlfcn.h>
@@ -727,3 +741,4 @@ int main(void)
 	printf("float128_math: %d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }
+#endif /* __x86_64__ */

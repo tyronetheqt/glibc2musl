@@ -69,7 +69,17 @@
 /* glibc's POSIX_SPAWN_SETCGROUP (__USE_GNU); musl has no equivalent. */
 #define G2M_SPAWN_SETCGROUP 0x100
 
+/*
+ * glibc's posix_spawn_file_actions_t: two ints, the action pointer, then
+ * __pad[16].  On i386 the pointer is 4 bytes, so the object is 76 bytes
+ * (posix/spawn.h and bits/types/struct_spawn_file_actions.h); on x86-64 it
+ * is 80.
+ */
+#if G2M_WORDSIZE == 64
 #define G2M_FA_BYTES 80
+#else
+#define G2M_FA_BYTES 76
+#endif
 #define G2M_ACTION_GROW 8
 #define G2M_ACTION_MAX 1000000
 
@@ -650,7 +660,13 @@ static int g2m_closefrom_rlimit(int from, int keep)
 	struct rlimit rl;
 	rlim_t fd;
 
-	if (syscall(SYS_getrlimit, RLIMIT_NOFILE, &rl) != 0)
+	/*
+	 * Use the libc wrapper, not the raw syscall: on i386 musl's
+	 * SYS_getrlimit is ugetrlimit, whose kernel struct rlimit is two
+	 * 32-bit words, while this file's struct rlimit has 64-bit rlim_t
+	 * fields.  getrlimit() uses prlimit64 and converts correctly.
+	 */
+	if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
 		return -1;
 	if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > (1U << 20)) {
 		errno = ENOTSUP;

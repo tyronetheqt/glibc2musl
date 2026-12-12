@@ -26,11 +26,11 @@
  * Nothing here pretends an RPC succeeded: connection, timeout, protocol and
  * decode failures are reported through enum clnt_stat and errno.
  *
- * ABI notes (x86-64 glibc, LP64)
- * -----------------------------
+ * ABI notes (glibc)
+ * -----------------
  * The structures below mirror glibc's rpc header declarations byte for byte;
  * they are redeclared because musl has no RPC headers.  Sizes/offsets on
- * x86-64:
+ * x86-64 (LP64):
  *
  *   XDR (48 bytes):      x_op 0, x_ops 8, x_public 16, x_private 24,
  *                        x_base 32, x_handy 40
@@ -42,6 +42,11 @@
  *   struct pmap:         pm_prog 0, pm_vers 8, pm_prot 16, pm_port 24
  *                        (four unsigned longs, size 32)
  *   struct pmaplist:     pml_map 0 (32 bytes), pml_next 32 (size 40)
+ *
+ * On i386 (ILP32) every pointer and u_long is 4 bytes: XDR is 24 (x_ops 4,
+ * x_handy 20), xdr_ops 40, CLIENT 12 (cl_ops 4), clnt_ops 24, rpcent 12,
+ * pmap 16 and pmaplist 20 (pml_next 16).  The static assertions below pin
+ * both layouts.
  *
  * Do not substitute a different layout: glibc binaries (lsof in particular)
  * walk CLIENT.cl_ops and struct pmaplist themselves.
@@ -73,6 +78,24 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+/*
+ * struct timeval crosses the ABI by value in the RPC entry points
+ * (clntudp_bufcreate, clntudp_create, pmap_rmtcall and the cl_call ops
+ * slot).  glibc i386 defaults to 32-bit time_t, so its timeval is two
+ * 32-bit longs (8 bytes) while musl's is two 64-bit fields (16 bytes).
+ * Take the caller's layout at the boundary; internal code uses this type
+ * throughout this file (no musl interface here consumes a timeval).
+ * With G2M_TIME_BITS=64 the glibc and musl timeval layouts agree.
+ */
+#if G2M_WORDSIZE == 64 || G2M_TIME_BITS == 64
+typedef struct timeval g2m_rpc_timeval;
+#else
+typedef struct {
+	int32_t tv_sec;
+	int32_t tv_usec;
+} g2m_rpc_timeval;
+#endif
 
 /* ------------------------------------------------------------------ */
 /* glibc-layout RPC/XDR types (see the ABI notes above).                */
@@ -176,7 +199,7 @@ struct CLIENT {
 	struct clnt_ops {
 		enum clnt_stat (*cl_call)(CLIENT *, unsigned long,
 					  g2m_xdrproc_t, void *,
-					  g2m_xdrproc_t, void *, struct timeval);
+					  g2m_xdrproc_t, void *, g2m_rpc_timeval);
 		void (*cl_abort)(void);
 		void (*cl_geterr)(CLIENT *, struct rpc_err *);
 		bool_t (*cl_freeres)(CLIENT *, g2m_xdrproc_t, void *);
@@ -206,6 +229,7 @@ struct pmaplist {
 	struct pmaplist *pml_next;
 };
 
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(XDR) == 48, "glibc x86-64 XDR layout");
 _Static_assert(offsetof(XDR, x_ops) == 8, "glibc x86-64 XDR layout");
 _Static_assert(offsetof(XDR, x_handy) == 40, "glibc x86-64 XDR layout");
@@ -219,6 +243,28 @@ _Static_assert(sizeof(struct pmap) == 32, "glibc x86-64 pmap layout");
 _Static_assert(sizeof(struct pmaplist) == 40, "glibc x86-64 pmaplist layout");
 _Static_assert(offsetof(struct pmaplist, pml_next) == 32,
 	       "glibc x86-64 pmaplist layout");
+#else
+/*
+ * i386: pointers and longs are 4 bytes (sunrpc/rpc headers).
+ *   XDR 24 (x_ops 4, x_handy 20), xdr_ops 40 (ten pointers)
+ *   CLIENT 12 (cl_ops 4), clnt_ops 24 (six pointers)
+ *   rpc_err 12 (status + two-long union)
+ *   rpcent 12, pmap 16 (four u_long), pmaplist 20 (pml_next at 16)
+ */
+_Static_assert(sizeof(XDR) == 24, "glibc i386 XDR layout");
+_Static_assert(offsetof(XDR, x_ops) == 4, "glibc i386 XDR layout");
+_Static_assert(offsetof(XDR, x_handy) == 20, "glibc i386 XDR layout");
+_Static_assert(sizeof(struct xdr_ops) == 40, "glibc i386 xdr_ops layout");
+_Static_assert(sizeof(CLIENT) == 12, "glibc i386 CLIENT layout");
+_Static_assert(offsetof(CLIENT, cl_ops) == 4, "glibc i386 CLIENT layout");
+_Static_assert(sizeof(struct clnt_ops) == 24, "glibc i386 clnt_ops layout");
+_Static_assert(sizeof(struct rpc_err) == 12, "glibc i386 rpc_err layout");
+_Static_assert(sizeof(struct rpcent) == 12, "glibc i386 rpcent layout");
+_Static_assert(sizeof(struct pmap) == 16, "glibc i386 pmap layout");
+_Static_assert(sizeof(struct pmaplist) == 20, "glibc i386 pmaplist layout");
+_Static_assert(offsetof(struct pmaplist, pml_next) == 16,
+	       "glibc i386 pmaplist layout");
+#endif
 
 /*
  * Authentication, service transport and RPC message types.  These mirror
@@ -359,48 +405,107 @@ struct rpc_createerr {
 	struct rpc_err cf_error;
 };
 
-_Static_assert(sizeof(struct opaque_auth) == 24, "glibc opaque_auth layout");
+#if G2M_WORDSIZE == 64
+_Static_assert(sizeof(struct opaque_auth) == 24, "glibc x86-64 opaque_auth layout");
 _Static_assert(offsetof(struct opaque_auth, oa_base) == 8,
-	       "glibc opaque_auth layout");
-_Static_assert(sizeof(AUTH) == 72, "glibc AUTH layout");
-_Static_assert(offsetof(AUTH, ah_verf) == 24, "glibc AUTH layout");
-_Static_assert(offsetof(AUTH, ah_ops) == 56, "glibc AUTH layout");
-_Static_assert(offsetof(AUTH, ah_private) == 64, "glibc AUTH layout");
-_Static_assert(sizeof(struct auth_ops) == 40, "glibc auth_ops layout");
-_Static_assert(sizeof(SVCXPRT) == 336, "glibc SVCXPRT layout");
-_Static_assert(offsetof(SVCXPRT, xp_ops) == 8, "glibc SVCXPRT layout");
-_Static_assert(offsetof(SVCXPRT, xp_addrlen) == 16, "glibc SVCXPRT layout");
-_Static_assert(offsetof(SVCXPRT, xp_raddr) == 20, "glibc SVCXPRT layout");
-_Static_assert(offsetof(SVCXPRT, xp_verf) == 40, "glibc SVCXPRT layout");
-_Static_assert(offsetof(SVCXPRT, xp_p1) == 64, "glibc SVCXPRT layout");
-_Static_assert(offsetof(SVCXPRT, xp_p2) == 72, "glibc SVCXPRT layout");
-_Static_assert(offsetof(SVCXPRT, xp_pad) == 80, "glibc SVCXPRT layout");
-_Static_assert(sizeof(struct xp_ops) == 48, "glibc xp_ops layout");
-_Static_assert(sizeof(struct svc_req) == 64, "glibc svc_req layout");
+	       "glibc x86-64 opaque_auth layout");
+_Static_assert(sizeof(AUTH) == 72, "glibc x86-64 AUTH layout");
+_Static_assert(offsetof(AUTH, ah_verf) == 24, "glibc x86-64 AUTH layout");
+_Static_assert(offsetof(AUTH, ah_ops) == 56, "glibc x86-64 AUTH layout");
+_Static_assert(offsetof(AUTH, ah_private) == 64, "glibc x86-64 AUTH layout");
+_Static_assert(sizeof(struct auth_ops) == 40, "glibc x86-64 auth_ops layout");
+_Static_assert(sizeof(SVCXPRT) == 336, "glibc x86-64 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_ops) == 8, "glibc x86-64 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_addrlen) == 16, "glibc x86-64 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_raddr) == 20, "glibc x86-64 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_verf) == 40, "glibc x86-64 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_p1) == 64, "glibc x86-64 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_p2) == 72, "glibc x86-64 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_pad) == 80, "glibc x86-64 SVCXPRT layout");
+_Static_assert(sizeof(struct xp_ops) == 48, "glibc x86-64 xp_ops layout");
+_Static_assert(sizeof(struct svc_req) == 64, "glibc x86-64 svc_req layout");
 _Static_assert(offsetof(struct svc_req, rq_cred) == 24,
-	       "glibc svc_req layout");
+	       "glibc x86-64 svc_req layout");
 _Static_assert(offsetof(struct svc_req, rq_clntcred) == 48,
-	       "glibc svc_req layout");
+	       "glibc x86-64 svc_req layout");
 _Static_assert(offsetof(struct svc_req, rq_xprt) == 56,
-	       "glibc svc_req layout");
-_Static_assert(sizeof(struct rpc_msg) == 96, "glibc rpc_msg layout");
-_Static_assert(offsetof(struct rpc_msg, ru) == 16, "glibc rpc_msg layout");
+	       "glibc x86-64 svc_req layout");
+_Static_assert(sizeof(struct rpc_msg) == 96, "glibc x86-64 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru) == 16, "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct rpc_msg, ru.RM_cmb.cb_prog) == 24,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct rpc_msg, ru.RM_cmb.cb_cred) == 48,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct rpc_msg, ru.RM_cmb.cb_verf) == 72,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct rpc_msg, ru.RM_rmb.ru.RP_ar) == 24,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct rpc_msg, ru.RM_rmb.ru.RP_ar.ar_stat) == 48,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct rpc_msg, ru.RM_rmb.ru.RP_ar.ru) == 56,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(sizeof(struct rpc_createerr) == 32,
-	       "glibc rpc_createerr layout");
+	       "glibc x86-64 rpc_createerr layout");
 _Static_assert(offsetof(struct rpc_createerr, cf_error) == 8,
-	       "glibc rpc_createerr layout");
+	       "glibc x86-64 rpc_createerr layout");
+#else
+/*
+ * i386 (sunrpc/rpc/{auth,svc,rpc_msg,clnt}.h).  Pointers, u_long and
+ * socklen_t are 4 bytes.
+ *   opaque_auth 12 (oa_base 4)
+ *   AUTH 40: cred 12, verf 12 (@12), des_block key 8 (@24),
+ *     auth_ops * @32, private @36; auth_ops is five pointers (20)
+ *   SVCXPRT 308: sock 0, port 4, xp_ops 8, addrlen 12, raddr 16 (16 bytes),
+ *     verf 32 (12), p1 44, p2 48, pad 52 + 256; xp_ops is six pointers (24)
+ *   svc_req 32: three u_long, cred @12, clntcred @24, xprt @28
+ *   rpc_msg 48: xid 0, direction 4, union @8 (call_body 40;
+ *     reply_body 28); cb_prog @12, cb_cred @24, cb_verf @36,
+ *     RP_ar @12, ar_stat @24, ar.ru @28
+ *   rpc_createerr 16: cf_stat + rpc_err @4
+ */
+_Static_assert(sizeof(struct opaque_auth) == 12, "glibc i386 opaque_auth layout");
+_Static_assert(offsetof(struct opaque_auth, oa_base) == 4,
+	       "glibc i386 opaque_auth layout");
+_Static_assert(sizeof(AUTH) == 40, "glibc i386 AUTH layout");
+_Static_assert(offsetof(AUTH, ah_verf) == 12, "glibc i386 AUTH layout");
+_Static_assert(offsetof(AUTH, ah_ops) == 32, "glibc i386 AUTH layout");
+_Static_assert(offsetof(AUTH, ah_private) == 36, "glibc i386 AUTH layout");
+_Static_assert(sizeof(struct auth_ops) == 20, "glibc i386 auth_ops layout");
+_Static_assert(sizeof(SVCXPRT) == 308, "glibc i386 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_ops) == 8, "glibc i386 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_addrlen) == 12, "glibc i386 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_raddr) == 16, "glibc i386 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_verf) == 32, "glibc i386 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_p1) == 44, "glibc i386 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_p2) == 48, "glibc i386 SVCXPRT layout");
+_Static_assert(offsetof(SVCXPRT, xp_pad) == 52, "glibc i386 SVCXPRT layout");
+_Static_assert(sizeof(struct xp_ops) == 24, "glibc i386 xp_ops layout");
+_Static_assert(sizeof(struct svc_req) == 32, "glibc i386 svc_req layout");
+_Static_assert(offsetof(struct svc_req, rq_cred) == 12,
+	       "glibc i386 svc_req layout");
+_Static_assert(offsetof(struct svc_req, rq_clntcred) == 24,
+	       "glibc i386 svc_req layout");
+_Static_assert(offsetof(struct svc_req, rq_xprt) == 28,
+	       "glibc i386 svc_req layout");
+_Static_assert(sizeof(struct rpc_msg) == 48, "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru) == 8, "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_cmb.cb_prog) == 12,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_cmb.cb_cred) == 24,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_cmb.cb_verf) == 36,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_rmb.ru.RP_ar) == 12,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_rmb.ru.RP_ar.ar_stat) == 24,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru.RM_rmb.ru.RP_ar.ru) == 28,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(sizeof(struct rpc_createerr) == 16,
+	       "glibc i386 rpc_createerr layout");
+_Static_assert(offsetof(struct rpc_createerr, cf_error) == 4,
+	       "glibc i386 rpc_createerr layout");
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Memory XDR stream (the equivalent of glibc's xdrmem_create).        */
@@ -718,15 +823,15 @@ struct g2m_rpc_priv {
 	struct sockaddr_in addr;
 	unsigned long prog;
 	unsigned long vers;
-	struct timeval retry;
-	struct timeval timeout;
+	g2m_rpc_timeval retry;
+	g2m_rpc_timeval timeout;
 	struct rpc_err last_error;
 };
 
 static enum clnt_stat g2m_clnt_call(CLIENT *cl, unsigned long proc,
 				    g2m_xdrproc_t inproc, void *in,
 				    g2m_xdrproc_t outproc, void *out,
-				    struct timeval timeout);
+				    g2m_rpc_timeval timeout);
 static void g2m_clnt_abort(void);
 static void g2m_clnt_geterr(CLIENT *cl, struct rpc_err *err);
 static bool_t g2m_clnt_freeres(CLIENT *cl, g2m_xdrproc_t outproc, void *out);
@@ -1475,7 +1580,7 @@ static int g2m_xdr_decode_reply(XDR *xdrs, uint32_t xid,
 static enum clnt_stat g2m_rpc_call(CLIENT *cl, unsigned long proc,
 				   g2m_xdrproc_t inproc, void *in,
 				   g2m_xdrproc_t outproc, void *out,
-				   struct timeval timeout)
+				   g2m_rpc_timeval timeout)
 {
 	struct g2m_rpc_priv *p = cl ? (struct g2m_rpc_priv *)cl->cl_private : NULL;
 	unsigned char *callbuf = NULL, *replybuf = NULL;
@@ -1645,7 +1750,7 @@ done:
 static enum clnt_stat g2m_clnt_call(CLIENT *cl, unsigned long proc,
 				    g2m_xdrproc_t inproc, void *in,
 				    g2m_xdrproc_t outproc, void *out,
-				    struct timeval timeout)
+				    g2m_rpc_timeval timeout)
 {
 	return g2m_rpc_call(cl, proc, inproc, in, outproc, out, timeout);
 }
@@ -1856,7 +1961,7 @@ static CLIENT *g2m_rpc_client_create(const struct sockaddr_in *addr,
 G2M_EXPORT CLIENT *clntudp_bufcreate(struct sockaddr_in *raddr,
 				    unsigned long program,
 				    unsigned long version,
-				    struct timeval wait, int *sockp,
+				    g2m_rpc_timeval wait, int *sockp,
 				    unsigned int sendsz, unsigned int recvsz)
 {
 	CLIENT *cl;
@@ -1874,7 +1979,7 @@ G2M_EXPORT CLIENT *clntudp_bufcreate(struct sockaddr_in *raddr,
 
 G2M_EXPORT CLIENT *clntudp_create(struct sockaddr_in *raddr,
 				 unsigned long program, unsigned long version,
-				 struct timeval wait, int *sockp)
+				 g2m_rpc_timeval wait, int *sockp)
 {
 	return clntudp_bufcreate(raddr, program, version, wait, sockp,
 				G2M_RPC_BUF_SIZE, G2M_RPC_BUF_SIZE);
@@ -1937,7 +2042,7 @@ static unsigned short g2m_pmap_getport(struct sockaddr_in *addr,
 {
 	struct sockaddr_in pmap_addr = *addr;
 	struct pmap parms;
-	struct timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
+	g2m_rpc_timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
 	unsigned long port = 0;
 	enum clnt_stat stat;
 	int sock = -1;
@@ -3168,7 +3273,7 @@ G2M_EXPORT bool_t pmap_set(unsigned long program, unsigned long vers,
 			  int protocol, unsigned short port)
 {
 	struct pmap parms;
-	struct timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
+	g2m_rpc_timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
 	bool_t rslt = G2M_FALSE;
 	CLIENT *cl = g2m_binder_client();
 
@@ -3189,7 +3294,7 @@ G2M_EXPORT bool_t pmap_set(unsigned long program, unsigned long vers,
 G2M_EXPORT bool_t pmap_unset(unsigned long program, unsigned long vers)
 {
 	struct pmap parms;
-	struct timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
+	g2m_rpc_timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
 	bool_t rslt = G2M_FALSE;
 	CLIENT *cl = g2m_binder_client();
 
@@ -3210,7 +3315,7 @@ G2M_EXPORT bool_t pmap_unset(unsigned long program, unsigned long vers)
 G2M_EXPORT struct pmaplist *pmap_getmaps(struct sockaddr_in *address)
 {
 	struct pmaplist *list = NULL;
-	struct timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
+	g2m_rpc_timeval tv = { G2M_PMAP_TIMEOUT_SEC, 0 };
 	int sock = -1;
 	CLIENT *cl;
 
@@ -3233,7 +3338,7 @@ G2M_EXPORT enum clnt_stat pmap_rmtcall(struct sockaddr_in *addr,
 				      unsigned long proc,
 				      g2m_xdrproc_t xdrargs, char *argsp,
 				      g2m_xdrproc_t xdrres, char *resp,
-				      struct timeval tout,
+				      g2m_rpc_timeval tout,
 				      unsigned long *port_ptr)
 {
 	struct sockaddr_in a;
@@ -3316,7 +3421,7 @@ G2M_EXPORT int callrpc(const char *host, unsigned long prognum,
 {
 	struct addrinfo hints, *res = NULL;
 	struct sockaddr_in server_addr;
-	struct timeval timeout = { 5, 0 }, tottimeout = { 25, 0 };
+	g2m_rpc_timeval timeout = { 5, 0 }, tottimeout = { 25, 0 };
 	enum clnt_stat stat;
 	unsigned short port;
 	int sock = -1, rc;
@@ -3393,7 +3498,7 @@ G2M_EXPORT enum clnt_stat clnt_broadcast(unsigned long prog,
 	struct rmtcallres r;
 	struct in_addr addrs[20];
 	struct rpc_err err;
-	struct timeval t;
+	g2m_rpc_timeval t;
 	char outbuf[1400], inbuf[8800];
 	unsigned long port = 0;
 	struct pollfd pfd;

@@ -155,6 +155,11 @@ extern wint_t _IO_wfile_sync(FILE *);
 extern wint_t _IO_wfile_underflow(FILE *);
 extern size_t _IO_wfile_xsputn(FILE *, const void *, size_t);
 
+#ifdef __i386__
+/* glibc's i386 fpos_t is {32-bit off_t, mbstate_t} = 12 bytes; musl's is 16. */
+_Static_assert(sizeof(fpos_t) == 12, "glibc i386 fpos_t");
+#endif
+
 static int failures;
 
 #define CHECK(cond) \

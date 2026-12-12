@@ -499,17 +499,39 @@ G2M_EXPORT int cbc_crypt(char *key, char *buf, unsigned int len,
 /* ------------------------------------------------------------------ */
 
 /*
- * glibc's struct ntptimeval on x86-64: timeval, maxerror, esterror, tai
- * and four reserved longs.  musl's is only the first three fields, so the
- * glibc layout is spelled out here for the ABI.
+ * glibc's struct ntptimeval (sys/timex.h): a struct timeval followed by
+ * seven longs.  The shim itself is compiled against musl's 64-bit
+ * time_t, but a glibc i386 caller keeps glibc's default 32-bit time_t,
+ * so the time field is sized by G2M_TIME_BITS, not by <sys/time.h>.
  */
+struct g2m_glibc_timeval {
+#if G2M_TIME_BITS == 64
+	long long tv_sec;
+	long long tv_usec;
+#else
+	long tv_sec;
+	long tv_usec;
+#endif
+};
+
 struct g2m_ntptimeval {
-	struct timeval time;
+	struct g2m_glibc_timeval time;
 	long maxerror;
 	long esterror;
 	long tai;
 	long reserved[4];
 };
+
+#if G2M_TIME_BITS == 32
+_Static_assert(sizeof(struct g2m_ntptimeval) == 36,
+	       "glibc i386 ntptimeval layout");
+#elif G2M_WORDSIZE == 64
+_Static_assert(sizeof(struct g2m_ntptimeval) == 72,
+	       "glibc x86-64 ntptimeval layout");
+#else
+_Static_assert(sizeof(struct g2m_ntptimeval) == 44,
+	       "glibc i386 time64 ntptimeval layout");
+#endif
 
 G2M_EXPORT int ntp_gettimex(struct g2m_ntptimeval *ntv)
 {
@@ -523,7 +545,8 @@ G2M_EXPORT int ntp_gettimex(struct g2m_ntptimeval *ntv)
 	memset(&tntx, 0, sizeof tntx);
 	tntx.modes = 0;
 	result = clock_adjtime(CLOCK_REALTIME, &tntx);
-	ntv->time = tntx.time;
+	ntv->time.tv_sec = tntx.time.tv_sec;
+	ntv->time.tv_usec = tntx.time.tv_usec;
 	ntv->maxerror = tntx.maxerror;
 	ntv->esterror = tntx.esterror;
 	ntv->tai = tntx.tai;
@@ -547,7 +570,8 @@ G2M_EXPORT int ntp_gettime(struct g2m_ntptimeval *ntv)
 	tntx.modes = 0;
 	result = clock_adjtime(CLOCK_REALTIME, &tntx);
 	/* The historical ABI only promises these three fields. */
-	ntv->time = tntx.time;
+	ntv->time.tv_sec = tntx.time.tv_sec;
+	ntv->time.tv_usec = tntx.time.tv_usec;
 	ntv->maxerror = tntx.maxerror;
 	ntv->esterror = tntx.esterror;
 	return result;
@@ -674,7 +698,12 @@ struct g2m_sgrp {
 	char **sg_mem;
 };
 
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct g2m_sgrp) == 32, "glibc x86-64 sgrp layout");
+#else
+/* nss/gshadow.h: four pointers. */
+_Static_assert(sizeof(struct g2m_sgrp) == 16, "glibc i386 sgrp layout");
+#endif
 
 static int g2m_comma(int c)
 {

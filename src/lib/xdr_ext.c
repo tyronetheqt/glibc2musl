@@ -112,10 +112,19 @@ struct xdr_discrim {
 #define XDR_PUTINT32(xdrs, ip) \
 	((*(xdrs)->x_ops->x_putint32)((xdrs), (ip)))
 
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(XDR) == 48, "glibc x86-64 XDR layout");
 _Static_assert(offsetof(XDR, x_ops) == 8, "glibc x86-64 XDR layout");
 _Static_assert(offsetof(XDR, x_handy) == 40, "glibc x86-64 XDR layout");
 _Static_assert(sizeof(struct xdr_ops) == 80, "glibc x86-64 xdr_ops layout");
+#else
+/* i386 (sunrpc/rpc/xdr.h): x_op 0, x_ops 4, x_public 8, x_private 12,
+ * x_base 16, x_handy 20 -> 24 bytes; ten 4-byte function pointers -> 40. */
+_Static_assert(sizeof(XDR) == 24, "glibc i386 XDR layout");
+_Static_assert(offsetof(XDR, x_ops) == 4, "glibc i386 XDR layout");
+_Static_assert(offsetof(XDR, x_handy) == 20, "glibc i386 XDR layout");
+_Static_assert(sizeof(struct xdr_ops) == 40, "glibc i386 xdr_ops layout");
+#endif
 
 static bool_t g2m_mem_getint32(XDR *xdrs, int32_t *ip)
 {
@@ -1637,6 +1646,7 @@ struct rpc_msg {
 #define acpted_rply ru.RM_rmb.ru.RP_ar
 #define rjcted_rply ru.RM_rmb.ru.RP_dr
 
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct opaque_auth) == 24,
 	       "glibc x86-64 opaque_auth layout");
 _Static_assert(offsetof(struct opaque_auth, oa_base) == 8,
@@ -1659,6 +1669,42 @@ _Static_assert(sizeof(struct rpc_msg) == 96,
 	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct rpc_msg, ru) == 16,
 	       "glibc x86-64 rpc_msg layout");
+#else
+/*
+ * i386: every pointer, long and u_long is 4 bytes.
+ *   opaque_auth { int; char *; u_int; } = 12 (oa_base at 4)
+ *   netobj { u_int; char *; } = 8
+ *   authunix_parms: four 4-byte fields, a pointer and a 4-byte length
+ *     before aup_gids -> 24, aup_gids at 20
+ *   accepted_reply: 12-byte verifier + 4-byte stat + 8-byte union = 24
+ *   rejected_reply: 4-byte stat + 8-byte union = 12
+ *   reply_body: 4-byte stat + 24-byte accepted_reply = 28
+ *   call_body: 4 u_long + two 12-byte opaque_auth = 40
+ *   rpc_msg: 4-byte xid + 4-byte direction + 40-byte union = 48 (ru at 8)
+ */
+_Static_assert(sizeof(struct opaque_auth) == 12,
+	       "glibc i386 opaque_auth layout");
+_Static_assert(offsetof(struct opaque_auth, oa_base) == 4,
+	       "glibc i386 opaque_auth layout");
+_Static_assert(sizeof(struct netobj) == 8, "glibc i386 netobj layout");
+_Static_assert(sizeof(union des_block) == 8, "glibc i386 des_block layout");
+_Static_assert(sizeof(struct authunix_parms) == 24,
+	       "glibc i386 authunix_parms layout");
+_Static_assert(offsetof(struct authunix_parms, aup_gids) == 20,
+	       "glibc i386 authunix_parms layout");
+_Static_assert(sizeof(struct accepted_reply) == 24,
+	       "glibc i386 accepted_reply layout");
+_Static_assert(sizeof(struct rejected_reply) == 12,
+	       "glibc i386 rejected_reply layout");
+_Static_assert(sizeof(struct reply_body) == 28,
+	       "glibc i386 reply_body layout");
+_Static_assert(sizeof(struct call_body) == 40,
+	       "glibc i386 call_body layout");
+_Static_assert(sizeof(struct rpc_msg) == 48,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg, ru) == 8,
+	       "glibc i386 rpc_msg layout");
+#endif
 
 G2M_EXPORT bool_t xdr_netobj(XDR *xdrs, struct netobj *np)
 {
@@ -1907,8 +1953,14 @@ struct rmtcallres {
 	xdrproc_t xdr_results;
 };
 
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct pmap) == 32, "glibc x86-64 pmap layout");
 _Static_assert(sizeof(des_block) == 8, "glibc x86-64 des_block layout");
+#else
+/* i386: pmap is four 4-byte u_longs; des_block is two 32-bit words. */
+_Static_assert(sizeof(struct pmap) == 16, "glibc i386 pmap layout");
+_Static_assert(sizeof(des_block) == 8, "glibc i386 des_block layout");
+#endif
 
 G2M_EXPORT bool_t xdr_pmap(XDR *xdrs, struct pmap *regs)
 {

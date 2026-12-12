@@ -104,6 +104,18 @@ static int gmon_clock_ticks(void)
 }
 
 /*
+ * Interrupted PC from a signal ucontext.  x86-64 stores it in REG_RIP
+ * (64-bit greg_t); i386 stores a 32-bit EIP in REG_EIP (greg_t is int).
+ */
+#if defined(__x86_64__)
+#define G2M_UCONTEXT_PC(uc) ((unsigned long)(uc)->uc_mcontext.gregs[REG_RIP])
+#elif defined(__i386__)
+#define G2M_UCONTEXT_PC(uc) ((unsigned long)(uc)->uc_mcontext.gregs[REG_EIP])
+#else
+# error "gmon: unsupported architecture"
+#endif
+
+/*
  * SIGPROF sampler.  Only async-signal-safe operations are used: the PC
  * comes from the ucontext, and the bucket is a plain unsigned-short
  * increment (racy across threads, exactly like the historical libc
@@ -121,7 +133,7 @@ static void gmon_sigprof(int sig, siginfo_t *info, void *context)
 	if (gmonparam.state != GMON_PROF_ON || gmonparam.kcount == NULL)
 		return;
 
-	pc = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];
+	pc = G2M_UCONTEXT_PC(uc);
 	if (pc < gmonparam.lowpc || pc >= gmonparam.highpc)
 		return;
 
@@ -308,6 +320,19 @@ static void gmon_put64(unsigned char *dst, uint64_t value)
 	gmon_put32(dst + 4, (uint32_t)(value >> 32));
 }
 
+/*
+ * gmon.out stores addresses as the writing program's native pointer
+ * (glibc's gmon_hist_hdr uses char *), so gprof built for the same ABI
+ * reads 8-byte values on x86-64 and 4-byte values on i386.
+ */
+static void gmon_put_word(unsigned char *dst, unsigned long value)
+{
+	if (sizeof value == sizeof(uint64_t))
+		gmon_put64(dst, (uint64_t)value);
+	else
+		gmon_put32(dst, (uint32_t)value);
+}
+
 struct gmon_load_address {
 	unsigned long address;
 	unsigned long pc;
@@ -377,7 +402,8 @@ static void gmon_write_out(void)
 	struct g2m_gmonparam *p = &gmonparam;
 	unsigned long load_address = gmon_load_address(p->lowpc);
 	unsigned char header[20];
-	unsigned char hist[1 + 40];
+	/* tag, two native-word addresses, hist_size, prof_rate, dimension. */
+	unsigned char hist[1 + 2 * sizeof(unsigned long) + 4 + 4 + 16];
 	int fd;
 
 	fd = gmon_open_out();
@@ -394,16 +420,24 @@ static void gmon_write_out(void)
 	}
 
 	if (p->kcountsize > 0) {
+		size_t off = 1;
+
 		hist[0] = GMON_TAG_TIME_HIST;
-		gmon_put64(hist + 1, (uint64_t)(p->lowpc - load_address));
-		gmon_put64(hist + 9, (uint64_t)(p->highpc - load_address));
-		gmon_put32(hist + 17,
+		gmon_put_word(hist + off,
+			      p->lowpc - load_address);
+		off += sizeof(unsigned long);
+		gmon_put_word(hist + off,
+			      p->highpc - load_address);
+		off += sizeof(unsigned long);
+		gmon_put32(hist + off,
 			   (uint32_t)(p->kcountsize / sizeof(HISTCOUNTER)));
-		gmon_put32(hist + 21, (uint32_t)gmon_clock_ticks());
-		memset(hist + 25, 0, 15);
-		memcpy(hist + 25, "seconds", 7);
-		hist[40] = 's';
-		if (gmon_fd_write(fd, hist, sizeof hist) < 0) {
+		off += 4;
+		gmon_put32(hist + off, (uint32_t)gmon_clock_ticks());
+		off += 4;
+		memset(hist + off, 0, 16);
+		memcpy(hist + off, "seconds", 7);
+		hist[off + 15] = 's';
+		if (gmon_fd_write(fd, hist, off + 16) < 0) {
 			close(fd);
 			return;
 		}

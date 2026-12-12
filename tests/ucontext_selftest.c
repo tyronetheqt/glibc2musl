@@ -9,6 +9,7 @@
  */
 #define _GNU_SOURCE
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,34 +135,82 @@ static void func_exit(void)
 	/* Returns with uc_link == NULL: the process must exit with 0. */
 }
 
-/* 6. getcontext()/setcontext() restore the floating-point control state. */
+/* 6. getcontext()/setcontext() restore the floating-point control state.
+ * i386 has no MXCSR in glibc's ucontext (the x87 environment is the whole
+ * fpstate), so only the x87 control word is checked there. */
 static ucontext_t fpu_uc;
 static int fpu_stage;
 static unsigned short fpu_cw;
+#if defined(__x86_64__)
 static unsigned int fpu_mxcsr;
+#endif
 
 static void func_fpu(void)
 {
 	unsigned short cw;
+#if defined(__x86_64__)
 	unsigned int mx;
+#endif
 
 	__asm__ volatile ("fnstcw %0" : "=m" (fpu_cw));
+#if defined(__x86_64__)
 	__asm__ volatile ("stmxcsr %0" : "=m" (fpu_mxcsr));
+#endif
 	getcontext(&fpu_uc);
 	if (fpu_stage++ == 0) {
-		/* Change both control words after the context was captured. */
+		/* Change the control word(s) after the context was captured. */
 		__asm__ volatile ("fnstcw %0" : "=m" (cw));
 		cw ^= 0x0c00;	/* rounding control */
 		__asm__ volatile ("fldcw %0" : : "m" (cw));
+#if defined(__x86_64__)
 		__asm__ volatile ("stmxcsr %0" : "=m" (mx));
 		mx ^= 1u << 13;	/* MXCSR rounding control */
 		__asm__ volatile ("ldmxcsr %0" : : "m" (mx));
+#endif
 		setcontext(&fpu_uc);
 	}
 	__asm__ volatile ("fnstcw %0" : "=m" (cw));
-	__asm__ volatile ("stmxcsr %0" : "=m" (mx));
 	CHECK(cw == fpu_cw);
+#if defined(__x86_64__)
+	__asm__ volatile ("stmxcsr %0" : "=m" (mx));
 	CHECK(mx == fpu_mxcsr);
+#endif
+}
+
+/* 7. A signal handler's ucontext reports the interrupted PC and SP in the
+ * arch-specific gregs slots (REG_EIP/REG_ESP on i386, REG_RIP/REG_RSP on
+ * x86_64). */
+static volatile sig_atomic_t sig_seen;
+static void *sig_pc;
+static void *sig_sp;
+
+static void sig_handler(int sig, siginfo_t *si, void *ctx)
+{
+	ucontext_t *uc = ctx;
+
+	(void)sig;
+	(void)si;
+	sig_seen = 1;
+#if defined(__i386__)
+	sig_pc = (void *)(uintptr_t)uc->uc_mcontext.gregs[REG_EIP];
+	sig_sp = (void *)(uintptr_t)uc->uc_mcontext.gregs[REG_ESP];
+#else
+	sig_pc = (void *)(uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+	sig_sp = (void *)(uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+#endif
+}
+
+static void raise_sigusr2(void)
+{
+	raise(SIGUSR2);
+}
+
+/* Distance check that cannot overflow on 32-bit: |a - b| < limit. */
+static int nearby(const void *a, const void *b, uintptr_t limit)
+{
+	uintptr_t d = (uintptr_t)a - (uintptr_t)b;
+
+	return d < limit || (uintptr_t)-d < limit;
 }
 
 int main(void)
@@ -245,6 +294,27 @@ int main(void)
 
 	/* 6. Floating-point control state round trip. */
 	func_fpu();
+
+	/* 7. Signal handler ucontext exposes the interrupted PC/SP. */
+	{
+		struct sigaction sa;
+		char stack_local;
+
+		memset(&sa, 0, sizeof sa);
+		sa.sa_sigaction = sig_handler;
+		sa.sa_flags = SA_SIGINFO;
+		sigemptyset(&sa.sa_mask);
+		CHECK(sigaction(SIGUSR2, &sa, NULL) == 0);
+		raise_sigusr2();
+		CHECK(sig_seen == 1);
+		/* The interrupted PC is in libc (inside raise/tgkill), so
+		 * only require it to be a plausible code address; the SP
+		 * must be on the stack this call is using. */
+		CHECK(sig_pc != NULL);
+		CHECK((uintptr_t)sig_pc >= 0x1000);
+		CHECK(sig_sp != NULL);
+		CHECK(nearby(sig_sp, &stack_local, 1024 * 1024));
+	}
 
 	sigprocmask(SIG_UNBLOCK, &set, NULL);
 

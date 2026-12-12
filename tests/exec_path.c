@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <link.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,54 +89,64 @@ struct elf_map {
 	char path[64];
 };
 
-static void put16(unsigned char *p, uint16_t v)
-{
-	memcpy(p, &v, sizeof v);
-}
-
-static void put32(unsigned char *p, uint32_t v)
-{
-	memcpy(p, &v, sizeof v);
-}
-
-static void put64(unsigned char *p, uint64_t v)
-{
-	memcpy(p, &v, sizeof v);
-}
+/*
+ * Fixtures use the native ELF class through ElfW(): ELF32 on i386, ELF64
+ * on x86-64, which is the only class the reader can ever be asked about
+ * in a real process.
+ */
+#if defined(__LP64__)
+#define G2M_TEST_ELFCLASS ELFCLASS64
+#define G2M_TEST_EM EM_X86_64
+#else
+#define G2M_TEST_ELFCLASS ELFCLASS32
+#define G2M_TEST_EM EM_386
+#endif
 
 static void elf_header(unsigned char *p, uint16_t type, uint64_t phoff,
 		       uint16_t phnum, uint16_t phentsize)
 {
-	memcpy(p, ELFMAG, SELFMAG);
-	p[EI_CLASS] = ELFCLASS64;
-	p[EI_DATA] = ELFDATA2LSB;
-	p[EI_VERSION] = EV_CURRENT;
-	put16(p + 16, type);
-	put16(p + 18, EM_X86_64);
-	put32(p + 20, EV_CURRENT);
-	put64(p + 32, phoff);
-	put16(p + 52, sizeof(Elf64_Ehdr));
-	put16(p + 54, phentsize);
-	put16(p + 56, phnum);
+	ElfW(Ehdr) eh;
+
+	memset(&eh, 0, sizeof eh);
+	memcpy(eh.e_ident, ELFMAG, SELFMAG);
+	eh.e_ident[EI_CLASS] = G2M_TEST_ELFCLASS;
+	eh.e_ident[EI_DATA] = ELFDATA2LSB;
+	eh.e_ident[EI_VERSION] = EV_CURRENT;
+	eh.e_type = type;
+	eh.e_machine = G2M_TEST_EM;
+	eh.e_version = EV_CURRENT;
+	eh.e_phoff = (ElfW(Off))phoff;
+	eh.e_ehsize = sizeof eh;
+	eh.e_phentsize = phentsize;
+	eh.e_phnum = phnum;
+	memcpy(p, &eh, sizeof eh);
 }
 
 static void elf_phdr(unsigned char *p, uint32_t type, uint64_t vaddr,
 		     uint64_t memsz)
 {
-	put32(p + 0, type);
-	put32(p + 4, PF_R);
-	put64(p + 8, vaddr);	/* p_offset */
-	put64(p + 16, vaddr);	/* p_vaddr */
-	put64(p + 24, vaddr);	/* p_paddr */
-	put64(p + 32, memsz);	/* p_filesz */
-	put64(p + 40, memsz);	/* p_memsz */
-	put64(p + 48, 8);	/* p_align */
+	ElfW(Phdr) ph;
+
+	memset(&ph, 0, sizeof ph);
+	ph.p_type = type;
+	ph.p_flags = PF_R;
+	ph.p_offset = (ElfW(Off))vaddr;
+	ph.p_vaddr = (ElfW(Addr))vaddr;
+	ph.p_paddr = (ElfW(Addr))vaddr;
+	ph.p_filesz = (ElfW(Xword))memsz;
+	ph.p_memsz = (ElfW(Xword))memsz;
+	ph.p_align = 8;
+	memcpy(p, &ph, sizeof ph);
 }
 
 static void elf_dyn(unsigned char *p, int64_t tag, uint64_t val)
 {
-	put64(p, (uint64_t)tag);
-	put64(p + 8, val);
+	ElfW(Dyn) d;
+
+	memset(&d, 0, sizeof d);
+	d.d_tag = (ElfW(Sxword))tag;
+	d.d_un.d_val = (ElfW(Xword))val;
+	memcpy(p, &d, sizeof d);
 }
 
 static int map_elf(struct elf_map *m, const void *data, size_t size)
@@ -216,36 +227,36 @@ static void test_elf_reader(void)
 
 	/* Program header table past the end of the mapping. */
 	memset(data, 0, sizeof data);
-	elf_header(data, ET_DYN, ELF_IMAGE, 1, sizeof(Elf64_Phdr));
+	elf_header(data, ET_DYN, ELF_IMAGE, 1, sizeof(ElfW(Phdr)));
 	check_elf_image(data, sizeof data, 0);
 
 	/* Absurd e_phnum must be capped, not walked. */
 	memset(data, 0, sizeof data);
-	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 0xffff,
-		   sizeof(Elf64_Phdr));
+	elf_header(data, ET_DYN, sizeof(ElfW(Ehdr)), 0xffff,
+		   sizeof(ElfW(Phdr)));
 	check_elf_image(data, sizeof data, 0);
 
-	/* Odd e_phoff: reject before forming an Elf64_Phdr pointer. */
+	/* Odd e_phoff: reject before forming an ElfW(Phdr) pointer. */
 	memset(data, 0, sizeof data);
-	elf_header(data, ET_DYN, 1, 1, sizeof(Elf64_Phdr));
+	elf_header(data, ET_DYN, 1, 1, sizeof(ElfW(Phdr)));
 	check_elf_image(data, sizeof data, 0);
 
 	/* Dynamic array with no DT_NULL: the walk stops at the mapping. */
 	memset(data, 0, sizeof data);
-	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 2, sizeof(Elf64_Phdr));
-	elf_phdr(data + sizeof(Elf64_Ehdr), PT_LOAD, 0, ELF_IMAGE);
-	elf_phdr(data + sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+	elf_header(data, ET_DYN, sizeof(ElfW(Ehdr)), 2, sizeof(ElfW(Phdr)));
+	elf_phdr(data + sizeof(ElfW(Ehdr)), PT_LOAD, 0, ELF_IMAGE);
+	elf_phdr(data + sizeof(ElfW(Ehdr)) + sizeof(ElfW(Phdr)),
 		 PT_DYNAMIC, 0x800, 0x800);
-	for (i = 0; i < 0x800 / sizeof(Elf64_Dyn); i++)
-		elf_dyn(data + 0x800 + i * sizeof(Elf64_Dyn), DT_NEEDED, 0);
+	for (i = 0; i < 0x800 / sizeof(ElfW(Dyn)); i++)
+		elf_dyn(data + 0x800 + i * sizeof(ElfW(Dyn)), DT_NEEDED, 0);
 	check_elf_image(data, sizeof data, 0);
 
 	/* DT_STRTAB without DT_STRSZ and without a NUL before the mapping
 	 * end: the name scan must stop at the bound. */
 	memset(data, 0, sizeof data);
-	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 2, sizeof(Elf64_Phdr));
-	elf_phdr(data + sizeof(Elf64_Ehdr), PT_LOAD, 0, ELF_IMAGE);
-	elf_phdr(data + sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+	elf_header(data, ET_DYN, sizeof(ElfW(Ehdr)), 2, sizeof(ElfW(Phdr)));
+	elf_phdr(data + sizeof(ElfW(Ehdr)), PT_LOAD, 0, ELF_IMAGE);
+	elf_phdr(data + sizeof(ElfW(Ehdr)) + sizeof(ElfW(Phdr)),
 		 PT_DYNAMIC, 0x400, 0x100);
 	elf_dyn(data + 0x400, DT_STRTAB, ELF_IMAGE - 9);
 	elf_dyn(data + 0x410, DT_NEEDED, 0);
@@ -255,9 +266,9 @@ static void test_elf_reader(void)
 
 	/* Valid object: the hardened checks must still say yes. */
 	memset(data, 0, sizeof data);
-	elf_header(data, ET_DYN, sizeof(Elf64_Ehdr), 2, sizeof(Elf64_Phdr));
-	elf_phdr(data + sizeof(Elf64_Ehdr), PT_LOAD, 0, ELF_IMAGE);
-	elf_phdr(data + sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr),
+	elf_header(data, ET_DYN, sizeof(ElfW(Ehdr)), 2, sizeof(ElfW(Phdr)));
+	elf_phdr(data + sizeof(ElfW(Ehdr)), PT_LOAD, 0, ELF_IMAGE);
+	elf_phdr(data + sizeof(ElfW(Ehdr)) + sizeof(ElfW(Phdr)),
 		 PT_DYNAMIC, 0x400, 0x100);
 	elf_dyn(data + 0x400, DT_STRTAB, 0x100);
 	elf_dyn(data + 0x410, DT_STRSZ, 0x100);
@@ -265,6 +276,80 @@ static void test_elf_reader(void)
 	elf_dyn(data + 0x430, DT_NULL, 0);
 	memcpy(data + 0x100, "libc.so.6", 10);
 	check_elf_image(data, sizeof data, 1);
+}
+
+/*
+ * A complete ELF object of the other class, with a DT_NEEDED of libc.so.6:
+ * a class-agnostic reader would say yes, but no process maps an object of
+ * a foreign class, so the reader must reject it by EI_CLASS.  On x86-64
+ * this is the 32-bit ELF object; the ELF32 parsing path itself is only
+ * reachable from a 32-bit (i386) build, which the native fixtures above
+ * exercise there.
+ */
+#if defined(__LP64__)
+typedef Elf32_Ehdr foreign_ehdr;
+typedef Elf32_Phdr foreign_phdr;
+typedef Elf32_Dyn foreign_dyn;
+#define FOREIGN_CLASS ELFCLASS32
+#else
+typedef Elf64_Ehdr foreign_ehdr;
+typedef Elf64_Phdr foreign_phdr;
+typedef Elf64_Dyn foreign_dyn;
+#define FOREIGN_CLASS ELFCLASS64
+#endif
+
+static void foreign_elf(unsigned char *data)
+{
+	foreign_ehdr eh;
+	foreign_phdr ph;
+	foreign_dyn d;
+
+	memset(data, 0, ELF_IMAGE);
+	memset(&eh, 0, sizeof eh);
+	memcpy(eh.e_ident, ELFMAG, SELFMAG);
+	eh.e_ident[EI_CLASS] = FOREIGN_CLASS;
+	eh.e_ident[EI_DATA] = ELFDATA2LSB;
+	eh.e_ident[EI_VERSION] = EV_CURRENT;
+	eh.e_type = ET_DYN;
+	eh.e_version = EV_CURRENT;
+	eh.e_phoff = sizeof eh;
+	eh.e_ehsize = sizeof eh;
+	eh.e_phentsize = sizeof ph;
+	eh.e_phnum = 2;
+	memcpy(data, &eh, sizeof eh);
+
+	memset(&ph, 0, sizeof ph);
+	ph.p_type = PT_LOAD;
+	ph.p_flags = PF_R;
+	ph.p_memsz = ELF_IMAGE;
+	memcpy(data + sizeof eh, &ph, sizeof ph);
+	ph.p_type = PT_DYNAMIC;
+	ph.p_vaddr = 0x400;
+	ph.p_memsz = 0x100;
+	memcpy(data + sizeof eh + sizeof ph, &ph, sizeof ph);
+
+	memset(&d, 0, sizeof d);
+	d.d_tag = DT_STRTAB;
+	d.d_un.d_val = 0x100;
+	memcpy(data + 0x400, &d, sizeof d);
+	d.d_tag = DT_STRSZ;
+	d.d_un.d_val = 0x100;
+	memcpy(data + 0x400 + sizeof d, &d, sizeof d);
+	d.d_tag = DT_NEEDED;
+	d.d_un.d_val = 0;
+	memcpy(data + 0x400 + 2 * sizeof d, &d, sizeof d);
+	d.d_tag = DT_NULL;
+	d.d_un.d_val = 0;
+	memcpy(data + 0x400 + 3 * sizeof d, &d, sizeof d);
+	memcpy(data + 0x100, "libc.so.6", 10);
+}
+
+static void test_foreign_class(void)
+{
+	unsigned char data[ELF_IMAGE];
+
+	foreign_elf(data);
+	check_elf_image(data, sizeof data, 0);
 }
 
 int main(void)
@@ -286,8 +371,10 @@ int main(void)
 	needs_glibc = (needs_glibc_fn)dlsym(RTLD_DEFAULT,
 					   "g2m_test_object_needs_glibc");
 	CHECK(needs_glibc != NULL);
-	if (needs_glibc)
+	if (needs_glibc) {
 		test_elf_reader();
+		test_foreign_class();
+	}
 
 	/* The loader recorded the program path, and the hook returns it. */
 	CHECK(recorded != NULL);

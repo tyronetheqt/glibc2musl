@@ -365,7 +365,13 @@ static void test_long_double(void)
 	}
 }
 
-#ifdef __SIZEOF_FLOAT128__
+/*
+ * The shim provides the binary128 entry points on x86-64 only.  GCC
+ * defines __SIZEOF_FLOAT128__ on i386 as well (the type exists there),
+ * but the i386 libgcc has no tf soft-float helpers, so the f128 tests
+ * must be skipped there.
+ */
+#if defined(__SIZEOF_FLOAT128__) && defined(__x86_64__)
 typedef _Float128 f128;
 typedef f128 (*q1)(f128);
 typedef f128 (*q2)(f128, f128);
@@ -584,7 +590,7 @@ static void test_issignaling(void)
 		}
 	}
 
-#ifdef __SIZEOF_FLOAT128__
+#if defined(__SIZEOF_FLOAT128__) && defined(__x86_64__)
 	{
 		DECL_IMPORT(g2m_sigq_, "__issignalingf128", int, (f128));
 		int (*volatile f)(f128) =
@@ -624,7 +630,7 @@ int main(void)
 	test_double();
 	test_float();
 	test_long_double();
-#ifdef __SIZEOF_FLOAT128__
+#if defined(__SIZEOF_FLOAT128__) && defined(__x86_64__)
 	test_float128();
 #endif
 	test_classifiers();

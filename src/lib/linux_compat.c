@@ -43,7 +43,8 @@
  * and musl cleanup handlers is preserved.  The defer variants are provided
  * for pthread_cleanup_push_defer_np/pop_restore_np.  The bridge allocates
  * one node per registration, so unlike glibc's few stores it is not
- * async-signal-safe, and the buffer layout it relies on is x86-64 glibc's.
+ * async-signal-safe, and the buffer layout it relies on is the target
+ * glibc's (x86-64: 104 bytes, i386: 44 bytes).
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -56,6 +57,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -191,7 +193,24 @@ G2M_EXPORT int pthread_attr_setaffinity_np(pthread_attr_t *attr,
 
 /* ---- 16-byte atomics (libatomic ABI) --------------------------------- */
 
+#if defined(__SIZEOF_INT128__)
 typedef unsigned __int128 g2m_u128;
+#else
+/*
+ * i386 has no 16-byte integer type.  GCC lowers 16-byte atomics there to
+ * the generic size-taking __atomic_load/store/exchange/compare_exchange
+ * entry points (libatomic), never to the __atomic_*_16 symbols below:
+ * the i386 libatomic exports only the generic set.  A two-word struct
+ * keeps the lock-protected byte copies and comparisons compiling; being a
+ * 16-byte aggregate it is returned through the hidden pointer like any
+ * other i386 16-byte return, so the _16 signatures stay ABI-compatible
+ * with an sret caller (of which there are none on i386).
+ */
+typedef struct {
+	uint64_t lo;
+	uint64_t hi;
+} g2m_u128;
+#endif
 
 #define G2M_ATOMIC_LOCKS 64
 
@@ -249,6 +268,15 @@ static g2m_u128 g2m_load16(const volatile void *p)
 static void g2m_store16(volatile void *p, g2m_u128 v)
 {
 	memcpy((void *)p, &v, sizeof v);
+}
+
+static int g2m_u128_equal(g2m_u128 a, g2m_u128 b)
+{
+#if defined(__SIZEOF_INT128__)
+	return a == b;
+#else
+	return a.lo == b.lo && a.hi == b.hi;
+#endif
 }
 
 /*
@@ -324,7 +352,7 @@ G2M_EXPORT int g2m_atomic_compare_exchange_16(volatile void *mem,
 	(void)failure_model;
 	g2m_atomic_lock(mem);
 	cur = g2m_load16(mem);
-	if (cur == exp) {
+	if (g2m_u128_equal(cur, exp)) {
 		g2m_store16(mem, desired);
 		ok = 1;
 	} else {
@@ -338,15 +366,23 @@ G2M_EXPORT int g2m_atomic_compare_exchange_16(volatile void *mem,
 /* ---- glibc cancellation cleanup bridge ------------------------------- */
 
 /*
- * x86-64 glibc's __pthread_unwind_buf_t: an 8-word __jmp_buf followed by
- * int mask_was_saved, then a union of void *pad[4] and {prev, cleanup,
- * canceltype}.  sizeof is 104, pad starts at 72.  musl's __sigsetjmp(...,0)
- * writes only the first 64 bytes, so pad is untouched and pad[3] can hold
- * our node pointer.
+ * glibc's __pthread_unwind_buf_t: a __jmp_buf followed by int
+ * mask_was_saved, then a union of void *pad[4] and {prev, cleanup,
+ * canceltype}.  __jmp_buf is 8 words (64 bytes) on x86-64 and 6 words
+ * (24 bytes) on i386, so sizeof is 104 with pad at 72, or 44 with pad at 28.
+ * musl's __sigsetjmp(...,0) writes only the __jmp_buf words (and both
+ * libcs' setjmp save ebx/esi/edi/ebp/esp/eip in the same order on i386),
+ * so pad is untouched and pad[3] can hold our node pointer.
  */
+#if G2M_WORDSIZE == 64
+#define G2M_JMP_BUF_WORDS 8
+#else
+#define G2M_JMP_BUF_WORDS 6
+#endif
+
 struct g2m_unwind_buf {
 	struct {
-		unsigned long jmp_buf[8];
+		unsigned long jmp_buf[G2M_JMP_BUF_WORDS];
 		int mask_was_saved;
 	} cancel_jmp_buf[1];
 	union {
@@ -358,6 +394,18 @@ struct g2m_unwind_buf {
 		} data;
 	} priv;
 };
+
+#if G2M_WORDSIZE == 64
+_Static_assert(offsetof(struct g2m_unwind_buf, priv) == 72,
+	       "x86-64 unwind buffer pad offset");
+_Static_assert(sizeof(struct g2m_unwind_buf) == 104,
+	       "x86-64 unwind buffer size");
+#else
+_Static_assert(offsetof(struct g2m_unwind_buf, priv) == 28,
+	       "i386 unwind buffer pad offset");
+_Static_assert(sizeof(struct g2m_unwind_buf) == 44,
+	       "i386 unwind buffer size");
+#endif
 
 struct g2m_cancel_node {
 	struct __ptcb cb;

@@ -62,18 +62,47 @@
  */
 #include "g2m.h"
 
+/*
+ * glibc's FTSENT on i386 uses a 32-bit ino_t even though musl's ino_t is
+ * 64-bit; the field is part of the caller-visible layout, so pin it to the
+ * glibc width.  On x86-64 the default (musl's ino_t) is already the glibc
+ * type.
+ */
+#if G2M_WORDSIZE == 32
+#define __fts_ino_t unsigned long
+#endif
+
 #include <fts.h>
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-/* On x86-64 glibc's FTS64 and FTSENT64 have the same layouts. */
+#if G2M_WORDSIZE == 32
+/* musl's 276-byte dirent; the shim interposes the plain glibc 268-byte
+   readdir, so internal callers must ask for the native one explicitly. */
+extern struct dirent *g2m_readdir_native(DIR *)
+	__attribute__((visibility("hidden")));
+extern int g2m_stat_to_caller(const struct stat *, void *)
+	__attribute__((visibility("hidden")));
+#define G2M_READDIR(dirp) g2m_readdir_native(dirp)
+#else
+#define G2M_READDIR(dirp) readdir(dirp)
+#endif
+
+/*
+ * On x86-64 glibc's FTS64 and FTSENT64 have the same layouts.  On i386
+ * FTSENT64 embeds ino64_t and a struct stat64 pointer, so aliasing the
+ * plain functions would hand callers a 32-bit-shaped entry; the time64
+ * FTS64 entry points are left to glibc's own names instead.
+ */
+#if G2M_WORDSIZE == 64
 extern __typeof__(fts_children) fts64_children
 	__attribute__((alias("fts_children"), visibility("default")));
 extern __typeof__(fts_close) fts64_close
@@ -84,6 +113,7 @@ extern __typeof__(fts_read) fts64_read
 	__attribute__((alias("fts_read"), visibility("default")));
 extern __typeof__(fts_set) fts64_set
 	__attribute__((alias("fts_set"), visibility("default")));
+#endif
 
 #define G2M_ISDOT(a) \
 	((a)[0] == '.' && (!(a)[1] || ((a)[1] == '.' && !(a)[2])))
@@ -96,6 +126,20 @@ extern __typeof__(fts_set) fts64_set
 #define G2M_ISSET(sp, opt) ((sp)->fts_options & (opt))
 #define G2M_SET(sp, opt) ((sp)->fts_options |= (opt))
 #define G2M_CLR(sp, opt) ((sp)->fts_options &= ~(opt))
+
+#if G2M_WORDSIZE == 32
+/* The caller-visible FTS/FTSENT layout of glibc i386. */
+_Static_assert(sizeof(FTS) == 44, "glibc i386 FTS layout");
+_Static_assert(sizeof(FTSENT) == 72, "glibc i386 FTSENT layout");
+_Static_assert(offsetof(FTSENT, fts_number) == 12,
+	       "glibc i386 FTSENT fts_number offset");
+_Static_assert(offsetof(FTSENT, fts_ino) == 40,
+	       "glibc i386 FTSENT fts_ino offset");
+_Static_assert(offsetof(FTSENT, fts_statp) == 64,
+	       "glibc i386 FTSENT fts_statp offset");
+_Static_assert(offsetof(FTSENT, fts_name) == 68,
+	       "glibc i386 FTSENT fts_name offset");
+#endif
 
 /* fts_build() modes. */
 enum
@@ -234,7 +278,13 @@ static unsigned short
 fts_stat (FTS *sp, FTSENT *p, int follow)
 {
 	struct stat sb;
+#if G2M_WORDSIZE == 32
+	/* Always stat into musl's struct; the caller's FTSENT carries the
+	   88-byte glibc i386 layout and is only filled after a success.  */
+	struct stat *sbp = &sb;
+#else
 	struct stat *sbp = G2M_ISSET (sp, FTS_NOSTAT) ? &sb : p->fts_statp;
+#endif
 
 	/* FTS_NOSTAT entries carry no stat buffer; the option is fixed for
 	   the lifetime of SP, but stay safe for hand-built entries.  */
@@ -262,6 +312,16 @@ fts_stat (FTS *sp, FTSENT *p, int follow)
 			memset (sbp, 0, sizeof (*sbp));
 			return FTS_NS;
 		}
+
+#if G2M_WORDSIZE == 32
+	if (!G2M_ISSET (sp, FTS_NOSTAT) && p->fts_statp != NULL
+	    && g2m_stat_to_caller (&sb, p->fts_statp) != 0)
+		{
+			p->fts_errno = errno;
+			memset (p->fts_statp, 0, sizeof (struct stat));
+			return FTS_NS;
+		}
+#endif
 
 	if (S_ISDIR (sbp->st_mode))
 		{
@@ -390,7 +450,12 @@ fts_safe_changedir (FTS *sp, FTSENT *p, int fd, const char *path)
 			ret = -1;
 			goto bail;
 		}
+#if G2M_WORDSIZE == 32
+	/* fts_ino is glibc's 32-bit ino_t; compare the same width. */
+	if (p->fts_dev != sb.st_dev || p->fts_ino != (unsigned long)sb.st_ino)
+#else
 	if (p->fts_dev != sb.st_dev || p->fts_ino != sb.st_ino)
+#endif
 		{
 			errno = ENOENT;	/* the directory moved */
 			ret = -1;
@@ -506,7 +571,7 @@ fts_build (FTS *sp, int type)
 	maxlen = sp->fts_pathlen - len;
 	level = cur->fts_level + 1;
 
-	while (dirp != NULL && (dp = readdir (dirp)) != NULL)
+	while (dirp != NULL && (dp = G2M_READDIR (dirp)) != NULL)
 		{
 			FTSENT *p;
 			size_t namelen;

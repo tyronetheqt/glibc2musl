@@ -50,15 +50,25 @@ enum nss_status {
 };
 
 /*
- * struct netent is ABI-compatible between glibc and musl on x86-64 LP64:
- * two pointers followed by int and uint32_t.
+ * struct netent is ABI-compatible between glibc and musl on both
+ * targets: two pointers followed by int and uint32_t.  It is 24 bytes
+ * on x86-64 LP64 and 16 bytes on i386 ILP32 (bits/netdb.h).
  */
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct netent) == 24, "glibc x86-64 netent layout");
 _Static_assert(offsetof(struct netent, n_name) == 0, "netent name offset");
 _Static_assert(offsetof(struct netent, n_aliases) == 8, "netent aliases offset");
 _Static_assert(offsetof(struct netent, n_addrtype) == 16,
 	       "netent addrtype offset");
 _Static_assert(offsetof(struct netent, n_net) == 20, "netent net offset");
+#else
+_Static_assert(sizeof(struct netent) == 16, "glibc i386 netent layout");
+_Static_assert(offsetof(struct netent, n_name) == 0, "netent name offset");
+_Static_assert(offsetof(struct netent, n_aliases) == 4, "netent aliases offset");
+_Static_assert(offsetof(struct netent, n_addrtype) == 8,
+	       "netent addrtype offset");
+_Static_assert(offsetof(struct netent, n_net) == 12, "netent net offset");
+#endif
 _Static_assert(NSS_STATUS_TRYAGAIN == -2 && NSS_STATUS_UNAVAIL == -1
 		       && NSS_STATUS_NOTFOUND == 0 && NSS_STATUS_SUCCESS == 1
 		       && NSS_STATUS_RETURN == 2,

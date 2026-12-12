@@ -2,9 +2,10 @@
  * POSIX regular-expression ABI bridge between glibc-compiled callers and
  * musl's regex implementation.
  *
- * glibc and musl both use 64-byte regex_t objects on x86-64, but the fields
- * (and regmatch_t: two 32-bit ints in glibc, two 64-bit longs in musl) are
- * incompatible.  The shim is preloaded into a musl process, so it interposes
+ * glibc and musl both use 64-byte regex_t objects on x86-64 (32 bytes on
+ * i386), but the fields (and regmatch_t: two 32-bit ints in glibc, two
+ * word-sized regoff_t in musl) are incompatible.  The shim is preloaded
+ * into a musl process, so it interposes
  * regcomp/regexec/regerror/regfree for every caller in the process:
  *
  *   - A musl caller (musl libc itself, musl-linked host DSOs, this shim's own
@@ -45,7 +46,10 @@
 #define REG_STARTEND (1 << 2)
 #endif
 
-/* glibc's public regex_t layout on x86-64 (struct re_pattern_buffer). */
+/* glibc's public regex_t layout (struct re_pattern_buffer).  Every field is
+ * pointer-sized (__re_long_size_t and reg_syntax_t are unsigned long, the
+ * bitfields are an unsigned int), so the same declaration is 64 bytes on
+ * x86-64 and 32 bytes on i386. */
 struct g2m_glibc_regex {
 	void *buffer;
 	unsigned long allocated;
@@ -63,14 +67,34 @@ struct g2m_glibc_match {
 	int rm_eo;
 };
 
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct g2m_glibc_regex) == 64,
-	       "glibc regex_t layout changed");
+	       "glibc x86-64 regex_t layout changed");
 _Static_assert(offsetof(struct g2m_glibc_regex, re_nsub) == 48,
-	       "glibc re_nsub offset changed");
+	       "glibc x86-64 re_nsub offset changed");
+#else
+/* i386: posix/regex.h struct re_pattern_buffer - seven 4-byte words plus
+ * the 4-byte bitfield word, so re_nsub (after translate) is at 24. */
+_Static_assert(sizeof(struct g2m_glibc_regex) == 32,
+	       "glibc i386 regex_t layout changed");
+_Static_assert(offsetof(struct g2m_glibc_regex, re_nsub) == 24,
+	       "glibc i386 re_nsub offset changed");
+#endif
 _Static_assert(sizeof(struct g2m_glibc_match) == 8,
 	       "glibc regmatch_t layout changed");
 
+/*
+ * The handle words live in glibc's `unsigned long allocated/used' fields,
+ * which are 32 bits on i386.  Use a word-sized magic there so a 32-bit field
+ * is never compared against a 64-bit constant (which can never match).
+ */
+#if G2M_WORDSIZE == 64
 #define G2M_RE_MAGIC UINT64_C(0x67326d7265676578) /* "g2mregex" */
+#define G2M_RE_MAGIC_XOR UINT64_C(0x9e3779b97f4a7c15)
+#else
+#define G2M_RE_MAGIC UINT32_C(0x67326d72) /* "g2mr" */
+#define G2M_RE_MAGIC_XOR UINT32_C(0x9e3779b9)
+#endif
 
 /*
  * Real musl entry points.  RTLD_NEXT starts after this DSO in the global
@@ -272,10 +296,10 @@ struct g2m_regex_state {
 	int cflags;
 };
 
-static uint64_t g2m_handle_magic2(const void *priv)
+static uintptr_t g2m_handle_magic2(const void *priv)
 {
-	return G2M_RE_MAGIC ^ (uint64_t)(uintptr_t)priv ^
-	       UINT64_C(0x9e3779b97f4a7c15);
+	return (uintptr_t)G2M_RE_MAGIC ^ (uintptr_t)priv ^
+	       (uintptr_t)G2M_RE_MAGIC_XOR;
 }
 
 static struct g2m_regex_state *g2m_glibc_private(const regex_t *preg)

@@ -60,6 +60,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <link.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -458,6 +459,17 @@ static int g2m_range_readable(uintptr_t addr, size_t len, uintptr_t *end_out)
 #define G2M_MAX_NEEDED 64
 
 /*
+ * ELF class of the running ABI: a process only ever maps objects of its
+ * own class, so the reader accepts Elf64 headers on x86-64 (LP64) and
+ * Elf32 headers on i386 (ILP32).  ElfW() selects the matching structs.
+ */
+#if defined(__LP64__)
+#define G2M_ELFCLASS ELFCLASS64
+#else
+#define G2M_ELFCLASS ELFCLASS32
+#endif
+
+/*
  * Does the NUL-terminated string at P equal "libc.so.6"?  LIMIT is the end
  * of the readable region holding P, so a malformed string cannot walk past
  * its mapping.
@@ -483,11 +495,11 @@ static int g2m_name_is_libc(const char *p, uintptr_t limit)
  */
 static int g2m_object_needs_glibc_impl(uintptr_t base, uintptr_t base_end)
 {
-	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
-	const Elf64_Phdr *ph;
-	Elf64_Addr strtab = 0;
-	Elf64_Xword strsz = 0;
-	Elf64_Addr needed[G2M_MAX_NEEDED];
+	const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)base;
+	const ElfW(Phdr) *ph;
+	ElfW(Addr) strtab = 0;
+	ElfW(Xword) strsz = 0;
+	ElfW(Addr) needed[G2M_MAX_NEEDED];
 	unsigned nneeded = 0;
 	int needed_overflow = 0;
 	uintptr_t lo = UINTPTR_MAX, hi = 0;
@@ -502,25 +514,25 @@ static int g2m_object_needs_glibc_impl(uintptr_t base, uintptr_t base_end)
 	if (base_end < base || base_end - base < sizeof *eh)
 		return 0;
 	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0
-	    || eh->e_ident[EI_CLASS] != ELFCLASS64
+	    || eh->e_ident[EI_CLASS] != G2M_ELFCLASS
 	    || eh->e_ident[EI_DATA] != ELFDATA2LSB)
 		return 0;
 	if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN)
 		return 0;
-	if (eh->e_phentsize != sizeof(Elf64_Phdr)
+	if (eh->e_phentsize != sizeof(ElfW(Phdr))
 	    || !eh->e_phnum || eh->e_phnum > G2M_MAX_PHDR)
 		return 0;
 	if (eh->e_phoff > base_end - base
-	    || eh->e_phoff % _Alignof(Elf64_Phdr) != 0
-	    || (uintmax_t)eh->e_phnum * sizeof(Elf64_Phdr)
+	    || eh->e_phoff % _Alignof(ElfW(Phdr)) != 0
+	    || (uintmax_t)eh->e_phnum * sizeof(ElfW(Phdr))
 	       > base_end - base - eh->e_phoff)
 		return 0;
 	/* The header address is the load bias only for ET_DYN; ET_EXEC
 	 * segments are already absolute. */
 	bias = eh->e_type == ET_EXEC ? 0 : base;
-	ph = (const Elf64_Phdr *)(base + eh->e_phoff);
+	ph = (const ElfW(Phdr) *)(base + eh->e_phoff);
 	for (i = 0; i < eh->e_phnum; i++) {
-		Elf64_Phdr p;
+		ElfW(Phdr) p;
 
 		memcpy(&p, &ph[i], sizeof p);
 		if (p.p_type == PT_LOAD) {
@@ -536,7 +548,7 @@ static int g2m_object_needs_glibc_impl(uintptr_t base, uintptr_t base_end)
 			if (end > hi)
 				hi = end;
 		} else if (p.p_type == PT_DYNAMIC) {
-			if (p.p_memsz < sizeof(Elf64_Dyn))
+			if (p.p_memsz < sizeof(ElfW(Dyn)))
 				return 0;
 			dyn_addr = bias + p.p_vaddr;
 			if (dyn_addr < bias)
@@ -545,14 +557,14 @@ static int g2m_object_needs_glibc_impl(uintptr_t base, uintptr_t base_end)
 	}
 	if (!dyn_addr)
 		return 0;
-	if (!g2m_range_readable(dyn_addr, sizeof(Elf64_Dyn), &dyn_end))
+	if (!g2m_range_readable(dyn_addr, sizeof(ElfW(Dyn)), &dyn_end))
 		return 0;
 	for (n = 0; n < G2M_MAX_DYN; n++) {
-		Elf64_Dyn d;
-		uintptr_t at = dyn_addr + (uintptr_t)n * sizeof(Elf64_Dyn);
+		ElfW(Dyn) d;
+		uintptr_t at = dyn_addr + (uintptr_t)n * sizeof(ElfW(Dyn));
 
 		if (at < dyn_addr || at > dyn_end
-		    || dyn_end - at < sizeof(Elf64_Dyn))
+		    || dyn_end - at < sizeof(ElfW(Dyn)))
 			return 0;
 		memcpy(&d, (const void *)at, sizeof d);
 		if (d.d_tag == DT_NULL)

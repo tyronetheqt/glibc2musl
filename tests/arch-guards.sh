@@ -134,9 +134,10 @@ if have "$cc_cmd" &&
 	m32=yes
 fi
 
-# Every shim source must be rejected by include/g2m.h before any
-# architecture-specific code is compiled.  -m32 removes __x86_64__ (and
-# __LP64__); -U__LP64__ keeps x86-64 but drops the data model.
+# Every shim source must still be rejected by include/g2m.h when the
+# target is unsupported.  -U__LP64__ keeps x86-64 but drops the data
+# model.  -m32 is supported now (i386/ILP32): it must get past the guard,
+# which is checked by lib_m32 below.
 lib_reject() { # FLAGS EXPECTED MESSAGE FRAGMENT
 	lib_flags=$1
 	lib_want=$2
@@ -153,6 +154,28 @@ lib_reject() { # FLAGS EXPECTED MESSAGE FRAGMENT
 			ok "$lib_rel is rejected early by include/g2m.h with $lib_flags"
 		else
 			no "$lib_rel fails with $lib_flags but not through the g2m.h guard: $(grep -m1 'error:' "$tmp/reject.log" | cut -c1-160 || :)"
+		fi
+	done
+	[ "$lib_count" -gt 0 ] || no 'no src/lib/*.c sources found'
+}
+
+# i386 is a supported target, so include/g2m.h must accept every shim
+# source under -m32.  During the port a source may still fail later on
+# ABI-layout grounds; that is acceptable here, a g2m.h guard error is not.
+lib_m32() {
+	lib_count=0
+	for lib_src in "$ROOT"/src/lib/*.c; do
+		[ -f "$lib_src" ] || continue
+		lib_count=$((lib_count + 1))
+		lib_rel=${lib_src#"$ROOT"/}
+		if $CC -m32 -fsyntax-only -I"$ROOT/include" "$lib_src" \
+			>"$tmp/m32.log" 2>&1; then
+			ok "$lib_rel compiles with -m32"
+		elif grep -q 'g2m.h' "$tmp/m32.log" &&
+			grep -Eq 'supports only|requires the ILP32' "$tmp/m32.log"; then
+			no "$lib_rel is still rejected by include/g2m.h with -m32: $(grep -m1 'error:' "$tmp/m32.log" | cut -c1-160 || :)"
+		else
+			ok "$lib_rel gets past the g2m.h guard with -m32 (later error: $(grep -m1 'error:' "$tmp/m32.log" | cut -c1-160 || :))"
 		fi
 	done
 	[ "$lib_count" -gt 0 ] || no 'no src/lib/*.c sources found'
@@ -178,7 +201,7 @@ if [ "$m32" = yes ]; then
 		sk 'make not found for the 32-bit build rejection'
 	fi
 
-	lib_reject -m32 'supports only x86-64 targets'
+	lib_m32
 
 	if $CC -m32 -c "$ROOT/src/lib/ucontext_x86_64.S" -o "$tmp/ucontext32.o" \
 		>"$tmp/m32asm.log" 2>&1; then
@@ -188,12 +211,9 @@ if [ "$m32" = yes ]; then
 	fi
 	if $CC -m32 -fsyntax-only -I"$ROOT/include" "$ROOT/src/loader/loader.c" \
 		>"$tmp/loader.log" 2>&1; then
-		no 'src/loader/loader.c compiles with -m32'
-	elif grep -q 'loader.c' "$tmp/loader.log" &&
-		grep -q 'glibc2musl loader supports only x86-64 targets' "$tmp/loader.log"; then
-		ok 'src/loader/loader.c is rejected by its own guard with -m32'
+		ok 'src/loader/loader.c compiles with -m32 (i386 is supported)'
 	else
-		no "src/loader/loader.c fails with -m32 outside its guard: $(grep -m1 'error:' "$tmp/loader.log" | cut -c1-160 || :)"
+		no "src/loader/loader.c fails with -m32: $(grep -m1 'error:' "$tmp/loader.log" | cut -c1-160 || :)"
 	fi
 
 	if printf 'int main(void){return 0;}\n' |

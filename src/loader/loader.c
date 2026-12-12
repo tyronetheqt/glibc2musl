@@ -38,16 +38,17 @@
  */
 
 /*
- * The loader is x86-64 Linux LP64 only: it reads Elf64 program headers and
- * passes x86-64 auxv/register assumptions to musl's loader.  Keep this
- * check self-contained (this file does not include "g2m.h") and before any
- * system header so a wrong-target build fails with this message.
+ * The loader is x86-64 Linux LP64 or i386 Linux ILP32: it reads the target's
+ * ELF program headers through ElfW and passes the target's auxv/register
+ * assumptions to musl's loader.  Keep this check self-contained (this file
+ * does not include "g2m.h") and before any system header so a wrong-target
+ * build fails with this message.
  */
 #if !defined(__linux__)
 # error "glibc2musl loader supports only Linux targets (__linux__ is not defined)"
-#elif !defined(__x86_64__)
-# error "glibc2musl loader supports only x86-64 targets (__x86_64__ is not defined)"
-#elif !defined(__LP64__)
+#elif !defined(__x86_64__) && !defined(__i386__)
+# error "glibc2musl loader supports only x86-64 targets and i386 (__x86_64__ and __i386__ are not defined)"
+#elif defined(__x86_64__) && !defined(__LP64__)
 # error "glibc2musl loader supports only the LP64 data model (__LP64__ is not defined)"
 #endif
 
@@ -55,6 +56,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -70,11 +72,15 @@
 #define G2M_LIBDIR "/usr/lib/glibc2musl"
 #endif
 #ifndef G2M_MUSL_LOADER
+#if defined(__i386__)
+#define G2M_MUSL_LOADER "/lib/ld-musl-i386.so.1"
+#else
 #define G2M_MUSL_LOADER "/lib/ld-musl-x86_64.so.1"
+#endif
 #endif
 #define SHIM_NAME "libglibc2musl.so.1"
 
-extern const Elf64_Ehdr __ehdr_start;
+extern const ElfW(Ehdr) __ehdr_start;
 
 /*
  * Set when running as another program's PT_INTERP: AT_PHDR and friends

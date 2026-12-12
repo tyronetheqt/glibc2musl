@@ -57,6 +57,23 @@
  */
 #include "g2m.h"
 
+/*
+ * Build this file for x86-64 only.
+ *
+ * i386 glibc does export _Float128 entry points (verified against an
+ * i386 glibc 2.44: libm has the f128 math functions and libc has
+ * strfromf128/strtof128/wcstof128), so the target ABI does define them.
+ * The port still cannot bridge them: on i386 _Float128 arguments use
+ * the hidden-pointer convention and every conversion to or from long
+ * double needs libgcc's tf soft-float helpers (__extendxftf2,
+ * __trunctfxf2, __addtf3, ...), which the i386 libgcc available to this
+ * build does not provide.  Emitting these entry points would leave
+ * undefined symbols in the shim.  The bit-inspection classifiers alone
+ * need no helpers, but a partial set of f128 entry points would not make
+ * any real f128 consumer work, so f128 stays consistently absent.
+ */
+#if defined(__x86_64__)
+
 #include <complex.h>
 #include <errno.h>
 #include <limits.h>
@@ -523,3 +540,5 @@ G2M_EXPORT f128 __strtof128_nan(const char *nptr, char **endptr)
 		*endptr = (char *)(uintptr_t)p;
 	return u.f;
 }
+
+#endif /* __x86_64__ */

@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <link.h>
 #include <malloc.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -25,9 +26,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/auxv.h>
+#include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 
 #ifndef RTLD_DL_SYMENT
 #define RTLD_DL_SYMENT 1
@@ -1185,3 +1191,504 @@ G2M_EXPORT int __libc_system(const char *cmd)
 {
 	return system(cmd);
 }
+
+/* ---- i386 time and resource ABI bridge -------------------------------- */
+/*
+ * glibc's i386 time_t is 32-bit (G2M_TIME_BITS == 32 by default) while
+ * musl's is 64-bit.  Every public entry point that passes a timeval,
+ * timespec, itimerval, rusage or rlimit converts between the caller's
+ * layout and musl's; the caller's pointer is never handed to musl
+ * directly.  Calls to the same function names inside these bodies are
+ * redirected by musl's headers to the native *time64 symbols, so the
+ * wrappers cannot recurse.
+ */
+#if G2M_WORDSIZE == 32
+
+/* Hidden conversion helpers from largefile.c. */
+extern int g2m_ts_to_caller(const struct timespec *, void *)
+	__attribute__((visibility("hidden")));
+extern void g2m_ts_from_caller(const void *, struct timespec *)
+	__attribute__((visibility("hidden")));
+extern int g2m_tv_to_caller(const struct timeval *, void *)
+	__attribute__((visibility("hidden")));
+extern void g2m_ts_pair_from_caller(const void *, struct timespec[2])
+	__attribute__((visibility("hidden")));
+extern void g2m_tv_from_caller(const void *, struct timeval *)
+	__attribute__((visibility("hidden")));
+extern void g2m_tv_pair_from_caller(const void *, struct timeval[2])
+	__attribute__((visibility("hidden")));
+extern int g2m_rusage_to_caller(const struct rusage *, void *)
+	__attribute__((visibility("hidden")));
+extern int g2m_itimer_to_caller(const struct itimerval *, void *)
+	__attribute__((visibility("hidden")));
+extern void g2m_itimer_from_caller(const void *, struct itimerval *)
+	__attribute__((visibility("hidden")));
+extern int g2m_rlimit_to_caller(const struct rlimit *, void *)
+	__attribute__((visibility("hidden")));
+extern void g2m_rlimit_from_caller(const void *, struct rlimit *)
+	__attribute__((visibility("hidden")));
+extern int g2m_getrlimit_native(int, struct rlimit *)
+	__attribute__((visibility("hidden")));
+extern int g2m_setrlimit_native(int, const struct rlimit *)
+	__attribute__((visibility("hidden")));
+extern int g2m_prlimit_native(pid_t, int, const struct rlimit *,
+			      struct rlimit *)
+	__attribute__((visibility("hidden")));
+extern int g2m_caller_is_glibc_at(uintptr_t address)
+	__attribute__((visibility("hidden")));
+#define G2M_CALLER_IS_GLIBC() \
+	(g2m_caller_is_glibc_at((uintptr_t)__builtin_return_address(0)) != 0)
+
+#define G2M_ERR(e) \
+	do { int __g2m_e = (e); if (__g2m_e != 0) { errno = __g2m_e; return -1; } } while (0)
+
+G2M_EXPORT int g2m_gettimeofday(void *tv, void *tz) __asm__("gettimeofday");
+G2M_EXPORT int g2m_gettimeofday(void *tv, void *tz)
+{
+	struct timeval native;
+
+	if (gettimeofday(&native, tz) != 0)
+		return -1;
+	if (tv == NULL)
+		return 0;
+	G2M_ERR(g2m_tv_to_caller(&native, tv));
+	return 0;
+}
+
+G2M_EXPORT int g2m_settimeofday(const void *tv, const void *tz)
+	__asm__("settimeofday");
+G2M_EXPORT int g2m_settimeofday(const void *tv, const void *tz)
+{
+	struct timeval native;
+
+	if (tv != NULL)
+		g2m_tv_from_caller(tv, &native);
+	return settimeofday(tv != NULL ? &native : NULL, tz);
+}
+
+G2M_EXPORT int g2m_clock_gettime(clockid_t clk, void *tp)
+	__asm__("clock_gettime");
+G2M_EXPORT int g2m_clock_gettime(clockid_t clk, void *tp)
+{
+	struct timespec native;
+
+	if (clock_gettime(clk, &native) != 0)
+		return -1;
+	G2M_ERR(g2m_ts_to_caller(&native, tp));
+	return 0;
+}
+
+G2M_EXPORT int g2m_clock_getres(clockid_t clk, void *tp)
+	__asm__("clock_getres");
+G2M_EXPORT int g2m_clock_getres(clockid_t clk, void *tp)
+{
+	struct timespec native;
+
+	if (clock_getres(clk, &native) != 0)
+		return -1;
+	if (tp == NULL)
+		return 0;
+	G2M_ERR(g2m_ts_to_caller(&native, tp));
+	return 0;
+}
+
+G2M_EXPORT int g2m_clock_settime(clockid_t clk, const void *tp)
+	__asm__("clock_settime");
+G2M_EXPORT int g2m_clock_settime(clockid_t clk, const void *tp)
+{
+	struct timespec native;
+
+	g2m_ts_from_caller(tp, &native);
+	return clock_settime(clk, &native);
+}
+
+G2M_EXPORT int32_t g2m_time(int32_t *tp) __asm__("time");
+G2M_EXPORT int32_t g2m_time(int32_t *tp)
+{
+	time_t t = time(NULL);
+	int32_t v = (int32_t)t;
+
+	if (tp != NULL)
+		*tp = v;
+	return v;
+}
+
+G2M_EXPORT int g2m_getrusage(int who, void *usage) __asm__("getrusage");
+G2M_EXPORT int g2m_getrusage(int who, void *usage)
+{
+	struct rusage native;
+
+	if (getrusage(who, &native) != 0)
+		return -1;
+	G2M_ERR(g2m_rusage_to_caller(&native, usage));
+	return 0;
+}
+
+/*
+ * time_t-valued time functions.  The caller's time_t is 32-bit, so a
+ * pointer argument must be read as 4 bytes and sign-extended, and 64-bit
+ * results must be range-checked before they are narrowed.
+ */
+G2M_EXPORT struct tm *g2m_localtime(const int32_t *tp) __asm__("localtime");
+G2M_EXPORT struct tm *g2m_localtime(const int32_t *tp)
+{
+	time_t t = (time_t)*tp;
+
+	return localtime(&t);
+}
+
+G2M_EXPORT struct tm *g2m_gmtime(const int32_t *tp) __asm__("gmtime");
+G2M_EXPORT struct tm *g2m_gmtime(const int32_t *tp)
+{
+	time_t t = (time_t)*tp;
+
+	return gmtime(&t);
+}
+
+G2M_EXPORT char *g2m_ctime(const int32_t *tp) __asm__("ctime");
+G2M_EXPORT char *g2m_ctime(const int32_t *tp)
+{
+	time_t t = (time_t)*tp;
+
+	return ctime(&t);
+}
+
+G2M_EXPORT struct tm *g2m_localtime_r(const int32_t *tp, struct tm *out)
+	__asm__("localtime_r");
+G2M_EXPORT struct tm *g2m_localtime_r(const int32_t *tp, struct tm *out)
+{
+	time_t t = (time_t)*tp;
+
+	return localtime_r(&t, out);
+}
+
+G2M_EXPORT struct tm *g2m_gmtime_r(const int32_t *tp, struct tm *out)
+	__asm__("gmtime_r");
+G2M_EXPORT struct tm *g2m_gmtime_r(const int32_t *tp, struct tm *out)
+{
+	time_t t = (time_t)*tp;
+
+	return gmtime_r(&t, out);
+}
+
+G2M_EXPORT char *g2m_ctime_r(const int32_t *tp, char *buf) __asm__("ctime_r");
+G2M_EXPORT char *g2m_ctime_r(const int32_t *tp, char *buf)
+{
+	time_t t = (time_t)*tp;
+
+	return ctime_r(&t, buf);
+}
+
+G2M_EXPORT int32_t g2m_mktime(struct tm *tm) __asm__("mktime");
+G2M_EXPORT int32_t g2m_mktime(struct tm *tm)
+{
+	time_t t = mktime(tm);
+	int32_t v = (int32_t)t;
+
+	if (t != (time_t)v) {
+		errno = EOVERFLOW;
+		return -1;
+	}
+	return v;
+}
+
+G2M_EXPORT int32_t g2m_timegm(struct tm *tm) __asm__("timegm");
+G2M_EXPORT int32_t g2m_timegm(struct tm *tm)
+{
+	time_t t = timegm(tm);
+	int32_t v = (int32_t)t;
+
+	if (t != (time_t)v) {
+		errno = EOVERFLOW;
+		return -1;
+	}
+	return v;
+}
+
+G2M_EXPORT int g2m_stime(const int32_t *tp) __asm__("stime");
+G2M_EXPORT int g2m_stime(const int32_t *tp)
+{
+	time_t t = (time_t)*tp;
+
+	return stime(&t);
+}
+
+G2M_EXPORT double g2m_difftime(int32_t a, int32_t b) __asm__("difftime");
+G2M_EXPORT double g2m_difftime(int32_t a, int32_t b)
+{
+	return difftime((time_t)a, (time_t)b);
+}
+
+G2M_EXPORT pid_t g2m_wait3(int *status, int options, void *usage)
+	__asm__("wait3");
+G2M_EXPORT pid_t g2m_wait3(int *status, int options, void *usage)
+{
+	struct rusage native;
+	pid_t r = wait3(status, options,
+			usage != NULL ? &native : NULL);
+
+	if (r > 0 && usage != NULL)
+		G2M_ERR(g2m_rusage_to_caller(&native, usage));
+	return r;
+}
+
+G2M_EXPORT pid_t g2m_wait4(pid_t pid, int *status, int options, void *usage)
+	__asm__("wait4");
+G2M_EXPORT pid_t g2m_wait4(pid_t pid, int *status, int options, void *usage)
+{
+	struct rusage native;
+	pid_t r = wait4(pid, status, options,
+			usage != NULL ? &native : NULL);
+
+	if (r > 0 && usage != NULL)
+		G2M_ERR(g2m_rusage_to_caller(&native, usage));
+	return r;
+}
+
+G2M_EXPORT int g2m_getitimer(int which, void *val) __asm__("getitimer");
+G2M_EXPORT int g2m_getitimer(int which, void *val)
+{
+	struct itimerval native;
+
+	if (getitimer(which, &native) != 0)
+		return -1;
+	G2M_ERR(g2m_itimer_to_caller(&native, val));
+	return 0;
+}
+
+G2M_EXPORT int g2m_setitimer(int which, const void *val, void *old)
+	__asm__("setitimer");
+G2M_EXPORT int g2m_setitimer(int which, const void *val, void *old)
+{
+	struct itimerval native, previous;
+
+	g2m_itimer_from_caller(val, &native);
+	if (setitimer(which, &native, old != NULL ? &previous : NULL) != 0)
+		return -1;
+	if (old != NULL)
+		G2M_ERR(g2m_itimer_to_caller(&previous, old));
+	return 0;
+}
+
+G2M_EXPORT int g2m_select(int nfds, void *rfds, void *wfds, void *efds,
+			  void *timeout) __asm__("select");
+G2M_EXPORT int g2m_select(int nfds, void *rfds, void *wfds, void *efds,
+			  void *timeout)
+{
+	struct timeval tv, *tvp = NULL;
+
+	if (timeout != NULL) {
+		g2m_tv_from_caller(timeout, &tv);
+		tvp = &tv;
+	}
+	return select(nfds, rfds, wfds, efds, tvp);
+}
+
+G2M_EXPORT int g2m_pselect(int nfds, void *rfds, void *wfds, void *efds,
+			  const void *timeout, const sigset_t *mask)
+	__asm__("pselect");
+G2M_EXPORT int g2m_pselect(int nfds, void *rfds, void *wfds, void *efds,
+			  const void *timeout, const sigset_t *mask)
+{
+	struct timespec ts;
+	const struct timespec *tsp = NULL;
+
+	if (timeout != NULL) {
+		g2m_ts_from_caller(timeout, &ts);
+		tsp = &ts;
+	}
+	return pselect(nfds, rfds, wfds, efds, tsp, mask);
+}
+
+G2M_EXPORT int g2m_ppoll(struct pollfd *fds, nfds_t nfds, const void *timeout,
+			const sigset_t *mask) __asm__("ppoll");
+G2M_EXPORT int g2m_ppoll(struct pollfd *fds, nfds_t nfds, const void *timeout,
+			const sigset_t *mask)
+{
+	struct timespec ts;
+	const struct timespec *tsp = NULL;
+
+	if (timeout != NULL) {
+		g2m_ts_from_caller(timeout, &ts);
+		tsp = &ts;
+	}
+	return ppoll(fds, nfds, tsp, mask);
+}
+
+G2M_EXPORT int g2m_utimes(const char *path, const void *times)
+	__asm__("utimes");
+G2M_EXPORT int g2m_utimes(const char *path, const void *times)
+{
+	struct timeval tv[2];
+
+	if (times != NULL)
+		g2m_tv_pair_from_caller(times, tv);
+	return utimes(path, times != NULL ? tv : NULL);
+}
+
+G2M_EXPORT int g2m_futimes(int fd, const void *times) __asm__("futimes");
+G2M_EXPORT int g2m_futimes(int fd, const void *times)
+{
+	struct timeval tv[2];
+
+	if (times != NULL)
+		g2m_tv_pair_from_caller(times, tv);
+	return futimes(fd, times != NULL ? tv : NULL);
+}
+
+G2M_EXPORT int g2m_lutimes(const char *path, const void *times)
+	__asm__("lutimes");
+G2M_EXPORT int g2m_lutimes(const char *path, const void *times)
+{
+	struct timeval tv[2];
+
+	if (times != NULL)
+		g2m_tv_pair_from_caller(times, tv);
+	return lutimes(path, times != NULL ? tv : NULL);
+}
+
+G2M_EXPORT int g2m_futimesat(int dirfd, const char *path, const void *times)
+	__asm__("futimesat");
+G2M_EXPORT int g2m_futimesat(int dirfd, const char *path, const void *times)
+{
+	struct timeval tv[2];
+
+	if (times != NULL)
+		g2m_tv_pair_from_caller(times, tv);
+	return futimesat(dirfd, path, times != NULL ? tv : NULL);
+}
+
+G2M_EXPORT int g2m_nanosleep(const void *req, void *rem)
+	__asm__("nanosleep");
+G2M_EXPORT int g2m_nanosleep(const void *req, void *rem)
+{
+	struct timespec native_req, native_rem;
+	int r;
+
+	memset(&native_rem, 0, sizeof native_rem);
+	if (req != NULL)
+		g2m_ts_from_caller(req, &native_req);
+	r = nanosleep(req != NULL ? &native_req : NULL,
+		      rem != NULL ? &native_rem : NULL);
+	if (rem != NULL && (r == 0 || errno == EINTR))
+		G2M_ERR(g2m_ts_to_caller(&native_rem, rem));
+	return r;
+}
+
+G2M_EXPORT int g2m_clock_nanosleep(clockid_t clk, int flags, const void *req,
+				  void *rem) __asm__("clock_nanosleep");
+G2M_EXPORT int g2m_clock_nanosleep(clockid_t clk, int flags, const void *req,
+				  void *rem)
+{
+	struct timespec native_req, native_rem;
+	int r;
+
+	memset(&native_rem, 0, sizeof native_rem);
+	if (req != NULL)
+		g2m_ts_from_caller(req, &native_req);
+	r = clock_nanosleep(clk, flags, req != NULL ? &native_req : NULL,
+			    rem != NULL ? &native_rem : NULL);
+	if (rem != NULL && (r == 0 || r == EINTR))
+		G2M_ERR(g2m_ts_to_caller(&native_rem, rem));
+	return r;
+}
+
+G2M_EXPORT int g2m_adjtime(const void *delta, void *olddelta)
+	__asm__("adjtime");
+G2M_EXPORT int g2m_adjtime(const void *delta, void *olddelta)
+{
+	struct timeval native_delta, native_old;
+	int r;
+
+	if (delta != NULL)
+		g2m_tv_from_caller(delta, &native_delta);
+	r = adjtime(delta != NULL ? &native_delta : NULL,
+		    olddelta != NULL ? &native_old : NULL);
+	if (r != 0)
+		return r;
+	if (olddelta != NULL)
+		G2M_ERR(g2m_tv_to_caller(&native_old, olddelta));
+	return 0;
+}
+
+G2M_EXPORT int g2m_futimens(int fd, const void *times) __asm__("futimens");
+G2M_EXPORT int g2m_futimens(int fd, const void *times)
+{
+	struct timespec native[2];
+
+	if (times != NULL)
+		g2m_ts_pair_from_caller(times, native);
+	return futimens(fd, times != NULL ? native : NULL);
+}
+
+G2M_EXPORT int g2m_utimensat(int dirfd, const char *path, const void *times,
+			    int flags) __asm__("utimensat");
+G2M_EXPORT int g2m_utimensat(int dirfd, const char *path, const void *times,
+			    int flags)
+{
+	struct timespec native[2];
+
+	if (times != NULL)
+		g2m_ts_pair_from_caller(times, native);
+	return utimensat(dirfd, path, times != NULL ? native : NULL, flags);
+}
+
+G2M_EXPORT int g2m_timespec_get(void *ts, int base) __asm__("timespec_get");
+G2M_EXPORT int g2m_timespec_get(void *ts, int base)
+{
+	struct timespec native;
+	int r = timespec_get(&native, base);
+
+	if (r == base)
+		G2M_ERR(g2m_ts_to_caller(&native, ts));
+	return r;
+}
+
+G2M_EXPORT int g2m_getrlimit(int resource, void *lim) __asm__("getrlimit");
+G2M_EXPORT int g2m_getrlimit(int resource, void *lim)
+{
+	struct rlimit native;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return g2m_getrlimit_native(resource, lim);
+	if (g2m_getrlimit_native(resource, &native) != 0)
+		return -1;
+	G2M_ERR(g2m_rlimit_to_caller(&native, lim));
+	return 0;
+}
+
+G2M_EXPORT int g2m_setrlimit(int resource, const void *lim)
+	__asm__("setrlimit");
+G2M_EXPORT int g2m_setrlimit(int resource, const void *lim)
+{
+	struct rlimit native;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return g2m_setrlimit_native(resource, lim);
+	g2m_rlimit_from_caller(lim, &native);
+	return g2m_setrlimit_native(resource, &native);
+}
+
+G2M_EXPORT int g2m_prlimit(pid_t pid, int resource, const void *newlim,
+			  void *oldlim) __asm__("prlimit");
+G2M_EXPORT int g2m_prlimit(pid_t pid, int resource, const void *newlim,
+			  void *oldlim)
+{
+	struct rlimit native_new, native_old;
+	struct rlimit *oldp = oldlim != NULL ? &native_old : NULL;
+	int r;
+
+	if (!G2M_CALLER_IS_GLIBC())
+		return g2m_prlimit_native(pid, resource, newlim, oldlim);
+	if (newlim != NULL)
+		g2m_rlimit_from_caller(newlim, &native_new);
+	r = g2m_prlimit_native(pid, resource,
+			      newlim != NULL ? &native_new : NULL, oldp);
+	if (r != 0)
+		return r;
+	if (oldp != NULL)
+		G2M_ERR(g2m_rlimit_to_caller(&native_old, oldlim));
+	return 0;
+}
+
+#endif /* G2M_WORDSIZE == 32 */

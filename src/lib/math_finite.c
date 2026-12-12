@@ -29,7 +29,9 @@
  *   - binary128 (_Float128) variants convert through x86 80-bit long
  *     double, matching src/lib/float128_math.c: at most long double
  *     accuracy (64-bit significand), not correctly rounded binary128.
- *     The binary128 Bessel functions use the double routines.
+ *     The binary128 Bessel functions use the double routines.  These
+ *     variants are x86-64 only: on i386 the libgcc tf soft-float
+ *     helpers are not available to the port.
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -38,7 +40,15 @@
 #include <math.h>
 #include <stdint.h>
 
+/*
+ * binary128 support is x86-64 only in this shim: i386 glibc does export
+ * the _Float128 entry points, but the i386 libgcc available for the port
+ * has no tf soft-float helpers, so the conversion bridges cannot link
+ * there (see src/lib/float128_math.c).
+ */
+#if defined(__x86_64__)
 typedef _Float128 f128;
+#endif
 
 /* ---- __finite family (exported from glibc's libc.so.6) ---------------- */
 
@@ -67,8 +77,11 @@ G2M_EXPORT int __finitel(long double x)
  * IEEE encoding with integer operations, so they neither quiet the NaN
  * nor raise an exception.
  *
- * x86-64 long double is the x87 80-bit format stored in 16 bytes
- * (little-endian 64-bit significand, then sign/exponent, then padding).
+ * long double is the x87 80-bit format, stored in 16 bytes on x86-64
+ * and 12 bytes on i386 (little-endian 64-bit significand, then
+ * sign/exponent, then padding).  The significand and sign/exponent
+ * fields are at offsets 0 and 8 on both, so the overlay below works
+ * unchanged; only the trailing padding differs.
  * A pseudo-NaN (exponent all ones, integer bit clear, fraction nonzero)
  * is classified as signaling because x87 treats it that way.  Unlike
  * glibc's x87 code, pseudo-denormals - which are not NaNs - are not
@@ -79,8 +92,10 @@ G2M_EXPORT int __finitel(long double x)
  * converts through long double, but that conversion quiets signaling
  * NaNs (a binary128 sNaN becomes 0xc000... in x87), so it cannot
  * implement issignaling.  This classifier reads the binary128 sign,
- * exponent and fraction directly with __uint128_t; it is bit-exact and
- * loses no precision, unlike the long-double-limited arithmetic bridges.
+ * exponent and fraction directly from its two 64-bit words; x86 is
+ * little-endian, so the high word holds the sign and exponent.  It is
+ * bit-exact and needs no __int128, unlike the long-double-limited
+ * arithmetic bridges.
  */
 
 G2M_EXPORT int __issignaling(double x)
@@ -130,24 +145,25 @@ G2M_EXPORT int __issignalingl(long double x)
 	return (sig & UINT64_C(0x4000000000000000)) == 0;
 }
 
+#if defined(__x86_64__)
 G2M_EXPORT int __issignalingf128(f128 x)
 {
-#define F128_EXP_MASK (((__uint128_t)0x7fff) << 112)
-#define F128_FRAC_MASK ((((__uint128_t)1) << 112) - 1)
-#define F128_QUIET ((__uint128_t)1 << 111)
+	/* binary128: low 64 fraction bits, then sign/exponent/fraction. */
 	union {
 		f128 f;
-		__uint128_t u;
+		struct {
+			uint64_t lo, hi;
+		} w;
 	} v = { .f = x };
-	__uint128_t frac = v.u & F128_FRAC_MASK;
+	uint64_t exp = v.w.hi & UINT64_C(0x7fff000000000000);
+	uint64_t frac = (v.w.hi & UINT64_C(0x0000ffffffffffff)) | v.w.lo;
+	uint64_t quiet = v.w.hi & UINT64_C(0x0000800000000000);
 
-	return (v.u & F128_EXP_MASK) == F128_EXP_MASK &&
+	return exp == UINT64_C(0x7fff000000000000) &&
 	       frac != 0 &&
-	       (frac & F128_QUIET) == 0;
-#undef F128_EXP_MASK
-#undef F128_FRAC_MASK
-#undef F128_QUIET
+	       quiet == 0;
 }
+#endif
 
 
 /* ---- double variants ------------------------------------------------- */
@@ -320,6 +336,8 @@ G2M_EXPORT long double __scalbl_finite(long double x, long double fn)
 
 /* ---- binary128 (_Float128) variants ---------------------------------- */
 
+#if defined(__x86_64__)
+
 #define FINITE1_F128(name, base) \
 	G2M_EXPORT f128 name(f128 x) \
 	{ \
@@ -391,3 +409,5 @@ G2M_EXPORT f128 __ynf128_finite(int n, f128 x)
 {
 	return (f128)yn(n, (double)x);
 }
+
+#endif /* __x86_64__ */

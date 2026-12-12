@@ -1,5 +1,6 @@
 /*
- * fts.h -- file tree traversal, matching the glibc x86_64 public ABI.
+ * fts.h -- file tree traversal, matching the glibc public ABI for the
+ * target architecture (x86-64 LP64 or i386 ILP32).
  *
  * The FTS/FTSENT layout follows the BSD-derived definition used by glibc.
  * Applications allocate neither structure themselves, but they do read the
@@ -65,6 +66,8 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+#include "g2m-arch.h"
+
 #ifndef __fts_stat_t
 # define __fts_stat_t struct stat
 #endif
@@ -78,7 +81,13 @@
 # define __fts_length_t unsigned short
 #endif
 #ifndef __fts_number_t
-# define __fts_number_t int64_t
+/* glibc io/fts.h declares fts_number as long; on LP64 int64_t is the
+   same 8-byte type, on ILP32 long is the ABI type (4 bytes). */
+# if G2M_WORDSIZE == 64
+#  define __fts_number_t int64_t
+# else
+#  define __fts_number_t long
+# endif
 #endif
 #ifndef __fts_dev_t
 # define __fts_dev_t dev_t

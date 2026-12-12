@@ -83,6 +83,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -106,8 +107,10 @@
  */
 _Static_assert(sizeof(pthread_rwlockattr_t) == 2 * sizeof(unsigned),
 	       "musl pthread_rwlockattr_t is no longer two unsigned words");
+/* sysdeps/x86/nptl/bits/pthreadtypes-arch.h: __SIZEOF_PTHREAD_RWLOCKATTR_T
+ * is 8 for both x86-64 and i386. */
 _Static_assert(sizeof(pthread_rwlockattr_t) == 8,
-	       "glibc x86-64 pthread_rwlockattr_t is 8 bytes");
+	       "glibc x86 pthread_rwlockattr_t is 8 bytes");
 
 /*
  * glibc layout: word 0 is lockkind, word 1 is pshared.  The shim is compiled
@@ -253,12 +256,18 @@ extern int g2m_deadline_convert(clockid_t clock, clockid_t to,
 			       const struct timespec *abs,
 			       struct timespec *out)
 	__attribute__((visibility("hidden")));
+/* Same-DSO helpers from pthread_object.c/pthread_clock.c. */
+extern void g2m_timespec_from_caller(const struct timespec *in,
+				    struct timespec *out, int caller_glibc)
+	__attribute__((visibility("hidden")));
+extern int g2m_caller_is_glibc_at(uintptr_t address)
+	__attribute__((visibility("hidden")));
 
 G2M_EXPORT int pthread_clockjoin_np(pthread_t thread, void **thread_return,
 				   clockid_t clock,
 				   const struct timespec *abstime)
 {
-	struct timespec rt;
+	struct timespec caller_ts, rt;
 	int r;
 
 	/* glibc's futex-based join accepts only these two clocks, even when
@@ -267,7 +276,10 @@ G2M_EXPORT int pthread_clockjoin_np(pthread_t thread, void **thread_return,
 		return EINVAL;
 	if (!abstime)
 		return pthread_join(thread, thread_return);
-	r = g2m_deadline_convert(clock, CLOCK_REALTIME, abstime, &rt);
+	g2m_timespec_from_caller(
+		abstime, &caller_ts,
+		g2m_caller_is_glibc_at((uintptr_t)__builtin_return_address(0)));
+	r = g2m_deadline_convert(clock, CLOCK_REALTIME, &caller_ts, &rt);
 	if (r) return r;
 	return pthread_timedjoin_np(thread, thread_return, &rt);
 }

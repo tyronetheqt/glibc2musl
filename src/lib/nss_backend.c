@@ -76,6 +76,7 @@ struct rpcent {
 	int r_number;
 };
 
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct gaih_addrtuple) == 40,
 	       "glibc x86-64 gaih_addrtuple layout");
 _Static_assert(offsetof(struct gaih_addrtuple, name) == 8,
@@ -91,6 +92,28 @@ _Static_assert(offsetof(struct rpcent, r_aliases) == 8,
 	       "rpcent aliases offset");
 _Static_assert(offsetof(struct rpcent, r_number) == 16,
 	       "rpcent number offset");
+#else
+/*
+ * i386: pointers are 4 bytes.  struct gaih_addrtuple is nss/nss.h
+ * (next, name, int family, uint32_t addr[4], uint32_t scopeid) and
+ * struct rpcent is inet/rpc/netdb.h.
+ */
+_Static_assert(sizeof(struct gaih_addrtuple) == 32,
+	       "glibc i386 gaih_addrtuple layout");
+_Static_assert(offsetof(struct gaih_addrtuple, name) == 4,
+	       "gaih_addrtuple name offset");
+_Static_assert(offsetof(struct gaih_addrtuple, family) == 8,
+	       "gaih_addrtuple family offset");
+_Static_assert(offsetof(struct gaih_addrtuple, addr) == 12,
+	       "gaih_addrtuple addr offset");
+_Static_assert(offsetof(struct gaih_addrtuple, scopeid) == 28,
+	       "gaih_addrtuple scopeid offset");
+_Static_assert(sizeof(struct rpcent) == 12, "glibc i386 rpcent layout");
+_Static_assert(offsetof(struct rpcent, r_aliases) == 4,
+	       "rpcent aliases offset");
+_Static_assert(offsetof(struct rpcent, r_number) == 8,
+	       "rpcent number offset");
+#endif
 
 /*
  * Reentrant database iterators/lookups implemented by the shim itself

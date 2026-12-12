@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added i386 (32-bit) support: the loader and shim build for i386 musl with per-architecture glibc ABI layouts, 32-bit time bridging, and i386 clone/ucontext assembly. x86-64 remains the default and is unchanged.
 - Hardened build flags and launcher scripts; fixed a locale fork race, an
   sgetspent overflow hang, pthread alias classification at -O0, and argp
   help layout. Added coverage tests and optimized mutex and dl paths.

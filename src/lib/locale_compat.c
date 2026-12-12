@@ -5,7 +5,8 @@
  * and may read the ctype pointers embedded in it: glibc's <ctype.h>
  * expands isdigit_l(c, l) to l->__ctype_b[c].  glibc 2.41's structure is
  * __locales[13], __ctype_b, __ctype_tolower, __ctype_toupper, __names[13]
- * (232 bytes on x86-64, with __ctype_b at offset 0x68), while musl's is a
+ * (232 bytes on x86-64 with __ctype_b at 0x68; 116 bytes on i386 with
+ * __ctype_b at 52), while musl's is a
  * 48-byte struct __locale_struct holding only cat[LC_ALL] (LC_ALL == 6).
  * Reading glibc's field from a musl handle therefore walks past the
  * object, and dereferencing the resulting garbage crashes.
@@ -53,16 +54,34 @@ struct g2m_glibc_locale {
 	const char *__names[13];
 };
 
+#if G2M_WORDSIZE == 64
 _Static_assert(offsetof(struct g2m_glibc_locale, __ctype_b) == 0x68,
-	       "glibc __locale_struct.__ctype_b offset changed");
+	       "glibc x86-64 __locale_struct.__ctype_b offset changed");
 _Static_assert(offsetof(struct g2m_glibc_locale, __ctype_tolower) == 0x70,
-	       "glibc __locale_struct.__ctype_tolower offset changed");
+	       "glibc x86-64 __locale_struct.__ctype_tolower offset changed");
 _Static_assert(offsetof(struct g2m_glibc_locale, __ctype_toupper) == 0x78,
-	       "glibc __locale_struct.__ctype_toupper offset changed");
+	       "glibc x86-64 __locale_struct.__ctype_toupper offset changed");
 _Static_assert(offsetof(struct g2m_glibc_locale, __names) == 0x80,
-	       "glibc __locale_struct.__names offset changed");
+	       "glibc x86-64 __locale_struct.__names offset changed");
 _Static_assert(sizeof(struct g2m_glibc_locale) == 232,
-	       "glibc __locale_struct size changed");
+	       "glibc x86-64 __locale_struct size changed");
+#else
+/*
+ * i386 (locale/bits/types/__locale_t.h): __locales[13] is 52 bytes of
+ * pointers, then the three ctype pointers (52/56/60) and __names[13] at
+ * 64, for 116 bytes total.
+ */
+_Static_assert(offsetof(struct g2m_glibc_locale, __ctype_b) == 52,
+	       "glibc i386 __locale_struct.__ctype_b offset changed");
+_Static_assert(offsetof(struct g2m_glibc_locale, __ctype_tolower) == 56,
+	       "glibc i386 __locale_struct.__ctype_tolower offset changed");
+_Static_assert(offsetof(struct g2m_glibc_locale, __ctype_toupper) == 60,
+	       "glibc i386 __locale_struct.__ctype_toupper offset changed");
+_Static_assert(offsetof(struct g2m_glibc_locale, __names) == 64,
+	       "glibc i386 __locale_struct.__names offset changed");
+_Static_assert(sizeof(struct g2m_glibc_locale) == 116,
+	       "glibc i386 __locale_struct size changed");
+#endif
 
 /* musl 1.2.6: src/internal/libc.h, struct __locale_struct { cat[6]; }. */
 struct g2m_musl_locale {

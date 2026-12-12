@@ -211,6 +211,7 @@ struct sgrp {
 /* Opaque traced-file handle passed to _nss_files_init. */
 struct traced_file;
 
+#if G2M_WORDSIZE == 64
 _Static_assert(sizeof(struct etherent) == 16,
 	       "glibc x86-64 etherent layout");
 _Static_assert(offsetof(struct etherent, e_addr) == 8,
@@ -219,6 +220,22 @@ _Static_assert(sizeof(struct aliasent) == 32,
 	       "glibc x86-64 aliasent layout");
 _Static_assert(sizeof(struct __netgrent) == 88,
 	       "glibc x86-64 netgrent layout");
+#else
+/*
+ * i386: pointers and size_t are 4 bytes (include/netinet/ether.h,
+ * nss/aliases.h).  struct __netgrent is nss/netgroup.h: a 4-byte enum,
+ * a 12-byte union (three pointers), the data pointer, a size_t, the
+ * cursor union, int first, two list pointers and the nss_action_list.
+ */
+_Static_assert(sizeof(struct etherent) == 12,
+	       "glibc i386 etherent layout");
+_Static_assert(offsetof(struct etherent, e_addr) == 4,
+	       "glibc i386 etherent layout");
+_Static_assert(sizeof(struct aliasent) == 16,
+	       "glibc i386 aliasent layout");
+_Static_assert(sizeof(struct __netgrent) == 44,
+	       "glibc i386 netgrent layout");
+#endif
 
 /* ------------------------------------------------------------------ */
 /* nss_files data plumbing                                            */

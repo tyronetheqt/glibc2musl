@@ -84,7 +84,25 @@ static unsigned int g2m_first_trailing_one(uint64_t v, unsigned int w)
 
 static unsigned int g2m_count_ones(uint64_t v)
 {
+#if G2M_WORDSIZE == 32
+	/*
+	 * i386 gcc lowers __builtin_popcountll to __popcountsi2, which the
+	 * 32-bit libgcc runtime used for the i386 port does not provide.
+	 * Sum the byte popcounts with the classic SWAR reduction instead;
+	 * the final adds never carry out of the low byte because the total
+	 * is at most 64.
+	 */
+	v = v - ((v >> 1) & UINT64_C(0x5555555555555555));
+	v = (v & UINT64_C(0x3333333333333333))
+	    + ((v >> 2) & UINT64_C(0x3333333333333333));
+	v = (v + (v >> 4)) & UINT64_C(0x0f0f0f0f0f0f0f0f);
+	v += v >> 32;
+	v += v >> 16;
+	v += v >> 8;
+	return (unsigned int)(v & 0xff);
+#else
 	return (unsigned int)__builtin_popcountll((unsigned long long)v);
+#endif
 }
 
 static unsigned int g2m_count_zeros(uint64_t v, unsigned int w)

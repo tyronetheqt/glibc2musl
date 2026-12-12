@@ -339,9 +339,11 @@ G2M_EXPORT int __check_rhosts_file = 1;
 G2M_EXPORT char *__rcmd_errstr;
 
 /*
- * Layout of glibc's struct hconf (resolv/res_hconf.h), reproduced locally
- * because musl does not ship that private header.  The fixture's _res_hconf
- * is exactly 72 bytes and 8-byte aligned.
+ * Layout of glibc's struct hconf
+ * (vendor/glibc-src/glibc-2.41/resolv/res_hconf.h), reproduced locally
+ * because musl does not ship that private header.  The layout follows the
+ * target's pointer size: 72 bytes/8-byte aligned on LP64, 48 bytes on
+ * ILP32 (trimdomain is four pointers, and flags follows it).
  */
 struct g2m_hconf {
 	int initialized;
@@ -352,10 +354,10 @@ struct g2m_hconf {
 	unsigned int flags;
 };
 
-_Static_assert(sizeof(struct g2m_hconf) == 72, "_res_hconf size");
-_Static_assert(offsetof(struct g2m_hconf, trimdomain) == 32,
-	       "_res_hconf trimdomain offset");
-_Static_assert(offsetof(struct g2m_hconf, flags) == 64,
-	       "_res_hconf flags offset");
+G2M_ASSERT_ARCH(sizeof(struct g2m_hconf) == 72, sizeof(struct g2m_hconf) == 48);
+G2M_ASSERT_ARCH(offsetof(struct g2m_hconf, trimdomain) == 32,
+		offsetof(struct g2m_hconf, trimdomain) == 28);
+G2M_ASSERT_ARCH(offsetof(struct g2m_hconf, flags) == 64,
+		offsetof(struct g2m_hconf, flags) == 44);
 
 G2M_EXPORT struct g2m_hconf _res_hconf;

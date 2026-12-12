@@ -94,11 +94,20 @@ struct pmaplist {
 	struct pmaplist *pml_next;
 };
 
+#if defined(__x86_64__)
 _Static_assert(offsetof(CLIENT, cl_ops) == 8, "glibc x86-64 CLIENT layout");
 _Static_assert(sizeof(struct pmap) == 32, "glibc x86-64 pmap layout");
 _Static_assert(sizeof(struct pmaplist) == 40, "glibc x86-64 pmaplist layout");
 _Static_assert(offsetof(struct pmaplist, pml_next) == 32,
 	       "glibc x86-64 pmaplist layout");
+#else
+/* i386: pointers and u_long are 4 bytes. */
+_Static_assert(offsetof(CLIENT, cl_ops) == 4, "glibc i386 CLIENT layout");
+_Static_assert(sizeof(struct pmap) == 16, "glibc i386 pmap layout");
+_Static_assert(sizeof(struct pmaplist) == 20, "glibc i386 pmaplist layout");
+_Static_assert(offsetof(struct pmaplist, pml_next) == 16,
+	       "glibc i386 pmaplist layout");
+#endif
 
 /* glibc-layout authentication handle (<rpc/auth.h>). */
 struct opaque_auth {
@@ -137,7 +146,9 @@ struct svcxprt_head {
 struct rpc_msg_min {
 	unsigned long rm_xid;
 	int rm_direction;
-	int rm_pad;
+#if defined(__x86_64__)
+	int rm_pad;		/* enum is followed by pointer alignment */
+#endif
 	unsigned long cb_rpcvers;
 	unsigned long cb_prog;
 	unsigned long cb_vers;
@@ -183,20 +194,40 @@ struct svcauthdes_stats_min {
 	unsigned long ncachemisses;
 };
 
+#if defined(__x86_64__)
 _Static_assert(offsetof(struct rpc_msg_min, cb_cred) == 48,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct rpc_msg_min, cb_verf) == 72,
-	       "glibc rpc_msg layout");
+	       "glibc x86-64 rpc_msg layout");
 _Static_assert(offsetof(struct svc_req_min, rq_cred) == 24,
-	       "glibc svc_req layout");
+	       "glibc x86-64 svc_req layout");
 _Static_assert(offsetof(struct svc_req_min, rq_xprt) == 56,
-	       "glibc svc_req layout");
+	       "glibc x86-64 svc_req layout");
 _Static_assert(sizeof(struct rpc_createerr_min) == 32,
-	       "glibc rpc_createerr layout");
+	       "glibc x86-64 rpc_createerr layout");
 
-_Static_assert(sizeof(struct opaque_auth) == 24, "glibc opaque_auth layout");
-_Static_assert(sizeof(AUTH) == 72, "glibc AUTH layout");
-_Static_assert(offsetof(AUTH, ah_ops) == 56, "glibc AUTH layout");
+_Static_assert(sizeof(struct opaque_auth) == 24,
+	       "glibc x86-64 opaque_auth layout");
+_Static_assert(sizeof(AUTH) == 72, "glibc x86-64 AUTH layout");
+_Static_assert(offsetof(AUTH, ah_ops) == 56, "glibc x86-64 AUTH layout");
+#else
+/* i386: 4-byte pointers and longs. */
+_Static_assert(offsetof(struct rpc_msg_min, cb_cred) == 24,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct rpc_msg_min, cb_verf) == 36,
+	       "glibc i386 rpc_msg layout");
+_Static_assert(offsetof(struct svc_req_min, rq_cred) == 12,
+	       "glibc i386 svc_req layout");
+_Static_assert(offsetof(struct svc_req_min, rq_xprt) == 28,
+	       "glibc i386 svc_req layout");
+_Static_assert(sizeof(struct rpc_createerr_min) == 16,
+	       "glibc i386 rpc_createerr layout");
+
+_Static_assert(sizeof(struct opaque_auth) == 12,
+	       "glibc i386 opaque_auth layout");
+_Static_assert(sizeof(AUTH) == 40, "glibc i386 AUTH layout");
+_Static_assert(offsetof(AUTH, ah_ops) == 32, "glibc i386 AUTH layout");
+#endif
 
 /*
  * glibc 2.41 keeps the SunRPC entry points as non-default GLIBC_2.2.5 compat

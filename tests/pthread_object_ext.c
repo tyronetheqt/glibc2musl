@@ -600,12 +600,16 @@ static void test_create_attr_errors(void)
 	pthread_t t;
 	int rc;
 
-	/* A non-NULL extension cannot be applied. */
+	/* A non-NULL extension cannot be applied.  glibc's struct
+	 * pthread_attr keeps it at offset 40 on x86-64 but 24 on i386. */
 	CHECK_EQ(pthread_attr_init(&a), 0);
 	{
 		void *extension = (void *)(uintptr_t)1;
-
+#if __WORDSIZE == 64
 		memcpy((char *)&a + 40, &extension, sizeof extension);
+#else
+		memcpy((char *)&a + 24, &extension, sizeof extension);
+#endif
 	}
 	rc = pthread_create(&t, &a, attr_entry, NULL);
 	CHECK_EQ(rc, ENOTSUP);
