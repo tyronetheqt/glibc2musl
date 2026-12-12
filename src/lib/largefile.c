@@ -576,6 +576,68 @@ overflow:
 	return -1;
 }
 
+# if G2M_TIME_BITS == 32
+/*
+ * The _TIME_BITS=64 caller layout of struct __stat64_t64 (108 bytes on
+ * i386).  It is needed even in a time32 build because __stat64_time64
+ * always takes it; this mirrors the G2M_TIME_BITS == 64 definition of
+ * struct g2m_caller_stat above, including the timespec padding word.
+ */
+struct g2m_caller_timespec64 {
+	int64_t tv_sec;
+	long tv_nsec;
+	int __pad;
+};
+
+struct g2m_caller_stat_time64 {
+	uint64_t st_dev;
+	uint64_t st_ino;
+	unsigned int st_mode;
+	unsigned int st_nlink;
+	unsigned int st_uid;
+	unsigned int st_gid;
+	uint64_t st_rdev;
+	long long st_size;
+	long st_blksize;
+	long long st_blocks;
+	struct g2m_caller_timespec64 st_atim;
+	struct g2m_caller_timespec64 st_mtim;
+	struct g2m_caller_timespec64 st_ctim;
+};
+
+_Static_assert(sizeof(struct g2m_caller_stat_time64) == 108,
+	       "glibc i386 time64 struct __stat64_t64 is 108 bytes");
+_Static_assert(offsetof(struct g2m_caller_stat_time64, st_atim) == 60,
+	       "glibc i386 time64 stat st_atim offset");
+_Static_assert(sizeof(struct g2m_caller_timespec64) == 16,
+	       "glibc i386 time64 timespec is 16 bytes");
+
+/* Fill a _TIME_BITS=64 caller's struct __stat64_t64.  Nothing can
+ * overflow: every caller field is at least as wide as musl's. */
+static void g2m_stat_time64_to_caller(const struct stat *in, void *outp)
+{
+	struct g2m_caller_stat_time64 *out = outp;
+
+	memset(out, 0, sizeof *out);
+	out->st_dev = (uint64_t)in->st_dev;
+	out->st_ino = in->st_ino;
+	out->st_mode = in->st_mode;
+	out->st_nlink = in->st_nlink;
+	out->st_uid = in->st_uid;
+	out->st_gid = in->st_gid;
+	out->st_rdev = (uint64_t)in->st_rdev;
+	out->st_size = in->st_size;
+	out->st_blksize = in->st_blksize;
+	out->st_blocks = in->st_blocks;
+	out->st_atim.tv_sec = in->st_atim.tv_sec;
+	out->st_atim.tv_nsec = in->st_atim.tv_nsec;
+	out->st_mtim.tv_sec = in->st_mtim.tv_sec;
+	out->st_mtim.tv_nsec = in->st_mtim.tv_nsec;
+	out->st_ctim.tv_sec = in->st_ctim.tv_sec;
+	out->st_ctim.tv_nsec = in->st_ctim.tv_nsec;
+}
+# endif /* G2M_TIME_BITS == 32 */
+
 /* glibc's i386 statfs/statvfs conversion rejects values the 32-bit
    fields cannot represent; f_files/f_ffree may legitimately be -1. */
 static int g2m_u32_to_caller(uint64_t v, uint32_t *out, int allow_minus1)
@@ -980,6 +1042,54 @@ G2M_EXPORT void *mmap64(void *addr, size_t len, int prot, int flags, int fd, g2m
 	return mmap(addr, len, prot, flags, fd, (off_t)off);
 }
 
+#if G2M_WORDSIZE == 32
+/*
+ * i386: glibc's mmap takes a 32-bit off_t while musl's takes 64-bit (musl
+ * uses 64-bit off_t on every architecture).  A glibc caller pushes only
+ * four bytes for the offset, so the callee's eight-byte argument slot has
+ * the offset in its low half and the next word of the caller's stack in its
+ * high half: FreeType's font mapping arrived as 0x1_00000000 for offset 0
+ * and mapped the font 4 GiB past EOF (SIGBUS).  Recover the caller's
+ * 32-bit offset - glibc treats it as unsigned when forming the page
+ * number - and issue mmap2 directly; calling mmap() here would re-enter
+ * this wrapper.
+ */
+#define G2M_MMAP2_UNIT 4096
+#define G2M_MMAP_OFF_MASK \
+	((-0x2000ULL << (8 * sizeof(unsigned long) - 1)) | (G2M_MMAP2_UNIT - 1))
+
+static void *g2m_mmap_native(void *addr, size_t len, int prot, int flags,
+			     int fd, off_t off)
+{
+	long ret;
+
+	if (off & G2M_MMAP_OFF_MASK) {
+		errno = EINVAL;
+		return MAP_FAILED;
+	}
+	if (len >= (size_t)PTRDIFF_MAX) {
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	ret = syscall(SYS_mmap2, addr, len, prot, flags, fd,
+		      (unsigned long)(off / G2M_MMAP2_UNIT));
+	if (ret == -1 && errno == EPERM && !addr && (flags & MAP_ANON)
+	    && !(flags & MAP_FIXED))
+		errno = ENOMEM;
+	return (void *)ret;
+}
+
+G2M_EXPORT void *g2m_mmap(void *addr, size_t len, int prot, int flags, int fd,
+			 off_t off) __asm__("mmap");
+G2M_EXPORT void *g2m_mmap(void *addr, size_t len, int prot, int flags, int fd,
+			 off_t off)
+{
+	if (G2M_CALLER_IS_GLIBC())
+		off = (off_t)(uint32_t)off;
+	return g2m_mmap_native(addr, len, prot, flags, fd, off);
+}
+#endif /* G2M_WORDSIZE == 32 */
+
 /* ---- stat family ---------------------------------------------------- */
 
 /*
@@ -1103,6 +1213,85 @@ G2M_EXPORT int __fxstatat64(int ver, int dirfd, const char *path, void *buf, int
 	return fstatat(dirfd, path, (struct stat *)buf, flags);
 #else
 	return fstatat64(dirfd, path, buf, flags);
+#endif
+}
+
+/*
+ * _TIME_BITS=64 stat entry points.  They always take glibc's
+ * struct __stat64_t64, which on x86-64 is the native struct stat and on
+ * i386 is the 108-byte time64 layout converted below.  No narrowing is
+ * performed, unlike the time32 stat/stat64 functions above.
+ */
+G2M_EXPORT int __stat64_time64(const char *path, void *buf)
+{
+#if G2M_LP64
+	return stat(path, (struct stat *)buf);
+#else
+	struct stat st;
+
+	if (stat(path, &st) != 0)
+		return -1;
+# if G2M_TIME_BITS == 32
+	g2m_stat_time64_to_caller(&st, buf);
+	return 0;
+# else
+	return g2m_stat64_to_caller(&st, buf);
+# endif
+#endif
+}
+
+G2M_EXPORT int __fstat64_time64(int fd, void *buf)
+{
+#if G2M_LP64
+	return fstat(fd, (struct stat *)buf);
+#else
+	struct stat st;
+
+	if (fstat(fd, &st) != 0)
+		return -1;
+# if G2M_TIME_BITS == 32
+	g2m_stat_time64_to_caller(&st, buf);
+	return 0;
+# else
+	return g2m_stat64_to_caller(&st, buf);
+# endif
+#endif
+}
+
+G2M_EXPORT int __lstat64_time64(const char *path, void *buf)
+{
+#if G2M_LP64
+	return lstat(path, (struct stat *)buf);
+#else
+	struct stat st;
+
+	if (lstat(path, &st) != 0)
+		return -1;
+# if G2M_TIME_BITS == 32
+	g2m_stat_time64_to_caller(&st, buf);
+	return 0;
+# else
+	return g2m_stat64_to_caller(&st, buf);
+# endif
+#endif
+}
+
+G2M_EXPORT int __fstatat64_time64(int dirfd, const char *path, void *buf,
+				  int flags)
+{
+#if G2M_LP64
+	return fstatat(dirfd, path, (struct stat *)buf, flags);
+#else
+	struct stat st;
+
+	if (fstatat(dirfd, path, &st, flags) != 0)
+		return -1;
+# if G2M_TIME_BITS == 32
+	g2m_stat_time64_to_caller(&st, buf);
+	return 0;
+# else
+	return g2m_stat64_to_caller(&st, buf);
+# endif
 #endif
 }
 

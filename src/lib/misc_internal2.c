@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/timex.h>
 #include <sys/types.h>
@@ -182,6 +183,43 @@ G2M_EXPORT int __fcntl(int fd, int cmd, ...)
 	arg = va_arg(ap, void *);
 	va_end(ap);
 	return fcntl(fd, cmd, arg);
+}
+
+/* The shim's fcntl64 lives in largefile.c. */
+extern int fcntl64(int fd, int cmd, ...);
+
+/*
+ * _TIME_BITS=64 redirects.  fcntl's payload can embed a struct flock
+ * (and prctl's is opaque), so glibc routes both through time64 names
+ * even though no time_t appears in the prototype.  glibc defines
+ * __fcntl_time64 as an alias of __libc_fcntl64, so forward to the
+ * shim's fcntl64, which performs the i386 flock conversion.  prctl's
+ * wrapper in glibc reads all four optional words unconditionally and
+ * issues the syscall; musl's prctl does the same.
+ */
+G2M_EXPORT int __fcntl_time64(int fd, int cmd, ...)
+{
+	va_list ap;
+	void *arg;
+
+	va_start(ap, cmd);
+	arg = va_arg(ap, void *);
+	va_end(ap);
+	return fcntl64(fd, cmd, arg);
+}
+
+G2M_EXPORT int __prctl_time64(int option, ...)
+{
+	va_list ap;
+	unsigned long a2, a3, a4, a5;
+
+	va_start(ap, option);
+	a2 = va_arg(ap, unsigned long);
+	a3 = va_arg(ap, unsigned long);
+	a4 = va_arg(ap, unsigned long);
+	a5 = va_arg(ap, unsigned long);
+	va_end(ap);
+	return prctl(option, a2, a3, a4, a5);
 }
 
 /*

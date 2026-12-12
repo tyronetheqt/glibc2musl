@@ -625,6 +625,161 @@ static void test_issignaling(void)
 #endif
 }
 
+/*
+ * Classic classification entry points.  glibc's contract:
+ * __isinf returns +1/-1 for signed infinity and 0 otherwise, __isnan is
+ * nonzero exactly for NaN, __signbit is nonzero for a negative sign bit
+ * (including -0.0).  The test's own base operations are compiler
+ * builtins, so the expected values are written literally.
+ */
+static void test_classify(void)
+{
+	{
+		DECL_IMPORT(g2m_isinf_d, "__isinf", int, (double));
+		int (*fn)(double) = (int (*)(double))IMPORT(g2m_isinf_d,
+							   "__isinf");
+
+		checks++;
+		if (!fn) {
+			puts("FAIL __isinf: unresolved");
+			failures++;
+		} else {
+			check_int("__isinf(+inf)", fn(INFINITY), 1);
+			check_int("__isinf(-inf)", fn(-INFINITY), -1);
+			check_int("__isinf(1)", fn(1.0), 0);
+			check_int("__isinf(nan)", fn(NAN), 0);
+			check_int("__isinf(-0)", fn(-0.0), 0);
+		}
+	}
+	{
+		DECL_IMPORT(g2m_isinff_, "__isinff", int, (float));
+		int (*fn)(float) = (int (*)(float))IMPORT(g2m_isinff_,
+							 "__isinff");
+
+		checks++;
+		if (!fn) {
+			puts("FAIL __isinff: unresolved");
+			failures++;
+		} else {
+			check_int("__isinff(+inf)", fn(INFINITY), 1);
+			check_int("__isinff(-inf)", fn(-INFINITY), -1);
+			check_int("__isinff(1)", fn(1.0f), 0);
+			check_int("__isinff(nan)", fn(NAN), 0);
+		}
+	}
+	{
+		DECL_IMPORT(g2m_isinfl_, "__isinfl", int, (long double));
+		int (*fn)(long double) =
+			(int (*)(long double))IMPORT(g2m_isinfl_,
+						      "__isinfl");
+
+		checks++;
+		if (!fn) {
+			puts("FAIL __isinfl: unresolved");
+			failures++;
+		} else {
+			check_int("__isinfl(+inf)", fn(INFINITY), 1);
+			check_int("__isinfl(-inf)", fn(-INFINITY), -1);
+			check_int("__isinfl(1)", fn(1.0L), 0);
+			check_int("__isinfl(nan)", fn(NAN), 0);
+		}
+	}
+	{
+		DECL_IMPORT(g2m_isnan_d, "__isnan", int, (double));
+		int (*fn)(double) = (int (*)(double))IMPORT(g2m_isnan_d,
+							   "__isnan");
+
+		checks++;
+		if (!fn) {
+			puts("FAIL __isnan: unresolved");
+			failures++;
+		} else {
+			check_int("__isnan(nan)", !!fn(NAN), 1);
+			check_int("__isnan(inf)", !!fn(INFINITY), 0);
+			check_int("__isnan(1)", !!fn(1.0), 0);
+			check_int("__isnan(-0)", !!fn(-0.0), 0);
+		}
+	}
+	{
+		DECL_IMPORT(g2m_isnanf_, "__isnanf", int, (float));
+		int (*fn)(float) = (int (*)(float))IMPORT(g2m_isnanf_,
+							 "__isnanf");
+
+		checks++;
+		if (!fn) {
+			puts("FAIL __isnanf: unresolved");
+			failures++;
+		} else {
+			check_int("__isnanf(nan)", !!fn(NAN), 1);
+			check_int("__isnanf(inf)", !!fn(INFINITY), 0);
+			check_int("__isnanf(1)", !!fn(1.0f), 0);
+		}
+	}
+	{
+		DECL_IMPORT(g2m_isnanl_, "__isnanl", int, (long double));
+		int (*fn)(long double) =
+			(int (*)(long double))IMPORT(g2m_isnanl_,
+						      "__isnanl");
+
+		checks++;
+		if (!fn) {
+			puts("FAIL __isnanl: unresolved");
+			failures++;
+		} else {
+			check_int("__isnanl(nan)", !!fn(NAN), 1);
+			check_int("__isnanl(inf)", !!fn(INFINITY), 0);
+			check_int("__isnanl(1)", !!fn(1.0L), 0);
+		}
+	}
+	{
+		DECL_IMPORT(g2m_signbit_d, "__signbit", int, (double));
+		int (*fn)(double) = (int (*)(double))IMPORT(g2m_signbit_d,
+							   "__signbit");
+
+		checks++;
+		if (!fn) {
+			puts("FAIL __signbit: unresolved");
+			failures++;
+		} else {
+			check_int("__signbit(-1)", !!fn(-1.0), 1);
+			check_int("__signbit(-0)", !!fn(-0.0), 1);
+			check_int("__signbit(0)", !!fn(0.0), 0);
+			check_int("__signbit(1)", !!fn(1.0), 0);
+		}
+	}
+	{
+		DECL_IMPORT(g2m_signbit_f, "__signbitf", int, (float));
+		int (*fn)(float) = (int (*)(float))IMPORT(g2m_signbit_f,
+							 "__signbitf");
+
+		checks++;
+		if (!fn) {
+			puts("FAIL __signbitf: unresolved");
+			failures++;
+		} else {
+			check_int("__signbitf(-1)", !!fn(-1.0f), 1);
+			check_int("__signbitf(-0)", !!fn(-0.0f), 1);
+			check_int("__signbitf(0)", !!fn(0.0f), 0);
+		}
+	}
+	{
+		DECL_IMPORT(g2m_signbit_l, "__signbitl", int, (long double));
+		int (*fn)(long double) =
+			(int (*)(long double))IMPORT(g2m_signbit_l,
+						      "__signbitl");
+
+		checks++;
+		if (!fn) {
+			puts("FAIL __signbitl: unresolved");
+			failures++;
+		} else {
+			check_int("__signbitl(-1)", !!fn(-1.0L), 1);
+			check_int("__signbitl(-0)", !!fn(-0.0L), 1);
+			check_int("__signbitl(0)", !!fn(0.0L), 0);
+		}
+	}
+}
+
 int main(void)
 {
 	test_double();
@@ -634,6 +789,7 @@ int main(void)
 	test_float128();
 #endif
 	test_classifiers();
+	test_classify();
 	test_issignaling();
 
 	printf("math_finite: %d checks, %d failures\n", checks, failures);

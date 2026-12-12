@@ -209,6 +209,27 @@ G2M_EXPORT unsigned long long int wcstoull_l(const wchar_t *nptr,
 
 /* glibc's internal converters take a grouping flag instead of a
  * locale; musl never groups, so the flag is dropped. */
+G2M_EXPORT double __strtod_internal(const char *nptr, char **endptr,
+				   int group)
+{
+	(void)group;
+	return strtod(nptr, endptr);
+}
+
+G2M_EXPORT float __strtof_internal(const char *nptr, char **endptr,
+				  int group)
+{
+	(void)group;
+	return strtof(nptr, endptr);
+}
+
+G2M_EXPORT long double __strtold_internal(const char *nptr, char **endptr,
+					 int group)
+{
+	(void)group;
+	return strtold(nptr, endptr);
+}
+
 G2M_EXPORT double __wcstod_internal(const wchar_t *nptr, wchar_t **endptr,
 				   int group)
 {

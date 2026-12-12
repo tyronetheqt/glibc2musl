@@ -1590,6 +1590,80 @@ static void test_internal_lll(void)
 	CHECK(lll_word == 0);
 }
 
+/*
+ * __pthread_cond_timedwait64 is glibc's _TIME_BITS=64 wait: the deadline is
+ * a struct __timespec64, which has musl's 64-bit layout on both targets.
+ * Only i386 glibc exports it as a symbol (x86-64 maps it to the plain
+ * function), so it is resolved at run time; the shim always provides it.
+ */
+typedef int (*g2m_cond_timedwait64_fn)(pthread_cond_t *, pthread_mutex_t *,
+				      const struct timespec *);
+static g2m_cond_timedwait64_fn cond_timedwait64;
+static pthread_cond_t cond64 = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t cond64_mutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile int cond64_ready, cond64_done;
+
+static void *cond64_waiter(void *arg)
+{
+	struct timespec ts;
+	int rc;
+
+	(void)arg;
+	deadline_from_now(&ts, 5000);
+	rc = pthread_mutex_lock(&cond64_mutex);
+	if (rc)
+		return (void *)(long)rc;
+	cond64_ready = 1;
+	while (!cond64_done) {
+		rc = cond_timedwait64(&cond64, &cond64_mutex, &ts);
+		if (rc)
+			break;
+	}
+	pthread_mutex_unlock(&cond64_mutex);
+	return (void *)(long)rc;
+}
+
+static void test_cond_timedwait64(void)
+{
+	pthread_t t;
+	struct timespec dl, bad, past;
+	void *ret;
+
+	note("test_cond_timedwait64");
+	LOAD_SYM(cond_timedwait64, "__pthread_cond_timedwait64");
+	if (!cond_timedwait64)
+		return;
+
+	/* Out-of-range nanoseconds are rejected like glibc's validator. */
+	bad.tv_sec = 0;
+	bad.tv_nsec = 1000000000;
+	pthread_mutex_lock(&cond64_mutex);
+	CHECK(cond_timedwait64(&cond64, &cond64_mutex, &bad) == EINVAL);
+	pthread_mutex_unlock(&cond64_mutex);
+
+	/* An already-passed deadline times out and reacquires the mutex. */
+	past.tv_sec = 1;
+	past.tv_nsec = 0;
+	pthread_mutex_lock(&cond64_mutex);
+	CHECK(cond_timedwait64(&cond64, &cond64_mutex, &past) == ETIMEDOUT);
+	CHECK(pthread_mutex_trylock(&cond64_mutex) == EBUSY);
+	pthread_mutex_unlock(&cond64_mutex);
+
+	/* The wake-up path from a second thread. */
+	cond64_ready = 0;
+	cond64_done = 0;
+	CHECK(pthread_create(&t, NULL, cond64_waiter, NULL) == 0);
+	while (!cond64_ready)
+		sleep_ms(5);
+	deadline_from_now(&dl, 1000);
+	CHECK(pthread_mutex_timedlock(&cond64_mutex, &dl) == 0);
+	cond64_done = 1;
+	CHECK(pthread_cond_signal(&cond64) == 0);
+	CHECK(pthread_mutex_unlock(&cond64_mutex) == 0);
+	CHECK(pthread_join(t, &ret) == 0);
+	CHECK(ret == NULL);
+}
+
 int main(void)
 {
 	signal(SIGALRM, on_alarm);
@@ -1628,6 +1702,7 @@ int main(void)
 	test_internal_cleanup();
 	test_internal_cleanup_frame();
 	test_internal_lll();
+	test_cond_timedwait64();
 
 	alarm(0);
 	if (failures) {

@@ -29,8 +29,10 @@
 #include <sys/epoll.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -925,6 +927,63 @@ static void test_atomic16_threads(void)
 	stress_atomic16(&f, raw + 1, "unaligned", 4, 2000);
 }
 
+/*
+ * _TIME_BITS=64 socket entry points.  They are not exported by x86-64
+ * glibc (its headers map them onto the plain functions), so resolve them
+ * at run time; the shim provides them.
+ */
+static void test_socket_time64(void)
+{
+	typedef int (*getsockopt_fn)(int, int, int, void *, socklen_t *);
+	typedef int (*setsockopt_fn)(int, int, int, const void *, socklen_t);
+	typedef ssize_t (*recvmsg_fn)(int, struct msghdr *, int);
+	typedef ssize_t (*sendmsg_fn)(int, const struct msghdr *, int);
+	getsockopt_fn getsockopt64;
+	setsockopt_fn setsockopt64;
+	recvmsg_fn recvmsg64;
+	sendmsg_fn sendmsg64;
+	int sv[2], one = 1, got = 0;
+	socklen_t len = sizeof got;
+	char buf[8];
+	struct iovec iov;
+	struct msghdr msg;
+
+	*(void **)(&getsockopt64) = dlsym(RTLD_DEFAULT, "__getsockopt64");
+	*(void **)(&setsockopt64) = dlsym(RTLD_DEFAULT, "__setsockopt64");
+	*(void **)(&recvmsg64) = dlsym(RTLD_DEFAULT, "__recvmsg64");
+	*(void **)(&sendmsg64) = dlsym(RTLD_DEFAULT, "__sendmsg64");
+	if (!getsockopt64 || !setsockopt64 || !recvmsg64 || !sendmsg64) {
+		fprintf(stderr, "FAIL socket time64 symbols not exported\n");
+		failures++;
+		return;
+	}
+
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+	CHECK(setsockopt64(sv[0], SOL_SOCKET, SO_KEEPALIVE, &one,
+			   sizeof one) == 0);
+	CHECK(getsockopt64(sv[0], SOL_SOCKET, SO_KEEPALIVE, &got,
+			   &len) == 0);
+	CHECK(got == 1);
+
+	memset(&msg, 0, sizeof msg);
+	iov.iov_base = (void *)"ping";
+	iov.iov_len = 4;
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	CHECK(sendmsg64(sv[0], &msg, 0) == 4);
+
+	memset(buf, 0, sizeof buf);
+	memset(&msg, 0, sizeof msg);
+	iov.iov_base = buf;
+	iov.iov_len = sizeof buf;
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	CHECK(recvmsg64(sv[1], &msg, 0) == 4);
+	CHECK(memcmp(buf, "ping", 4) == 0);
+	close(sv[0]);
+	close(sv[1]);
+}
+
 int main(void)
 {
 	test_mount_api();
@@ -947,6 +1006,7 @@ int main(void)
 
 	test_atomic16();
 	test_atomic16_threads();
+	test_socket_time64();
 
 	if (failures) {
 		fprintf(stderr, "linux_compat: %d failure(s)\n", failures);

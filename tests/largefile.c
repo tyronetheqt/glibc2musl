@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
@@ -492,6 +493,68 @@ static int check_xstat(const char *path)
 	return 0;
 }
 
+/*
+ * _TIME_BITS=64 stat entry points.  x86-64 glibc does not export these
+ * names (time_t is already 64-bit there and its headers map them to the
+ * plain functions), so resolve them at run time; the shim provides them.
+ * On x86-64 struct stat64 is the caller type and has struct stat's shape,
+ * so a struct stat buffer is the same ABI.  (On i386 the caller type is
+ * the 108-byte struct __stat64_t64, which needs a _TIME_BITS=64 build.)
+ */
+#ifdef __x86_64__
+static int check_stat_time64(const char *path)
+{
+	typedef int (*stat_time64_fn)(const char *, struct stat *);
+	typedef int (*fstat_time64_fn)(int, struct stat *);
+	typedef int (*lstat_time64_fn)(const char *, struct stat *);
+	typedef int (*fstatat_time64_fn)(int, const char *, struct stat *, int);
+	stat_time64_fn stat64_time64;
+	fstat_time64_fn fstat64_time64;
+	lstat_time64_fn lstat64_time64;
+	fstatat_time64_fn fstatat64_time64;
+	struct stat ref, got;
+	int fd;
+
+	*(void **)(&stat64_time64) = dlsym(RTLD_DEFAULT, "__stat64_time64");
+	*(void **)(&fstat64_time64) = dlsym(RTLD_DEFAULT, "__fstat64_time64");
+	*(void **)(&lstat64_time64) = dlsym(RTLD_DEFAULT, "__lstat64_time64");
+	*(void **)(&fstatat64_time64) =
+		dlsym(RTLD_DEFAULT, "__fstatat64_time64");
+	if (!stat64_time64 || !fstat64_time64 || !lstat64_time64
+	    || !fstatat64_time64)
+		return fail("time64 stat symbols", 170);
+
+	if (stat(path, &ref) != 0) return fail("stat reference", 171);
+	memset(&got, 0, sizeof got);
+	if (stat64_time64(path, &got) != 0)
+		return fail("__stat64_time64", 172);
+	if (got.st_ino != ref.st_ino || got.st_size != ref.st_size
+	    || got.st_mtim.tv_sec != ref.st_mtim.tv_sec)
+		return fail("__stat64_time64 mismatch", 173);
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) return fail("open time64", 174);
+	memset(&got, 0, sizeof got);
+	if (fstat64_time64(fd, &got) != 0)
+		return fail("__fstat64_time64", 175);
+	if (got.st_ino != ref.st_ino || got.st_size != ref.st_size)
+		return fail("__fstat64_time64 mismatch", 176);
+	memset(&got, 0, sizeof got);
+	if (fstatat64_time64(fd, "", &got, AT_EMPTY_PATH) != 0)
+		return fail("__fstatat64_time64", 177);
+	if (got.st_ino != ref.st_ino)
+		return fail("__fstatat64_time64 mismatch", 178);
+	close(fd);
+
+	memset(&got, 0, sizeof got);
+	if (lstat64_time64(path, &got) != 0)
+		return fail("__lstat64_time64", 179);
+	if (got.st_ino != ref.st_ino)
+		return fail("__lstat64_time64 mismatch", 180);
+	return 0;
+}
+#endif
+
 int main(void)
 {
 	char path[] = "/tmp/g2m-largefile.XXXXXX";
@@ -505,6 +568,9 @@ int main(void)
 	if (!status) status = check_fortify_open(path);
 	if (!status) status = check_lfs_extras(path);
 	if (!status) status = check_xstat(path);
+#ifdef __x86_64__
+	if (!status) status = check_stat_time64(path);
+#endif
 	unlink(path);
 	if (status == 0)
 		puts("largefile OK");

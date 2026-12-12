@@ -63,6 +63,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -529,4 +530,35 @@ G2M_EXPORT void __pthread_unregister_cancel_restore(struct g2m_unwind_buf *buf)
 	pthread_setcanceltype(type, NULL);
 	if (type == PTHREAD_CANCEL_ASYNCHRONOUS)
 		pthread_testcancel();
+}
+
+/* ---- _TIME_BITS=64 socket entry points ------------------------------- */
+/*
+ * glibc's <sys/socket.h> routes these four through *64 names when
+ * _TIME_BITS=64 because socket payloads may carry SO_TIMESTAMP/SO_RCVTIMEO
+ * timeval control data.  On i386 musl's own socket functions already
+ * convert those to the 64-bit layout (__convert_scm_timestamps in
+ * recvmsg, the SO_*TIMEO handling in getsockopt/setsockopt), so the
+ * shim's job is just to forward with no additional narrowing.
+ */
+G2M_EXPORT int __getsockopt64(int fd, int level, int optname, void *optval,
+			      socklen_t *optlen)
+{
+	return getsockopt(fd, level, optname, optval, optlen);
+}
+
+G2M_EXPORT int __setsockopt64(int fd, int level, int optname,
+			      const void *optval, socklen_t optlen)
+{
+	return setsockopt(fd, level, optname, optval, optlen);
+}
+
+G2M_EXPORT ssize_t __recvmsg64(int fd, struct msghdr *msg, int flags)
+{
+	return recvmsg(fd, msg, flags);
+}
+
+G2M_EXPORT ssize_t __sendmsg64(int fd, const struct msghdr *msg, int flags)
+{
+	return sendmsg(fd, msg, flags);
 }

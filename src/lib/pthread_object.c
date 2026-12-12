@@ -1817,6 +1817,32 @@ G2M_EXPORT int pthread_cond_timedwait(pthread_cond_t *cond,
 	return g2m_musl_cond_timedwait(cond, backing, &ts);
 }
 
+/*
+ * _TIME_BITS=64 variant.  The caller's struct __timespec64 is already
+ * 64-bit on every target, so it is copied, never narrowed: musl's
+ * timespec has tv_sec at 0 and tv_nsec at 8 on both x86-64 and i386
+ * (the i386 form pads the long to a 16-byte total).  The condition
+ * variable and mutex still use glibc's layouts, so the same backing
+ * translation as pthread_cond_timedwait applies.
+ */
+G2M_EXPORT int __pthread_cond_timedwait64(pthread_cond_t *cond,
+					 pthread_mutex_t *mutex,
+					 const void *abstime)
+{
+	pthread_mutex_t *backing;
+	struct timespec ts;
+	uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+	int err;
+
+	backing = g2m_cond_backing_at(mutex, ra, &err);
+	if (!backing)
+		return err;
+	if (g2m_cond_shared(cond) && backing != mutex)
+		return ENOTSUP;
+	memcpy(&ts, abstime, sizeof ts);
+	return g2m_musl_cond_timedwait(cond, backing, &ts);
+}
+
 /* ---- mutex attribute entry points ------------------------------------ */
 
 #define G2M_ATTR_GET(var, attr) memcpy(&(var), (attr), sizeof(var))

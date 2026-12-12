@@ -163,6 +163,54 @@ static void test_strto_l(void)
 	freelocale(loc);
 }
 
+/* strtoq/strtouq are BSD quad_t spellings; reach them by asm name so a
+ * C23 header redirect cannot rewrite the call to __isoc23_strtoll. */
+extern long long int classic_strtoq(const char *, char **, int)
+	__asm__("strtoq");
+extern unsigned long long int classic_strtouq(const char *, char **, int)
+	__asm__("strtouq");
+
+static void test_quad(void)
+{
+	char *end;
+	long long q;
+	unsigned long long uq;
+
+	errno = 0;
+	q = classic_strtoq("  -0x1fzz", &end, 0);
+	check_int("strtoq hex negative", q, -31);
+	check_str("strtoq end", end, "zz");
+	check_int("strtoq errno", errno, 0);
+
+	q = classic_strtoq("1234567890123456789", &end, 10);
+	check_int("strtoq decimal", q, 1234567890123456789LL);
+	check_str("strtoq decimal end", end, "");
+
+	errno = 0;
+	q = classic_strtoq("9223372036854775808", &end, 10);
+	check_int("strtoq overflow", q, LLONG_MAX);
+	check_int("strtoq overflow errno", errno, ERANGE);
+
+	q = classic_strtoq("xyz", &end, 10);
+	check_int("strtoq no digits", q, 0);
+	check_str("strtoq no digits end", end, "xyz");
+
+	errno = 0;
+	uq = classic_strtouq("18446744073709551615", &end, 10);
+	check_uint("strtouq max", uq, ULLONG_MAX);
+	check_int("strtouq errno", errno, 0);
+	uq = classic_strtouq("-1", &end, 10);
+	check_uint("strtouq negative", uq, ULLONG_MAX);
+	uq = classic_strtouq("0x2a", &end, 16);
+	check_uint("strtouq hex", uq, 0x2a);
+	check_str("strtouq hex end", end, "");
+
+	errno = 0;
+	uq = classic_strtouq("18446744073709551616", &end, 10);
+	check_uint("strtouq overflow", uq, ULLONG_MAX);
+	check_int("strtouq overflow errno", errno, ERANGE);
+}
+
 
 static void test_gnu_dev(void)
 {
@@ -1152,6 +1200,7 @@ static void test_fortify(void)
 int main(void)
 {
 	test_strto_l();
+	test_quad();
 	test_gnu_dev();
 	test_bessel();
 	test_classifiers();

@@ -67,6 +67,61 @@ G2M_EXPORT int __finitel(long double x)
 	return isfinite(x);
 }
 
+/* ---- __isinf / __isnan / __signbit family ---------------------------- */
+
+/*
+ * glibc exports the pre-C99 classification helpers as real functions:
+ * __isinf returns +1/-1 for signed infinity and 0 otherwise, __isnan
+ * returns nonzero for NaN, __signbit returns nonzero for a negative
+ * sign bit.  The float and long double variants have the same contract
+ * with their own argument type.  The compiler builtins implement exactly
+ * those semantics without raising an exception or quieting a NaN.
+ */
+G2M_EXPORT int __isinf(double x)
+{
+	return __builtin_isinf_sign(x);
+}
+
+G2M_EXPORT int __isinff(float x)
+{
+	return __builtin_isinf_sign(x);
+}
+
+G2M_EXPORT int __isinfl(long double x)
+{
+	return __builtin_isinf_sign(x);
+}
+
+G2M_EXPORT int __isnan(double x)
+{
+	return __builtin_isnan(x);
+}
+
+G2M_EXPORT int __isnanf(float x)
+{
+	return __builtin_isnan(x);
+}
+
+G2M_EXPORT int __isnanl(long double x)
+{
+	return __builtin_isnan(x);
+}
+
+G2M_EXPORT int __signbit(double x)
+{
+	return __builtin_signbit(x);
+}
+
+G2M_EXPORT int __signbitf(float x)
+{
+	return __builtin_signbit(x);
+}
+
+G2M_EXPORT int __signbitl(long double x)
+{
+	return __builtin_signbit(x);
+}
+
 /* ---- signaling NaN classifiers --------------------------------------- */
 
 /*

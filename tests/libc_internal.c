@@ -518,6 +518,8 @@ static void test_io(void)
 		(clock_gettime_fn)sym("__clock_gettime");
 	nanosleep_fn volatile p_nanosleep =
 		(nanosleep_fn)sym("__nanosleep");
+	nanosleep_fn volatile p_nanosleep64 =
+		(nanosleep_fn)sym("__nanosleep64");
 	socket_fn volatile p_socket = (socket_fn)sym("__socket");
 	connect_fn volatile p_connect = (connect_fn)sym("__connect");
 	recv_fn volatile p_recv = (recv_fn)sym("__recv");
@@ -675,6 +677,12 @@ static void test_io(void)
 		struct timespec ts = { 0, 1000000 };
 
 		check_int("__nanosleep", p_nanosleep(&ts, NULL), 0);
+	}
+
+	if (p_nanosleep64 != NULL) {
+		struct timespec ts = { 0, 1000000 };
+
+		check_int("__nanosleep64", p_nanosleep64(&ts, NULL), 0);
 	}
 
 	if (p_fork != NULL && p_waitpid != NULL) {

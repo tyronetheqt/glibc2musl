@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <link.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -10,6 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char *__xpg_basename(char *);
@@ -341,6 +347,104 @@ static int check_dladdr(void)
 	return 0;
 }
 
+/*
+ * The _TIME_BITS=64 entry points are not exported by x86-64 glibc (there
+ * time_t is already 64-bit, so its headers map the names onto the plain
+ * functions), so look them up at run time; the shim always exports them.
+ * The caller-side structs are musl's 64-bit-time layouts here.
+ */
+static int check_time64_entries(void)
+{
+	typedef int (*clock_getres_fn)(clockid_t, struct timespec *);
+	typedef int (*gettimeofday_fn)(struct timeval *, void *);
+	typedef int (*futimens_fn)(int, const struct timespec *);
+	typedef int (*utimensat_fn)(int, const char *,
+				   const struct timespec *, int);
+	typedef int (*ioctl_fn)(int, unsigned long, ...);
+	typedef int (*fcntl_fn)(int, int, ...);
+	typedef int (*prctl_fn)(int, ...);
+	clock_getres_fn getres64;
+	gettimeofday_fn gettimeofday64;
+	futimens_fn futimens64;
+	utimensat_fn utimensat64;
+	ioctl_fn ioctl64;
+	fcntl_fn fcntl64;
+	prctl_fn prctl64;
+	struct timespec ts, set[2];
+	struct timeval tv;
+	struct stat st;
+	int fd, p[2], r, avail;
+	time_t now;
+	char tmpl[] = "/tmp/g2m-time64-XXXXXX";
+
+	*(void **)(&getres64) = dlsym(RTLD_DEFAULT, "__clock_getres64");
+	if (!getres64) return 90;
+	if (getres64(CLOCK_MONOTONIC, &ts) != 0) return 91;
+	if (ts.tv_sec < 0 || ts.tv_nsec <= 0) return 92;
+
+	*(void **)(&gettimeofday64) =
+		dlsym(RTLD_DEFAULT, "__gettimeofday64");
+	if (!gettimeofday64) return 93;
+	if (gettimeofday64(&tv, NULL) != 0) return 94;
+	now = time(NULL);
+	if (tv.tv_sec < now - 5 || tv.tv_sec > now + 5) return 95;
+	if (tv.tv_usec < 0 || tv.tv_usec >= 1000000) return 96;
+
+	fd = mkstemp(tmpl);
+	if (fd < 0) return 97;
+
+	*(void **)(&futimens64) = dlsym(RTLD_DEFAULT, "__futimens64");
+	if (!futimens64) { close(fd); unlink(tmpl); return 98; }
+	set[0].tv_sec = 1000000; set[0].tv_nsec = 123456789;
+	set[1].tv_sec = 2000000; set[1].tv_nsec = 987654321;
+	if (futimens64(fd, set) != 0) { close(fd); unlink(tmpl); return 99; }
+	if (fstat(fd, &st) != 0) { close(fd); unlink(tmpl); return 100; }
+	if (st.st_atim.tv_sec != 1000000 || st.st_mtim.tv_sec != 2000000
+	    || st.st_mtim.tv_nsec != 987654321) {
+		close(fd); unlink(tmpl); return 101;
+	}
+
+	*(void **)(&utimensat64) = dlsym(RTLD_DEFAULT, "__utimensat64");
+	if (!utimensat64) { close(fd); unlink(tmpl); return 102; }
+	set[0].tv_sec = 3000000; set[0].tv_nsec = 1;
+	set[1].tv_sec = 4000000; set[1].tv_nsec = 2;
+	if (utimensat64(AT_FDCWD, tmpl, set, 0) != 0) {
+		close(fd); unlink(tmpl); return 103;
+	}
+	if (stat(tmpl, &st) != 0) { close(fd); unlink(tmpl); return 104; }
+	if (st.st_atim.tv_sec != 3000000 || st.st_mtim.tv_sec != 4000000) {
+		close(fd); unlink(tmpl); return 105;
+	}
+
+	*(void **)(&ioctl64) = dlsym(RTLD_DEFAULT, "__ioctl_time64");
+	if (!ioctl64 || pipe(p) != 0) { close(fd); unlink(tmpl); return 106; }
+	if (write(p[1], "abc", 3) != 3) {
+		close(fd); close(p[0]); close(p[1]); unlink(tmpl); return 107;
+	}
+	if (ioctl64(p[0], FIONREAD, &avail) != 0 || avail != 3) {
+		close(fd); close(p[0]); close(p[1]); unlink(tmpl); return 108;
+	}
+	close(p[0]);
+	close(p[1]);
+
+	*(void **)(&fcntl64) = dlsym(RTLD_DEFAULT, "__fcntl_time64");
+	if (!fcntl64) { close(fd); unlink(tmpl); return 109; }
+	r = fcntl64(fd, F_GETFL);
+	if (r == -1 || (r & O_ACCMODE) != O_RDWR) {
+		close(fd); unlink(tmpl); return 110;
+	}
+
+	*(void **)(&prctl64) = dlsym(RTLD_DEFAULT, "__prctl_time64");
+	if (!prctl64) { close(fd); unlink(tmpl); return 111; }
+	if (prctl64(PR_GET_DUMPABLE) != prctl(PR_GET_DUMPABLE)) {
+		close(fd); unlink(tmpl); return 112;
+	}
+
+	close(fd);
+	unlink(tmpl);
+	return 0;
+}
+
 int main(void)
 {
 	char *c = canonicalize_file_name("/tmp/..");
@@ -380,6 +484,9 @@ int main(void)
 	if (rc) return rc;
 
 	rc = check_thread_atexit();
+	if (rc) return rc;
+
+	rc = check_time64_entries();
 	if (rc) return rc;
 
 	/* Modern glibc keeps these compatibility entry points private. */

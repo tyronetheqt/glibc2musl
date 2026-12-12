@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed i386 `mmap` ABI bridging: glibc callers pass a 32-bit `off_t` while
+  musl's `mmap` takes 64-bit, so the offset's high half was read from the
+  caller's stack and FreeType mapped fonts 4 GiB past EOF (SIGBUS in Steam's
+  UI). Added `tests/mmap_offset.c`.
 - Added i386 (32-bit) support: the loader and shim build for i386 musl with per-architecture glibc ABI layouts, 32-bit time bridging, and i386 clone/ucontext assembly. x86-64 remains the default and is unchanged.
 - Hardened build flags and launcher scripts; fixed a locale fork race, an
   sgetspent overflow hang, pthread alias classification at -O0, and argp

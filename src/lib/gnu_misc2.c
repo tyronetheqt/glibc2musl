@@ -62,6 +62,24 @@ G2M_EXPORT unsigned long long int strtoull_l(const char *s, char **end,
 	return strtoull(s, end, base);
 }
 
+/*
+ * BSD quad_t conversions.  glibc defines quad_t as long long and exports
+ * strtoq/strtouq as aliases of the long long converters (on LP64 they are
+ * aliases of strtol/strtoul, which is the same function ABI).  The C23
+ * header redirect maps them to __isoc23_strtoll/__isoc23_strtoull for
+ * new compilations; the classic symbols keep their original semantics
+ * and are what prebuilt objects reference.
+ */
+G2M_EXPORT long long int strtoq(const char *s, char **end, int base)
+{
+	return strtoll(s, end, base);
+}
+
+G2M_EXPORT unsigned long long int strtouq(const char *s, char **end, int base)
+{
+	return strtoull(s, end, base);
+}
+
 G2M_EXPORT long long int __isoc23_strtoll_l(const char *s, char **end, int base,
 					   locale_t loc)
 {

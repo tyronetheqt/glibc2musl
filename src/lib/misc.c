@@ -29,6 +29,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -1692,3 +1693,55 @@ G2M_EXPORT int g2m_prlimit(pid_t pid, int resource, const void *newlim,
 }
 
 #endif /* G2M_WORDSIZE == 32 */
+
+/* ---- time64 entry points -------------------------------------------- */
+/*
+ * glibc's __*64 names are the _TIME_BITS=64 ABI.  They only exist as
+ * separate symbols on i386: x86-64 glibc has 64-bit time_t already and
+ * #defines each of these names to its plain entry point.  The caller
+ * always passes struct __timespec64 / struct __timeval64, whose layout
+ * is identical to musl's 64-bit-time_t timespec/timeval on both targets,
+ * so nothing is narrowed here: unlike the time32 bridge above, the
+ * caller's pointer is handed to musl unchanged.  On i386 musl's headers
+ * redirect the plain names to its native *time64 symbols, so these
+ * wrappers cannot re-enter the shim's interposed time32 functions.
+ */
+G2M_EXPORT int __clock_getres64(clockid_t clk, void *tp)
+{
+	return clock_getres(clk, tp);
+}
+
+G2M_EXPORT int __gettimeofday64(void *tv, void *tz)
+{
+	return gettimeofday(tv, tz);
+}
+
+G2M_EXPORT int __futimens64(int fd, const void *times)
+{
+	return futimens(fd, times);
+}
+
+G2M_EXPORT int __utimensat64(int dirfd, const char *path, const void *times,
+			    int flags)
+{
+	return utimensat(dirfd, path, times, flags);
+}
+
+/*
+ * ioctl's arguments carry no time_t, but glibc's <sys/ioctl.h> still
+ * uses the _TIME_BITS=64 redirect because some ioctl payloads embed a
+ * timeval/timespec.  __ioctl_time64 is a plain alias of __ioctl: read
+ * the one optional argument exactly like glibc and forward it.  musl's
+ * i386 ioctl performs the kernel's 32-bit-time payload conversion, which
+ * is what a time64 caller wants.
+ */
+G2M_EXPORT int __ioctl_time64(int fd, unsigned long request, ...)
+{
+	va_list ap;
+	void *arg;
+
+	va_start(ap, request);
+	arg = va_arg(ap, void *);
+	va_end(ap);
+	return ioctl(fd, (int)request, arg);
+}

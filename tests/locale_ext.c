@@ -58,6 +58,10 @@ extern double __wcstod_internal(const wchar_t *nptr, wchar_t **endptr,
 				int group);
 extern long int __wcstol_internal(const wchar_t *nptr, wchar_t **endptr,
 				  int base, int group);
+extern double __strtod_internal(const char *nptr, char **endptr, int group);
+extern float __strtof_internal(const char *nptr, char **endptr, int group);
+extern long double __strtold_internal(const char *nptr, char **endptr,
+				      int group);
 extern int __wcscasecmp_l(const wchar_t *s1, const wchar_t *s2, locale_t loc);
 extern int __wcsncasecmp_l(const wchar_t *s1, const wchar_t *s2, size_t n,
 			  locale_t loc);
@@ -145,6 +149,34 @@ static void test_wcstol_l(locale_t loc)
 	CHECK(__wcstol_l(L"0x10", &end, 16, loc) == 16);
 	CHECK(__wcstod_internal(L"1.25", &end, 0) == 1.25);
 	CHECK(__wcstol_internal(L"11", &end, 2, 0) == 3);
+}
+
+static void test_strtod_internal(void)
+{
+	char *end;
+
+	errno = 0;
+	end = NULL;
+	CHECK(__strtod_internal("  1.5e2rest", &end, 0) == 150.0);
+	CHECK(end && strcmp(end, "rest") == 0);
+	CHECK(errno == 0);
+
+	/* group=1 changes nothing in a locale without grouping. */
+	CHECK(__strtod_internal("2.5", &end, 1) == 2.5);
+	CHECK(end && *end == '\0');
+
+	end = (char *)"SENTINEL";
+	CHECK(__strtod_internal("nope", &end, 0) == 0.0);
+	CHECK(end && strcmp(end, "nope") == 0);
+
+	/* NULL endptr is allowed. */
+	CHECK(__strtod_internal("7.25", NULL, 0) == 7.25);
+
+	CHECK(__strtof_internal("-0.25x", &end, 0) == -0.25f);
+	CHECK(end && strcmp(end, "x") == 0);
+
+	CHECK(__strtold_internal("3.5", &end, 0) == 3.5L);
+	CHECK(end && *end == '\0');
 }
 
 static void test_wcsto_l(locale_t loc)
@@ -390,6 +422,7 @@ int main(void)
 
 	test_strtol_l(loc);
 	test_wcstol_l(loc);
+	test_strtod_internal();
 	test_wcsto_l(loc);
 	test_wcscasecmp_l(loc);
 	test_strptime_l(loc);

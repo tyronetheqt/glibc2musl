@@ -516,6 +516,16 @@ G2M_EXPORT int __nanosleep(const struct timespec *req, struct timespec *rem)
 	return nanosleep(req, rem);
 }
 
+/*
+ * _TIME_BITS=64 variant: the caller's struct __timespec64 has musl's
+ * 64-bit-time_t layout on both targets, so it is passed through without
+ * narrowing (i386 musl redirects nanosleep to __nanosleep_time64).
+ */
+G2M_EXPORT int __nanosleep64(const void *req, void *rem)
+{
+	return nanosleep(req, rem);
+}
+
 G2M_EXPORT int __socket(int domain, int type, int protocol)
 {
 	return socket(domain, type, protocol);
