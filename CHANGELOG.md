@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added an in-memory IRELATIVE/IFUNC rewriter for dlopen'd glibc DSOs (G2M_IRELATIVE=0 disables it).
 - Added policy-driven auto-preload to the loader for libraries that need initial-exec TLS.
 - Composed the loader stub with preloader-style start-ups, hardened /proc/self/maps parsing, and fixed SSE stack alignment in __cpu_indicator_init.
 - Virtualized realpath of /proc/self/exe so Wine can locate its own directory under the shim.

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 #include "g2m.h"
+#include "irelative.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -130,7 +131,8 @@ static int g2m_find_object(struct dl_phdr_info *info, size_t size, void *data)
 	ctx->result->dlfo_map_end = (void *)hi;
 	ctx->link_map->l_addr = info->dlpi_addr;
 	{
-		const char *src = info->dlpi_name ? info->dlpi_name : "";
+		const char *src = g2m_irel_original_path(
+			info->dlpi_name ? info->dlpi_name : "");
 		size_t len = strnlen(src, ctx->name_size - 1);
 
 		memcpy(ctx->name, src, len);
@@ -257,7 +259,7 @@ static void g2m_object_fill(struct g2m_object *o,
 			    const struct dl_phdr_info *info)
 {
 	o->base = info->dlpi_addr;
-	o->name = info->dlpi_name ? info->dlpi_name : "";
+	o->name = g2m_irel_original_path(info->dlpi_name ? info->dlpi_name : "");
 	o->phdr = info->dlpi_phdr;
 	o->phnum = info->dlpi_phnum;
 	o->dynamic = NULL;
@@ -391,6 +393,57 @@ static void *g2m_next_sym(void *volatile *slot, const char *name)
 }
 
 /*
+ * Rewritten objects are dlopen()ed from /proc/self/fd/N by the IRELATIVE
+ * rewriter.  Present the path the caller used instead, so dladdr() (which
+ * walks dl_iterate_phdr) and every other consumer see the same name glibc
+ * would report.  The replacement strings come from the rewriter's
+ * lock-free registry and live for the process lifetime, because callbacks
+ * may keep the pointer after returning.
+ */
+struct g2m_phdr_ctx {
+	int (*callback)(struct dl_phdr_info *, size_t, void *);
+	void *data;
+};
+
+static int g2m_phdr_trampoline(struct dl_phdr_info *info, size_t size,
+			      void *data)
+{
+	struct g2m_phdr_ctx *ctx = data;
+	struct dl_phdr_info copy = *info;
+
+	if (info->dlpi_name)
+		copy.dlpi_name = g2m_irel_original_path(info->dlpi_name);
+	return ctx->callback(&copy, size, ctx->data);
+}
+
+static void *g2m_phdr_sym;
+
+G2M_EXPORT int dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t,
+					      void *), void *data)
+{
+	typedef int (*g2m_phdr_fn)(int (*)(struct dl_phdr_info *, size_t,
+					  void *), void *);
+	static _Thread_local int busy;
+	struct g2m_phdr_ctx ctx;
+	g2m_phdr_fn real;
+	int r;
+
+	if (!callback)
+		return 0;
+	real = (g2m_phdr_fn)g2m_next_sym(&g2m_phdr_sym, "dl_iterate_phdr");
+	if (!real)
+		return 0;
+	if (busy)
+		return real(callback, data);
+	busy = 1;
+	ctx.callback = callback;
+	ctx.data = data;
+	r = real(g2m_phdr_trampoline, &ctx);
+	busy = 0;
+	return r;
+}
+
+/*
  * Turn a dlinfo handle into a link_map snapshot.  Real dlopen handles are
  * first passed to the loader's own dlinfo(RTLD_DI_LINKMAP) (found through
  * RTLD_NEXT), which also validates them.  RTLD_DEFAULT and RTLD_NEXT have
@@ -462,6 +515,7 @@ static void g2m_origin_of(const char *name, char *buf, size_t size)
 	const char *slash;
 	size_t len;
 
+	name = g2m_irel_original_path(name);
 	if (!name) name = "";
 	slash = strrchr(name, '/');
 	if (!slash) {
