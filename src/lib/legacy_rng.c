@@ -634,6 +634,10 @@ G2M_EXPORT int printf_size (FILE *fp, const struct g2m_printf_info *info,
 			width = info->width > 0 ? info->width - 1 : 0;
 		}
 
+		/* FMT is built above to match the arguments; -Wformat
+		 * cannot check a non-literal format.  */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
 		need = use_ldbl
 			? snprintf (NULL, 0, fmt, width, prec, ldbl)
 			: snprintf (NULL, 0, fmt, width, prec, dbl);
@@ -648,6 +652,7 @@ G2M_EXPORT int printf_size (FILE *fp, const struct g2m_printf_info *info,
 			snprintf (out, (size_t) need + 1, fmt, width, prec, ldbl);
 		else
 			snprintf (out, (size_t) need + 1, fmt, width, prec, dbl);
+#pragma GCC diagnostic pop
 
 		r = g2m_size_puts (fp, wide, out, (size_t) need);
 		free (out);

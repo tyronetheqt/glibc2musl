@@ -94,7 +94,10 @@ printf 'i386 toolchain: musl %s -> %s (host compiler: %s)\n' \
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/g2m-i386-toolchain.XXXXXXXX") ||
 	die 'cannot create a scratch directory'
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # The host x86_64 toolchain has no 32-bit libgcc, so provide the 64-bit
 # helper routines i386 code generation emits.
@@ -435,7 +438,12 @@ exec "$HOSTCC" -nostdlib -static "$CRT/crt1.o" "$CRT/crti.o" "$@" \
 	-L"$CRT" -lc "$RUNTIME" "$CRT/crtn.o"
 WRAPPER
 
-sed -i "s|@PREFIX@|$PREFIX|g; s|@HOSTCC@|$HOSTCC|g" \
+# Escape the sed replacement so a PREFIX containing '|', '&' or '\'
+# cannot break the generated wrapper.
+sed_escape() {
+	printf '%s' "$1" | sed 's/[\\|&]/\\&/g'
+}
+sed -i "s|@PREFIX@|$(sed_escape "$PREFIX")|g; s|@HOSTCC@|$(sed_escape "$HOSTCC")|g" \
 	"$PREFIX/bin/i386-musl-gcc" || die 'cannot substitute wrapper paths'
 chmod 0755 "$PREFIX/bin/i386-musl-gcc" || die 'cannot make the wrapper executable'
 

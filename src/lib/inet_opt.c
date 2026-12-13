@@ -475,7 +475,7 @@ G2M_EXPORT struct in6_addr *inet6_rth_getaddr(const void *bp, int index)
 		return NULL;
 	/* The routing header is caller-owned; the ABI returns a writable
 	 * pointer into it.  */
-	return (struct in6_addr *) &rth->ip6r0_addr[index];
+	return (struct in6_addr *)(uintptr_t)&rth->ip6r0_addr[index];
 }
 
 G2M_EXPORT int inet6_rth_reverse(const void *in, void *out)

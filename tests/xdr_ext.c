@@ -13,6 +13,7 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +87,8 @@ extern void xdrrec_create(XDR *, u_int, u_int, caddr_t,
 extern bool_t xdrrec_endofrecord(XDR *, bool_t);
 extern bool_t xdrrec_eof(XDR *);
 extern bool_t xdrrec_skiprecord(XDR *);
+/* Test hook: the record-stream buffer size clamp. */
+extern u_int g2m_test_rec_fix_buf_size(u_int);
 
 extern bool_t xdr_array(XDR *, caddr_t *, u_int *, u_int, u_int, xdrproc_t);
 extern bool_t xdr_bool(XDR *, bool_t *);
@@ -392,6 +395,7 @@ DECL_PTR(xdrrec_create);
 DECL_PTR(xdrrec_endofrecord);
 DECL_PTR(xdrrec_eof);
 DECL_PTR(xdrrec_skiprecord);
+DECL_PTR(g2m_test_rec_fix_buf_size);
 DECL_PTR(xdr_array);
 DECL_PTR(xdr_bool);
 DECL_PTR(xdr_bytes);
@@ -470,6 +474,7 @@ static void load_all(void)
 	LOAD(xdrrec_endofrecord);
 	LOAD(xdrrec_eof);
 	LOAD(xdrrec_skiprecord);
+	LOAD(g2m_test_rec_fix_buf_size);
 	LOAD(xdr_array);
 	LOAD(xdr_bool);
 	LOAD(xdr_bytes);
@@ -969,6 +974,24 @@ static int rec_read(char *handle, char *buf, int len)
 	memcpy(buf, b->data + b->pos, (size_t)len);
 	b->pos += (size_t)len;
 	return len;
+}
+
+/*
+ * The record stream stores its buffer sizes in u_int, but hands int
+ * lengths to the read/write callbacks and adds the two sizes plus the XDR
+ * unit.  The clamp must keep that sum inside a 32-bit size_t so a 32-bit
+ * target cannot wrap the allocation and place the input buffer outside it,
+ * and every callback length must stay a positive int.
+ */
+static void test_record_size_clamp(void)
+{
+	u_int a = p_g2m_test_rec_fix_buf_size(UINT_MAX);
+	u_int b = p_g2m_test_rec_fix_buf_size(UINT_MAX);
+
+	CHECK(a <= (u_int)INT_MAX);
+	CHECK(b <= (u_int)INT_MAX);
+	CHECK((unsigned long long)a + b + BYTES_PER_XDR_UNIT <= 0xffffffffULL);
+	CHECK(p_g2m_test_rec_fix_buf_size(0) >= 100);
 }
 
 static void test_record_stream(void)
@@ -1608,6 +1631,7 @@ int main(void)
 	test_failures();
 	test_stdio();
 	test_record_stream();
+	test_record_size_clamp();
 	test_netobj_and_auth();
 	test_rpc_messages();
 	test_authunix();

@@ -712,11 +712,20 @@ static int g2m_idna_decode_label(struct g2m_idna_buf *b, const char *label,
 		ret = -1;
 		goto out;
 	}
-	for (i = 0; i < ncp; i++)
+	for (i = 0; i < ncp; i++) {
+		/* A surrogate or a value above U+10FFFF is invalid
+		 * punycode, not an allocation failure: report it as such
+		 * instead of letting g2m_utf8_append's shared -1 mean
+		 * EAI_MEMORY. */
+		if (cp[i] > 0x10ffff || (cp[i] >= 0xd800 && cp[i] <= 0xdfff)) {
+			ret = -1;
+			goto out;
+		}
 		if (g2m_utf8_append(b, cp[i]) != 0) {
 			ret = -2;
 			goto out;
 		}
+	}
 out:
 	free(cp);
 	return ret;
@@ -757,6 +766,7 @@ G2M_EXPORT int __idna_to_dns_encoding(const char *name, char **result)
 	for (;;) {
 		const char *dot = strchr(p, '.');
 		size_t len = dot ? (size_t)(dot - p) : strlen(p);
+		size_t label_start = b.len;
 
 		if (len > 0) {
 			if (g2m_idna_is_ascii(p, len)) {
@@ -772,6 +782,17 @@ G2M_EXPORT int __idna_to_dns_encoding(const char *name, char **result)
 					break;
 				}
 			}
+		}
+		/*
+		 * RFC 1035 sizes: one label (ACE prefix included) is at
+		 * most 63 octets and the whole name at most 255.  libidn2
+		 * reports these as "too big" errors, which glibc maps to
+		 * EAI_IDN_ENCODE; the ASCII fast path above is glibc's
+		 * unchecked one.
+		 */
+		if (b.len - label_start > 63 || b.len > 255) {
+			rc = -1;
+			break;
 		}
 		if (dot == NULL)
 			break;

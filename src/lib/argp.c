@@ -189,6 +189,8 @@ struct parser {
 	struct long_opt *long_opts;
 	size_t nlong;
 
+	void *arena;		/* one block backing the arrays above */
+
 	struct argp_state state;
 
 	/* getopt-like scan state. */
@@ -755,12 +757,22 @@ static error_t parser_parse_next(struct parser *p, int *arg_ebadkey)
 
 static void parser_free(struct parser *p)
 {
-	free(p->groups);
-	free(p->child_inputs);
-	free(p->short_opts);
-	free(p->short_chars);
-	free(p->long_opts);
+	free(p->arena);
 	memset(p, 0, sizeof(*p));
+}
+
+/* Round OFF up to the alignment of TYPE; 0 on overflow. */
+static int arena_place(size_t *off, size_t count, size_t size, size_t align,
+		       size_t *at)
+{
+	size_t start = (*off + align - 1) & ~(align - 1);
+	size_t bytes;
+
+	if (start < *off || __builtin_mul_overflow(count, size, &bytes)
+	    || __builtin_add_overflow(start, bytes, off))
+		return -1;
+	*at = start;
+	return 0;
 }
 
 static error_t parser_init(struct parser *p, const struct argp *argp,
@@ -771,36 +783,40 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 	void **child_slot;
 	struct group *g;
 	error_t err = 0;
+	size_t groups_at, child_at, short_at, long_at, chars_at, total;
 
 	memset(p, 0, sizeof(*p));
 
 	p->ngroups = argp ? count_tree(argp, &nslots) : 0;
 
-	if (p->ngroups) {
-		p->groups = calloc(p->ngroups, sizeof(*p->groups));
-		if (!p->groups)
-			return ENOMEM;
-	}
-	if (nslots) {
-		p->child_inputs = calloc(nslots, sizeof(void *));
-		if (!p->child_inputs) {
-			parser_free(p);
-			return ENOMEM;
-		}
-	}
-
 	maxopts = argp ? count_options(argp) : 0;
-	if (maxopts == SIZE_MAX) {
-		parser_free(p);
+	if (maxopts == SIZE_MAX)
 		return ENOMEM;
-	}
-	p->short_opts = calloc(maxopts + 1, sizeof(*p->short_opts));
-	p->long_opts = calloc(maxopts + 1, sizeof(*p->long_opts));
-	p->short_chars = calloc(maxopts + 1, 1);
-	if (!p->short_opts || !p->long_opts || !p->short_chars) {
-		parser_free(p);
+
+	/*
+	 * One allocation for all parser arrays.  musl's allocator makes
+	 * five separate malloc/free pairs a measurable share of an
+	 * argp_parse of a handful of options.
+	 */
+	total = 0;
+	if (arena_place(&total, p->ngroups, sizeof(*p->groups),
+			_Alignof(struct group), &groups_at)
+	    || arena_place(&total, nslots, sizeof(void *),
+			   _Alignof(void *), &child_at)
+	    || arena_place(&total, maxopts + 1, sizeof(*p->short_opts),
+			   _Alignof(struct short_opt), &short_at)
+	    || arena_place(&total, maxopts + 1, sizeof(*p->long_opts),
+			   _Alignof(struct long_opt), &long_at)
+	    || arena_place(&total, maxopts + 1, 1, 1, &chars_at))
 		return ENOMEM;
-	}
+	p->arena = calloc(1, total ? total : 1);
+	if (!p->arena)
+		return ENOMEM;
+	p->groups = (struct group *)((char *)p->arena + groups_at);
+	p->child_inputs = (void **)((char *)p->arena + child_at);
+	p->short_opts = (struct short_opt *)((char *)p->arena + short_at);
+	p->long_opts = (struct long_opt *)((char *)p->arena + long_at);
+	p->short_chars = (char *)p->arena + chars_at;
 
 	child_slot = p->child_inputs;
 	if (argp)

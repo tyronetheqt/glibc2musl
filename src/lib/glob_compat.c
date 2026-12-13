@@ -38,22 +38,25 @@
  *
  * Ownership
  * ---------
- * Results are stored as one malloc'd vector containing gl_offs NULL slots,
- * then gl_pathc individually malloc'd NUL-terminated strings, then a final
- * NULL.  glibc's globfree() frees exactly that shape.  musl's globfree() is
- * NOT compatible with it: musl stores each name inside a "struct match" and
- * subtracts the offset of the name member before free().  This file
- * therefore also interposes globfree() and frees its own storage.  Every
- * glob_t that reaches the caller's globfree() comes from this file (the
- * glob64()/globfree64() wrappers in largefile.c call glob()/globfree()), so
- * the interposed globfree() is the matching one.  Calls to musl's
- * globfree() for the private musl glob_t go through RTLD_NEXT.
+ * Results are stored as one malloc'd block: the gl_offs reserved slots kept
+ * from the caller's previous vector, then gl_pathc NUL-terminated strings,
+ * then a final NULL.  gl_pathv points at the block and the strings live
+ * inside it.  musl's globfree() is NOT compatible with it: musl stores each
+ * name inside a "struct match" and subtracts the offset of the name member
+ * before free().  This file therefore also interposes globfree() and frees
+ * the block.  Every glob_t that reaches the caller's globfree() comes from
+ * this file (the glob64()/globfree64() wrappers in largefile.c call
+ * glob()/globfree()), so the interposed globfree() is the matching one.
+ * Calls to musl's globfree() for the private musl glob_t go through
+ * RTLD_NEXT.  One block instead of one allocation per name matters on
+ * musl's allocator, where a large match set spends most of its time in
+ * malloc/free.
  *
- * With GLOB_APPEND the previous vector is copied into the new one and the
- * old vector is freed (not its strings); the caller must reuse the same
- * GLOB_DOOFFS setting and gl_offs, as glibc requires.  On an error nothing
- * new is added: a non-append call leaves an empty, globfree-safe object and
- * an append call leaves the previous results untouched.
+ * With GLOB_APPEND the previous strings are copied into the new block and
+ * the old block is freed; the caller must reuse the same GLOB_DOOFFS
+ * setting and gl_offs, as glibc requires.  On an error nothing new is
+ * added: a non-append call leaves an empty, globfree-safe object and an
+ * append call leaves the previous results untouched.
  *
  * Known differences from glibc, all deliberate:
  *   - GLOB_ONLYDIR filters every result by stat()/S_ISDIR.  glibc only
@@ -514,16 +517,60 @@ static int g2m_glibc_mag(const char *pattern, int flags, int found)
 }
 
 /*
- * Run one pattern through musl's glob and move its matches into MATCHES.
- * Returns 0, GLOB_NOMATCH, or a glob error.  The private musl glob_t is
- * always released with musl's own globfree.
+ * Forwarded musl glob results.  Keeping musl's own glob_t objects alive
+ * until the caller's vector is built means each matched name is copied
+ * exactly once, into the final block.  The previous code strdup'd every
+ * name and freed it again, which on musl's allocator cost more than the
+ * directory scan for large matches.
  */
-static int g2m_forward(const char *pattern, int flags,
-		       int (*errfunc)(const char *, int),
-		       struct g2m_strvec *matches)
+struct g2m_glob_ent {
+	glob_t g;
+	const char *magpat;	/* pattern this entry was matched for */
+	size_t nfound;		/* entries kept after the GLOB_ONLYDIR filter */
+};
+
+struct g2m_globset {
+	struct g2m_glob_ent *v;
+	size_t n;
+	size_t cap;
+};
+
+static void g2m_globset_free(struct g2m_globset *set)
+{
+	size_t i;
+
+	for (i = 0; i < set->n; i++)
+		g2m_musl_globfree(&set->v[i].g);
+	free(set->v);
+	memset(set, 0, sizeof(*set));
+}
+
+/* Count entries of E that pass the GLOB_ONLYDIR filter. */
+static size_t g2m_count_entry(struct g2m_glob_ent *e, int flags)
+{
+	size_t j, found = 0;
+
+	for (j = 0; j < e->g.gl_pathc; j++) {
+		const char *name = e->g.gl_pathv[e->g.gl_offs + j];
+
+		if ((flags & G2M_GLOB_ONLYDIR) && !g2m_is_dir(name))
+			continue;
+		found++;
+	}
+	e->nfound = found;
+	return found;
+}
+
+/*
+ * Run one pattern through musl's glob and keep its result in SET.
+ * Returns 0, GLOB_NOMATCH, or a glob error.  Every musl glob_t is
+ * released with musl's own globfree.
+ */
+static int g2m_forward(struct g2m_globset *set, const char *pattern,
+		       const char *magpat, int flags,
+		       int (*errfunc)(const char *, int))
 {
 	glob_t g;
-	size_t i;
 	int rc;
 
 	memset(&g, 0, sizeof(g));
@@ -535,26 +582,26 @@ static int g2m_forward(const char *pattern, int flags,
 		g2m_musl_globfree(&g);
 		return rc;
 	}
+	if (set->n == set->cap) {
+		size_t cap = set->cap ? set->cap * 2 : 8;
+		struct g2m_glob_ent *nv;
 
-	for (i = 0; i < g.gl_pathc; i++) {
-		char *name = strdup(g.gl_pathv[g.gl_offs + i]);
-
-		if (!name) {
+		if (cap < set->cap || cap > SIZE_MAX / sizeof(*nv)) {
 			g2m_musl_globfree(&g);
 			return GLOB_NOSPACE;
 		}
-		/* Strict directory filter; see the header comment. */
-		if ((flags & G2M_GLOB_ONLYDIR) && !g2m_is_dir(name)) {
-			free(name);
-			continue;
-		}
-		if (g2m_vec_push(matches, name)) {
-			free(name);
+		nv = realloc(set->v, cap * sizeof(*nv));
+		if (!nv) {
 			g2m_musl_globfree(&g);
 			return GLOB_NOSPACE;
 		}
+		set->v = nv;
+		set->cap = cap;
 	}
-	g2m_musl_globfree(&g);
+	set->v[set->n].g = g;
+	set->v[set->n].magpat = magpat;
+	set->v[set->n].nfound = 0;
+	set->n++;
 	return 0;
 }
 
@@ -567,10 +614,11 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 {
 	struct g2m_glob_t *pg = (struct g2m_glob_t *)pglob;
 	struct g2m_strvec patterns = { NULL, 0, 0 };
-	struct g2m_strvec matches = { NULL, 0, 0 };
+	struct g2m_globset set = { NULL, 0, 0 };
 	char **old_pathv = NULL;
-	size_t old_pathc = 0, offs, i, total;
+	size_t old_pathc = 0, offs, i, j, total, nmatch = 0, bytes = 0;
 	size_t pattern_bytes = 0;
+	const char *fallback = NULL;
 	int had_brace = 0, magic = 0, rc;
 
 	if (pattern == NULL || pglob == NULL
@@ -618,37 +666,40 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 	}
 
 	for (i = 0; i < patterns.n; i++) {
-		size_t before = matches.n;
-
-		rc = g2m_forward(patterns.v[i], flags, errfunc, &matches);
+		rc = g2m_forward(&set, patterns.v[i], patterns.v[i],
+				 flags, errfunc);
 		if (rc == GLOB_NOMATCH)
 			continue;
 		if (rc)
 			goto fail;
-		/* Each successful brace alternative overwrites gl_flags,
-		   as in glibc's recursive calls. */
-		magic = g2m_glibc_mag(patterns.v[i], flags,
-				      matches.n > before);
+		nmatch += g2m_count_entry(&set.v[set.n - 1], flags);
 	}
 
 	/*
 	 * glibc retries the unexpanded pattern when a brace expression
 	 * produced nothing, so a file literally named "{a,b}" can match.
 	 */
-	if (had_brace && matches.n == 0) {
-		size_t before = matches.n;
-
-		rc = g2m_forward(pattern, flags, errfunc, &matches);
+	if (had_brace && nmatch == 0) {
+		rc = g2m_forward(&set, pattern, pattern, flags, errfunc);
 		if (rc && rc != GLOB_NOMATCH)
 			goto fail;
 		if (rc == 0)
-			magic = g2m_glibc_mag(pattern, flags,
-					      matches.n > before);
+			nmatch += g2m_count_entry(&set.v[set.n - 1], flags);
 	}
 
-	if (matches.n == 0) {
+	/* Each successful pattern overwrites gl_flags, as glibc's
+	 * recursive calls do. */
+	for (i = 0; i < set.n; ) {
+		const char *mp = set.v[i].magpat;
+		size_t found = 0;
+
+		while (i < set.n && set.v[i].magpat == mp)
+			found += set.v[i++].nfound;
+		magic = g2m_glibc_mag(mp, flags, found > 0);
+	}
+
+	if (nmatch == 0) {
 		int want_pattern = 0;
-		char *name;
 
 		if (flags & GLOB_NOCHECK)
 			want_pattern = 1;
@@ -661,46 +712,103 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 			rc = GLOB_NOMATCH;
 			goto fail;
 		}
-		name = strdup(pattern);
-		if (!name) {
-			rc = GLOB_NOSPACE;
-			goto fail;
-		}
-		if (g2m_vec_push(&matches, name)) {
-			free(name);
-			rc = GLOB_NOSPACE;
-			goto fail;
-		}
+		fallback = pattern;
+		nmatch = 1;
 		/* The NOCHECK fallback assigns gl_flags itself. */
 		magic = g2m_glibc_mag(pattern, flags, 0);
 	}
 
 	if (offs > SIZE_MAX - old_pathc
-	    || offs + old_pathc > SIZE_MAX - matches.n
-	    || offs + old_pathc + matches.n
+	    || offs + old_pathc > SIZE_MAX - nmatch
+	    || offs + old_pathc + nmatch
 	       > SIZE_MAX / sizeof(char *) - 1) {
 		rc = GLOB_NOSPACE;
 		goto fail;
 	}
-	total = offs + old_pathc + matches.n;
+	total = offs + old_pathc + nmatch;
 	{
-		char **newv = malloc((total + 1) * sizeof(*newv));
+		size_t si, k = offs;
+		char **newv;
+		char *str;
 
+		/* Pessimistic byte count: filtered names only waste tail
+		 * space, which keeps the GLOB_ONLYDIR stat out of this
+		 * pass. */
+		for (si = 0; si < set.n; si++)
+			for (j = 0; j < set.v[si].g.gl_pathc; j++) {
+				size_t l = strlen(set.v[si].g.gl_pathv
+						 [set.v[si].g.gl_offs + j]) + 1;
+
+				if (l > SIZE_MAX - bytes) {
+					rc = GLOB_NOSPACE;
+					goto fail;
+				}
+				bytes += l;
+			}
+		if (fallback) {
+			size_t l = strlen(fallback) + 1;
+
+			if (l > SIZE_MAX - bytes) {
+				rc = GLOB_NOSPACE;
+				goto fail;
+			}
+			bytes += l;
+		}
+		for (i = 0; i < old_pathc; i++) {
+			size_t l = strlen(old_pathv[offs + i]) + 1;
+
+			if (l > SIZE_MAX - bytes) {
+				rc = GLOB_NOSPACE;
+				goto fail;
+			}
+			bytes += l;
+		}
+		if (bytes > SIZE_MAX - (total + 1) * sizeof(char *)) {
+			rc = GLOB_NOSPACE;
+			goto fail;
+		}
+		newv = malloc((total + 1) * sizeof(*newv) + bytes);
 		if (!newv) {
 			rc = GLOB_NOSPACE;
 			goto fail;
 		}
-		if (old_pathv)
-			memcpy(newv, old_pathv,
-			       (offs + old_pathc) * sizeof(*newv));
-		else
-			for (i = 0; i < offs; i++)
-				newv[i] = NULL;
-		memcpy(newv + offs + old_pathc, matches.v,
-		       matches.n * sizeof(*newv));
+		str = (char *)(newv + total + 1);
+		/* Reserved slots belong to the caller: keep its pointers. */
+		for (i = 0; i < offs; i++)
+			newv[i] = old_pathv ? old_pathv[i] : NULL;
+		for (i = 0; i < old_pathc; i++) {
+			size_t l = strlen(old_pathv[offs + i]) + 1;
+
+			memcpy(str, old_pathv[offs + i], l);
+			newv[k++] = str;
+			str += l;
+		}
+		for (si = 0; si < set.n; si++)
+			for (j = 0; j < set.v[si].g.gl_pathc; j++) {
+				const char *name =
+					set.v[si].g.gl_pathv
+						[set.v[si].g.gl_offs + j];
+				size_t l;
+
+				/* Strict directory filter; see the header
+				 * comment. */
+				if ((flags & G2M_GLOB_ONLYDIR)
+				    && !g2m_is_dir(name))
+					continue;
+				l = strlen(name) + 1;
+				memcpy(str, name, l);
+				newv[k++] = str;
+				str += l;
+			}
+		if (fallback) {
+			size_t l = strlen(fallback) + 1;
+
+			memcpy(str, fallback, l);
+			newv[k++] = str;
+			str += l;
+		}
 		newv[total] = NULL;
 
-		/* Strings moved into NEWV; only the old vector goes. */
 		free(old_pathv);
 		pg->gl_pathv = newv;
 		pg->gl_pathc = total - offs;
@@ -708,34 +816,29 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 		pg->gl_flags = flags | (magic ? G2M_GLOB_MAGCHAR : 0);
 	}
 
-	free(matches.v);
+	g2m_globset_free(&set);
 	g2m_vec_free(&patterns);
 	return 0;
 
 fail:
-	g2m_vec_free(&matches);
+	g2m_globset_free(&set);
 	g2m_vec_free(&patterns);
 	return rc;
 }
 
 /*
- * Free the vector this file returns: gl_offs reserved slots, gl_pathc
- * individually malloc'd names, and the vector itself.  musl's globfree
- * cannot be used because its names are interior pointers into private
- * match objects (see the header comment).
+ * Free the block this file returns.  Our names are not separately
+ * allocated: glob() packs the pointer vector and every matched string into
+ * one allocation.  musl's globfree cannot be used because its names are
+ * interior pointers into private match objects (see the header comment).
  */
 G2M_EXPORT void globfree(glob_t *pglob)
 {
 	struct g2m_glob_t *pg = (struct g2m_glob_t *)pglob;
-	size_t i;
 
 	if (pg == NULL)
 		return;
-	if (pg->gl_pathv != NULL) {
-		for (i = 0; i < pg->gl_pathc; i++)
-			free(pg->gl_pathv[pg->gl_offs + i]);
-		free(pg->gl_pathv);
-	}
+	free(pg->gl_pathv);
 	pg->gl_pathc = 0;
 	pg->gl_pathv = NULL;
 }

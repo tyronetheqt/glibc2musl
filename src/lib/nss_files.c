@@ -1861,7 +1861,7 @@ static char g2m_tty_line[100];
 static char *
 g2m_tty_skip(char *p)
 {
-	char *t;
+	char *t, *start = p;
 	int c, q;
 
 	for (q = 0, t = p; (c = *p) != '\0'; p++) {
@@ -1887,9 +1887,25 @@ g2m_tty_skip(char *p)
 			break;
 		}
 	}
-	if (t != p)
-		*--t = '\0';
+	if (t != p) {
+		/* t is the write cursor: it can still be the start of the
+		 * token when the field was nothing but quotes, and stepping
+		 * back would write before the caller's buffer. */
+		if (t > start)
+			--t;
+		*t = '\0';
+	}
 	return p;
+}
+
+/*
+ * Test hook (tests/nss_files.c): /etc/ttys cannot be redirected, so the
+ * field splitter is reached directly with a caller-owned buffer.
+ */
+G2M_EXPORT char *
+g2m_test_tty_skip(char *line)
+{
+	return g2m_tty_skip(line);
 }
 
 static char *

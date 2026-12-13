@@ -171,11 +171,21 @@ struct g2m_find_entry {
 	struct g2m_link_map map;
 	uintptr_t start;
 	uintptr_t end;
+	struct g2m_find_entry *all_next;
 	char name[];
 };
 
 static _Thread_local struct g2m_find_entry
 	*g2m_find_cache[G2M_FIND_CACHE_SLOTS];
+/*
+ * Every entry ever published, newest first: entries are immutable and a
+ * caller may keep the link map it got back, so they are never freed.  The
+ * small array above is only the hot set; without the full list an address
+ * whose entry was evicted would be allocated again on its next call,
+ * leaking one entry per call once the working set exceeds the hot set.
+ */
+static _Thread_local struct g2m_find_entry *g2m_find_all;
+static _Thread_local unsigned long g2m_find_allocations;
 static _Thread_local unsigned g2m_find_cache_mru;
 static _Thread_local unsigned g2m_find_cache_next;
 
@@ -211,6 +221,16 @@ G2M_EXPORT int _dl_find_object(void *address, void *result)
 		g2m_find_cache_mru = i;
 		goto hit;
 	}
+	for (e = g2m_find_all; e; e = e->all_next) {
+		if (ctx.address < e->start || ctx.address >= e->end)
+			continue;
+		/* Promote it back into the hot set. */
+		i = g2m_find_cache_next;
+		g2m_find_cache[i] = e;
+		g2m_find_cache_mru = i;
+		g2m_find_cache_next = (i + 1) % G2M_FIND_CACHE_SLOTS;
+		goto hit;
+	}
 	dl_iterate_phdr(g2m_find_object, &ctx);
 	if (!ctx.found)
 		return -1;
@@ -228,6 +248,9 @@ G2M_EXPORT int _dl_find_object(void *address, void *result)
 		n->result.dlfo_link_map = (struct link_map *)&n->map;
 		n->start = ctx.hit_start;
 		n->end = ctx.hit_end;
+		n->all_next = g2m_find_all;
+		g2m_find_all = n;
+		g2m_find_allocations++;
 		i = g2m_find_cache_next;
 		g2m_find_cache[i] = n;
 		g2m_find_cache_mru = i;
@@ -836,6 +859,9 @@ static const ElfW(Sym) *g2m_sym_lookup(const struct g2m_dyn *d,
 		const uint32_t *buckets = d->hash + 2;
 		const uint32_t *chain = buckets + nbucket;
 
+		/* A malformed hash table must not divide by zero. */
+		if (nbucket == 0)
+			return NULL;
 		h = g2m_sysv_hash(name);
 		for (i = buckets[h % nbucket]; i && i < nchain;
 		     i = chain[i]) {
@@ -1048,4 +1074,15 @@ G2M_EXPORT void *dlsym(void *handle, const char *name)
 	if (r)
 		dlerror();
 	return r;
+}
+
+/*
+ * Test hook (tests/dl.c): entries ever allocated by this thread's
+ * _dl_find_object cache.  Entries are never freed (callers may keep the
+ * returned link map), so the count must stay bounded by the number of
+ * distinct PT_LOAD ranges looked up, not by the number of calls.
+ */
+G2M_EXPORT unsigned long g2m_test_find_cache_allocations(void)
+{
+	return g2m_find_allocations;
 }

@@ -76,6 +76,8 @@ mkdir -p "$staged/src" "$staged/include" "$staged/tests" \
 	"$staged/build/ok"
 : >"$staged/build/default-runtime/libc.so.6"
 : >"$staged/build/runtime-libs/libc.so.6"
+mkdir -p "$staged/build/i386-runtime/usr/lib/i386-linux-gnu"
+: >"$staged/build/i386-runtime/usr/lib/i386-linux-gnu/libc.so.6"
 ln -s "$staged" "$tmp/root-alias"
 ln -s "$staged/build/default-runtime" "$tmp/runtime-alias"
 
@@ -99,6 +101,7 @@ expect_validator_reject "$staged" "$staged/tests"
 expect_validator_reject "$staged" "$staged/build/../src"
 expect_validator_reject "$staged" "$staged/build/default-runtime"
 expect_validator_reject "$staged" "$tmp/runtime-alias"
+expect_validator_reject "$staged" "$staged/build/i386-runtime"
 expect_validator_reject "$staged" "$tmp" # ancestor of the staged source tree
 expect_validator_reject "$staged" /
 expect_validator_accept "$staged" "$staged/build"

@@ -7,6 +7,7 @@
  */
 #include "g2m.h"
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 G2M_EXPORT size_t __argz_count(const char *argz, size_t len)
@@ -42,10 +43,11 @@ G2M_EXPORT char *__argz_next(const char *argz, size_t argz_len,
 		}
 		/* The argz ABI takes const input but returns char *: the
 		 * vector is caller-owned and writable.  */
-		return entry >= argz + argz_len ? NULL : (char *)entry;
+		return entry >= argz + argz_len ? NULL
+						: (char *)(uintptr_t)entry;
 	}
 	/* Same ABI concession for the first entry.  */
-	return argz_len > 0 ? (char *)argz : NULL;
+	return argz_len > 0 ? (char *)(uintptr_t)argz : NULL;
 }
 
 G2M_EXPORT void __argz_stringify(char *argz, size_t len, int sep)

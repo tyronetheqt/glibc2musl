@@ -51,7 +51,11 @@ if [ -e "$build" ] && [ ! -d "$build" ]; then
 fi
 
 # A glibc runtime (or a symlink to one) must never become a build directory.
-for dir in "$build" "$build/usr/lib/x86_64-linux-gnu" "$build/lib/x86_64-linux-gnu"; do
+# Both supported targets are checked: a runtime root carries the multiarch
+# library directory of its architecture.
+for dir in "$build" \
+	"$build/usr/lib/x86_64-linux-gnu" "$build/lib/x86_64-linux-gnu" \
+	"$build/usr/lib/i386-linux-gnu" "$build/lib/i386-linux-gnu"; do
 	if [ -f "$dir/libc.so.6" ]; then
 		reject "it looks like an existing glibc runtime"
 	fi

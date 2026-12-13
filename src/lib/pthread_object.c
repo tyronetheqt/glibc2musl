@@ -511,7 +511,12 @@ struct g2m_class_cache {
 
 static struct g2m_class_cache g2m_class_cache[G2M_CLASS_CACHE];
 
-static int g2m_caller_is_glibc_cached(uintptr_t address)
+/*
+ * Slow path kept out of line so the repeated lookup below compiles to a
+ * few loads without a stack canary.  It re-checks the slot, classifies on
+ * a miss, and opportunistically fills the slot.
+ */
+static __attribute__((noinline)) int g2m_classify_caller(uintptr_t address)
 {
 	struct g2m_class_cache *slot =
 		&g2m_class_cache[(address >> 4) & (G2M_CLASS_CACHE - 1)];
@@ -553,6 +558,26 @@ static int g2m_caller_is_glibc_cached(uintptr_t address)
 					 __ATOMIC_RELEASE);
 		}
 	}
+	return glibc;
+}
+
+static inline int g2m_caller_is_glibc_cached(uintptr_t address)
+{
+	struct g2m_class_cache *slot =
+		&g2m_class_cache[(address >> 4) & (G2M_CLASS_CACHE - 1)];
+	unsigned v1;
+	uintptr_t cached_address;
+	int glibc;
+
+	v1 = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
+	if (v1 & 1)
+		return g2m_classify_caller(address);
+	cached_address = __atomic_load_n(&slot->address, __ATOMIC_RELAXED);
+	glibc = __atomic_load_n(&slot->glibc, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	if (v1 != __atomic_load_n(&slot->version, __ATOMIC_RELAXED)
+	    || cached_address != address)
+		return g2m_classify_caller(address);
 	return glibc;
 }
 

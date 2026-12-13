@@ -18,6 +18,7 @@
 #include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
@@ -52,6 +53,9 @@ extern enum nss_status _nss_files_gethostbyaddr_r(const void *, socklen_t,
 						  char *, size_t, int *, int *);
 extern enum nss_status _nss_files_sethostent(int);
 extern enum nss_status _nss_files_endhostent(void);
+extern enum nss_status _nss_files_initgroups_dyn(const char *, gid_t,
+						 long int *, long int *,
+						 gid_t **, long int, int *);
 
 static int failures;
 
@@ -308,6 +312,48 @@ test_hosts4(void)
 	check_int("gethostbyname4 short buffer untouched", bad, 0);
 }
 
+static void
+test_initgroups(void)
+{
+	gid_t storage[16];
+	gid_t *groups = &storage[4];
+	long int start = -1, size = 8;
+	int err = 0, i, bad = 0;
+	enum nss_status st;
+	gid_t canary = (gid_t)0x5a5a5a5a;
+
+	/* A negative index would be used to write before the caller's
+	 * array; it must be rejected before any group is appended. */
+	for (i = 0; i < 4; i++)
+		storage[i] = canary;
+	st = _nss_files_initgroups_dyn("root", 0, &start, &size, &groups,
+				      0, &err);
+	check_status("initgroups negative start", st, NSS_STATUS_UNAVAIL);
+	check_int("initgroups negative start errno", err, EINVAL);
+	check_int("initgroups negative start size", size, 8);
+	for (i = 0; i < 4; i++)
+		if (storage[i] != canary)
+			bad = 1;
+	check_int("initgroups negative start canary", bad, 0);
+
+	/* A zero-sized array must grow instead of overflowing. */
+	if (root_user_present) {
+		gid_t *gp = malloc(1);
+		long int s = 0, sz = 0;
+
+		check_nonnull("initgroups grow buffer", gp);
+		if (gp != NULL) {
+			err = 0;
+			st = _nss_files_initgroups_dyn("root", (gid_t)-1,
+						      &s, &sz, &gp, 0, &err);
+			check_status("initgroups grow", st, NSS_STATUS_SUCCESS);
+			check_int("initgroups grow count", s > 0, 1);
+			check_int("initgroups grow size", sz >= s, 1);
+			free(gp);
+		}
+	}
+}
+
 int
 main(void)
 {
@@ -315,6 +361,7 @@ main(void)
 	test_group();
 	test_hosts();
 	test_hosts4();
+	test_initgroups();
 
 	if (failures != 0) {
 		printf("nss_backend: %d failure(s)\n", failures);

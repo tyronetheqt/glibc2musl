@@ -1041,6 +1041,54 @@ static int g2m_validate_attr(const posix_spawnattr_t *attr)
 }
 
 /*
+ * Scheduling attribute accessors.  musl returns ENOSYS from all four, while
+ * glibc stores them in the attribute and posix_spawn applies them when the
+ * matching POSIX_SPAWN_SETSCHED* flag is set.  The glibc and musl attribute
+ * layouts coincide (__sp.sched_priority/__policy here are musl's
+ * __prio/__pol at the same offsets), so the stored values are seen by both
+ * spawn paths.
+ */
+G2M_EXPORT int posix_spawnattr_getschedparam(const posix_spawnattr_t *attr,
+					    struct sched_param *schedparam)
+{
+	int prio = attr->__prio;
+
+	/* The caller's object is glibc's struct sched_param (one int, 4-byte
+	 * aligned).  musl's type also carries a time_t, so it requires
+	 * 8-byte alignment; copying the single ABI field avoids both the
+	 * misaligned access and the type mismatch. */
+	memcpy(schedparam, &prio, sizeof prio);
+	return 0;
+}
+
+G2M_EXPORT int posix_spawnattr_setschedparam(posix_spawnattr_t *attr,
+					    const struct sched_param *schedparam)
+{
+	int prio;
+
+	memcpy(&prio, schedparam, sizeof prio);
+	attr->__prio = prio;
+	return 0;
+}
+
+G2M_EXPORT int posix_spawnattr_getschedpolicy(const posix_spawnattr_t *attr,
+					     int *schedpolicy)
+{
+	*schedpolicy = attr->__pol;
+	return 0;
+}
+
+G2M_EXPORT int posix_spawnattr_setschedpolicy(posix_spawnattr_t *attr,
+					     int schedpolicy)
+{
+	if (schedpolicy != SCHED_OTHER && schedpolicy != SCHED_FIFO &&
+	    schedpolicy != SCHED_RR)
+		return EINVAL;
+	attr->__pol = schedpolicy;
+	return 0;
+}
+
+/*
  * pidfd_spawn[p] must obtain the pidfd from the child's creation, not by
  * opening the child's pid afterwards: by then the child may have exited
  * and the pid may already belong to an unrelated process.  CLONE_PIDFD is

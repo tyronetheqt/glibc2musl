@@ -723,7 +723,7 @@ G2M_EXPORT enum nss_status _nss_files_endnetgrent(struct __netgrent *);
 static const char *
 g2m_netgroup_path(void)
 {
-	const char *path = getenv("G2M_NETGROUP_FILE");
+	const char *path = secure_getenv("G2M_NETGROUP_FILE");
 
 	return path != NULL && path[0] != '\0' ? path : G2M_NETGROUP_PATH;
 }
@@ -808,8 +808,17 @@ _nss_files_setnetgrent(const char *group, struct __netgrent *result)
 
 			while (curlen > 1 && line[curlen - 1] == '\n'
 			       && line[curlen - 2] == '\\') {
-				if (found)
-					result->cursor -= 2;
+				if (found) {
+					size_t used =
+						(size_t)(result->cursor
+							 - result->data);
+
+					/* Drop at most what was appended:
+					   needed can be 1 when the group
+					   name itself ends in a
+					   backslash. */
+					result->cursor -= used < 2 ? used : 2;
+				}
 				curlen = getline(&line, &line_len, fp);
 				if (curlen <= 0) {
 					if (curlen < 0 && ferror(fp))
@@ -978,7 +987,7 @@ extern int _nss_files_parse_etherent(char *, struct etherent *, char *,
 static const char *
 g2m_ethers_path(void)
 {
-	const char *path = getenv("G2M_ETHERS_FILE");
+	const char *path = secure_getenv("G2M_ETHERS_FILE");
 
 	return path != NULL && path[0] != '\0' ? path : G2M_ETHERS_PATH;
 }

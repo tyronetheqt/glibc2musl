@@ -372,10 +372,22 @@ static u_int g2m_rec_fix_buf_size(u_int s)
 {
 	if (s < 100)
 		s = 4000;
-	/* Keep RNDUP below from wrapping around for huge caller sizes.  */
-	if (s > UINT_MAX - (BYTES_PER_XDR_UNIT - 1))
-		s = UINT_MAX - (BYTES_PER_XDR_UNIT - 1);
+	/*
+	 * Keep RNDUP below from wrapping around for huge caller sizes, and
+	 * cap at INT_MAX - 3: the sizes are stored in u_int, but every
+	 * length handed to the caller's read/write callback is an int, and
+	 * sendsize + recvsize + BYTES_PER_XDR_UNIT must not wrap size_t on
+	 * 32-bit targets.
+	 */
+	if (s > INT_MAX - (BYTES_PER_XDR_UNIT - 1))
+		s = INT_MAX - (BYTES_PER_XDR_UNIT - 1);
 	return RNDUP(s);
+}
+
+/* Test hook (tests/xdr_ext.c): the record-stream buffer size clamp. */
+G2M_EXPORT u_int g2m_test_rec_fix_buf_size(u_int s)
+{
+	return g2m_rec_fix_buf_size(s);
 }
 
 static bool_t g2m_rec_skip_input_bytes(RECSTREAM *rstrm, long cnt)

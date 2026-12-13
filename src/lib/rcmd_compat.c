@@ -463,6 +463,7 @@ static char g2m_netrc_token[100];
 static int g2m_netrc_next(void)
 {
 	char *cp;
+	size_t left;
 	int c, i;
 
 	if (feof(g2m_netrc_file) || ferror(g2m_netrc_file))
@@ -473,23 +474,36 @@ static int g2m_netrc_next(void)
 	if (c == EOF)
 		return G2M_NETRC_EOF;
 	cp = g2m_netrc_token;
+	/* glibc has the same fixed 100-byte buffer but no bound; a longer
+	 * token must not overflow it.  Consume the whole token and keep its
+	 * first bytes, so the stream position stays unchanged. */
+	left = sizeof g2m_netrc_token - 1;
 	if (c == '"') {
 		while ((c = getc(g2m_netrc_file)) != EOF && c != '"') {
 			if (c == '\\')
 				c = getc(g2m_netrc_file);
 			if (c == EOF)
 				break;
-			*cp++ = (char)c;
+			if (left > 0) {
+				*cp++ = (char)c;
+				left--;
+			}
 		}
 	} else {
-		*cp++ = (char)c;
+		if (left > 0) {
+			*cp++ = (char)c;
+			left--;
+		}
 		while ((c = getc(g2m_netrc_file)) != EOF &&
 		       c != '\n' && c != '\t' && c != ' ' && c != ',') {
 			if (c == '\\')
 				c = getc(g2m_netrc_file);
 			if (c == EOF)
 				break;
-			*cp++ = (char)c;
+			if (left > 0) {
+				*cp++ = (char)c;
+				left--;
+			}
 		}
 	}
 	*cp = '\0';

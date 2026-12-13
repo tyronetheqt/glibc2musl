@@ -2022,7 +2022,7 @@ G2M_EXPORT CLIENT *clntunix_create(struct sockaddr_un *raddr,
 
 static unsigned short g2m_rpcbind_port(void)
 {
-	const char *s = getenv("G2M_RPCBIND_PORT");
+	const char *s = secure_getenv("G2M_RPCBIND_PORT");
 
 	if (s != NULL && *s != '\0') {
 		char *end;
@@ -3889,7 +3889,7 @@ G2M_EXPORT bool_t xdr_void(void)
 static int g2m_rpc_lookup(int number, struct rpcent *result, char *buffer,
 			 size_t buflen, struct rpcent **out)
 {
-	const char *path = getenv("G2M_RPC_FILE");
+	const char *path = secure_getenv("G2M_RPC_FILE");
 	char line[G2M_RPC_LINE_MAX];
 	FILE *fp;
 

@@ -595,8 +595,18 @@ G2M_EXPORT int getdate_r(const char *string, struct tm *resbufp)
 		break;
 	}
 
-	if (ret == 7 && ferror(fp))
-		ret = errno == ENOMEM ? 6 : 5;
+	/*
+	 * getline() reports allocation failure through errno only: it does
+	 * not set the stream error indicator, so ferror() alone would map
+	 * ENOMEM to "no match" (7).  feof() separates a real end of file
+	 * from such an error.
+	 */
+	if (ret == 7 && len < 0) {
+		if (ferror(fp))
+			ret = errno == ENOMEM ? 6 : 5;
+		else if (!feof(fp) && errno == ENOMEM)
+			ret = 6;
+	}
 	free(line);
 	fclose(fp);
 	return ret;
@@ -898,7 +908,7 @@ G2M_EXPORT wchar_t *wcschrnul(const wchar_t *s, wchar_t wc)
 	while (*s && *s != wc)
 		s++;
 	/* glibc's ABI returns wchar_t * for a const input string.  */
-	return (wchar_t *)s;
+	return (wchar_t *)(uintptr_t)s;
 }
 
 G2M_EXPORT size_t wcslcpy(wchar_t *dest, const wchar_t *src, size_t size)
@@ -1052,7 +1062,7 @@ G2M_EXPORT size_t c8rtomb(char *s, unsigned char c8, mbstate_t *ps)
 	static mbstate_t internal;
 	unsigned char *p;
 	unsigned char seq[4];
-	unsigned int count, need, i;
+	unsigned int count, i;
 	wchar_t wc;
 	mbstate_t tmp;
 	size_t r;
@@ -1075,13 +1085,7 @@ G2M_EXPORT size_t c8rtomb(char *s, unsigned char c8, mbstate_t *ps)
 			*s = (char)c8;
 		return 1;
 	}
-	if (c8 >= 0xC2 && c8 <= 0xDF)
-		need = 2;
-	else if (c8 >= 0xE0 && c8 <= 0xEF)
-		need = 3;
-	else if (c8 >= 0xF0 && c8 <= 0xF4)
-		need = 4;
-	else if (c8 >= 0x80 && c8 <= 0xBF) {
+	if (c8 >= 0x80 && c8 <= 0xBF) {
 		if (p[0] != G2M_PEND_M0 || p[1] != '8' || p[2] != G2M_C8_M2) {
 			errno = EILSEQ;
 			return (size_t)-1;
@@ -1117,7 +1121,8 @@ G2M_EXPORT size_t c8rtomb(char *s, unsigned char c8, mbstate_t *ps)
 		memset(&tmp, 0, sizeof tmp);
 		r = wcrtomb(s, wc, &tmp);
 		return r;
-	} else {
+	}
+	if (c8 < 0xC2 || c8 > 0xF4) {
 		errno = EILSEQ;
 		return (size_t)-1;
 	}
@@ -1133,7 +1138,6 @@ G2M_EXPORT size_t c8rtomb(char *s, unsigned char c8, mbstate_t *ps)
 	p[2] = G2M_C8_M2;
 	p[3] = 1;
 	p[4] = c8;
-	(void)need;
 	return 0;
 }
 

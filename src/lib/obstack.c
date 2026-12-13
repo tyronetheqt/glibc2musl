@@ -421,6 +421,24 @@ G2M_EXPORT int obstack_vprintf (struct obstack *h, const char *format,
 {
 	va_list ap2;
 	int n;
+	size_t room = (size_t)(h->chunk_limit - h->next_free);
+
+	/*
+	 * Common case: the formatted result fits in the current chunk, so
+	 * format once directly into the obstack instead of measuring with
+	 * vsnprintf(NULL, 0, ...) and formatting a second time.  A failed
+	 * attempt only leaves truncated bytes past next_free, which the
+	 * retry overwrites.
+	 */
+	if (room > 0) {
+		va_copy (ap2, ap);
+		n = vsnprintf (h->next_free, room, format, ap2);
+		va_end (ap2);
+		if (n >= 0 && (size_t) n < room) {
+			h->next_free += n;
+			return n;
+		}
+	}
 
 	va_copy (ap2, ap);
 	n = vsnprintf (NULL, 0, format, ap2);

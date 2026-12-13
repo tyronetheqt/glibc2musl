@@ -68,6 +68,70 @@ static int object_count(void)
 	return n;
 }
 
+/* One address inside every PT_LOAD segment of every loaded object. */
+struct seg_list {
+	uintptr_t addr[256];
+	size_t n;
+};
+
+static int seg_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+	struct seg_list *s = data;
+
+	(void)size;
+	for (int i = 0; i < info->dlpi_phnum && s->n < 256; i++) {
+		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+		if (ph->p_type != PT_LOAD || !ph->p_memsz)
+			continue;
+		s->addr[s->n++] = info->dlpi_addr + ph->p_vaddr;
+	}
+	return 0;
+}
+
+extern unsigned long g2m_test_find_cache_allocations(void);
+
+/*
+ * _dl_find_object keeps every answer it ever published: callers may hold
+ * the returned link map, so entries cannot be freed.  Without the full
+ * list, an address evicted from the small hot set was allocated again on
+ * its next call, leaking one entry per call.  Exercise more distinct
+ * segments than hot-set slots and check the allocation count stops
+ * growing.
+ */
+static void test_find_object_cache(void)
+{
+	unsigned long (*allocations)(void) = (unsigned long (*)(void))
+		dlsym(RTLD_DEFAULT, "g2m_test_find_cache_allocations");
+	struct seg_list s;
+	struct dl_find_object r;
+	unsigned long before, after;
+	int round, i, misses = 0;
+
+	if (allocations == NULL) {
+		puts("NOTE: g2m_test_find_cache_allocations not exported");
+		return;
+	}
+	memset(&s, 0, sizeof s);
+	dl_iterate_phdr(seg_cb, &s);
+	if (s.n <= 8) {
+		puts("NOTE: fewer than 9 PT_LOAD segments, cache bound not "
+		     "exercised");
+		return;
+	}
+	for (i = 0; i < (int)s.n; i++)
+		check(_dl_find_object((void *)s.addr[i], &r) == 0,
+		      "_dl_find_object(segment)");
+	before = allocations();
+	for (round = 0; round < 100; round++)
+		for (i = 0; i < (int)s.n; i++)
+			if (_dl_find_object((void *)s.addr[i], &r) != 0)
+				misses++;
+	after = allocations();
+	check(misses == 0, "_dl_find_object(segment) repeated");
+	check(after == before,
+	      "_dl_find_object cache does not reallocate known segments");
+}
+
 static struct link_map *check_link_map(const char *what, void *addr)
 {
 	Dl_info info;
@@ -256,6 +320,8 @@ int main(void)
 	check(r.dlfo_map_start && r.dlfo_map_end,
 	      "_dl_find_object(main) map bounds");
 	if (r.dlfo_eh_frame) puts("dl: eh_frame found");
+
+	test_find_object_cache();
 
 	h = dlopen(NULL, RTLD_LAZY);
 	check(h != 0, "dlopen(NULL)");

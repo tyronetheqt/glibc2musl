@@ -120,6 +120,7 @@ struct g2m_gnu_state {
 	int neg_newline_mismatch;
 	int word_ops;
 	int caret;
+	int first_byte;		/* required first byte, or -1 */
 };
 
 /* glibc reg_syntax_t bits (public ABI from <regex.h>). */
@@ -488,8 +489,45 @@ static int g2m_anchor_context_mismatch(const char *p, size_t len, int ere,
 	return 0;
 }
 
-static const char *g2m_regerror_string(int code)
+/*
+ * The first byte every match must consume, or -1 when that is not certain.
+ * Used only as a prefilter, so the analysis is deliberately conservative:
+ * it requires a leading ASCII alphanumeric that is not quantified and no
+ * alternation anywhere (which could change the first byte).
+ */
+static int g2m_first_literal(const char *p, size_t len, int icase)
 {
+	size_t i;
+
+	if (icase || len == 0)
+		return -1;
+	if (!((p[0] >= 'a' && p[0] <= 'z')
+	      || (p[0] >= 'A' && p[0] <= 'Z')
+	      || (p[0] >= '0' && p[0] <= '9')))
+		return -1;
+	if (len > 1) {
+		char q = p[1];
+
+		if (q == '*' || q == '+' || q == '?' || q == '{')
+			return -1;
+		if (q == '\\' && len > 2
+		    && (p[2] == '{' || p[2] == '+' || p[2] == '?'))
+			return -1;
+	}
+	for (i = 0; i < len; i++) {
+		if (p[i] == '\\') {
+			if (i + 1 < len && p[i + 1] == '|')
+				return -1;
+			i++;
+			continue;
+		}
+		if (p[i] == '|')
+			return -1;
+	}
+	return (unsigned char)p[0];
+}
+
+static const char *g2m_regerror_string(int code){
 	switch (code) {
 	case REG_OK: return "No error";
 	case REG_NOMATCH: return "No match";
@@ -728,6 +766,11 @@ static void g2m_discard_handle(struct g2m_glibc_regex *h)
  * Returns 1 on match (M filled, offsets absolute), 0 for no match, -1 when
  * the answer is ambiguous or the engine failed.
  *
+ * When the result is 0 and NEXTP is non-NULL, *NEXTP is set to the earliest
+ * position at or after POS that could still match (SIZE_MAX when the engine
+ * found no match anywhere in the suffix): the caller can skip the positions
+ * in between because regexec returns the leftmost match.
+ *
  * musl has no "start at offset" parameter.  For POS == 0 the whole buffer is
  * used.  For POS > 0, the suffix beginning at the previous byte is already
  * NUL-terminated, so matching it with REG_NOTBOL gives the correct anchor
@@ -736,7 +779,8 @@ static void g2m_discard_handle(struct g2m_glibc_regex *h)
  */
 static int g2m_match_at(struct g2m_gnu_state *state, const char *buf,
 			size_t length, size_t pos, regmatch_t *m,
-			size_t nmatch, int not_bol, int not_eol)
+			size_t nmatch, int not_bol, int not_eol,
+			size_t *nextp)
 {
 	const char *subject;
 	size_t base = 0;
@@ -745,6 +789,8 @@ static int g2m_match_at(struct g2m_gnu_state *state, const char *buf,
 	int rc;
 	size_t i;
 
+	if (nextp)
+		*nextp = SIZE_MAX;
 	if (pos > length)
 		return 0;
 	if (pos == 0) {
@@ -764,6 +810,13 @@ static int g2m_match_at(struct g2m_gnu_state *state, const char *buf,
 	if (rc != 0)
 		return -1;
 	if (m[0].rm_so != (regoff_t)want) {
+		if (m[0].rm_so > (regoff_t)want) {
+			/* Leftmost match starts after POS: every position in
+			 * between has no match. */
+			if (nextp)
+				*nextp = base + (size_t)m[0].rm_so;
+			return 0;
+		}
 		if (want == 0 || m[0].rm_so != 0)
 			return 0;
 		/*
@@ -788,8 +841,11 @@ static int g2m_match_at(struct g2m_gnu_state *state, const char *buf,
 			}
 			if (rc != 0)
 				return -1;
-			if (m[0].rm_so != 0)
+			if (m[0].rm_so != 0) {
+				if (nextp)
+					*nextp = pos + (size_t)m[0].rm_so;
 				return 0;
+			}
 			if (prev_word && state->word_ops)
 				return -1;
 			for (i = 0; i < nmatch; i++) {
@@ -941,6 +997,8 @@ G2M_EXPORT const char *re_compile_pattern(const char *pattern, size_t length,
 	state->neg_newline_mismatch = neg_mismatch;
 	state->word_ops = word_ops;
 	state->caret = caret;
+	state->first_byte = g2m_first_literal(copy, length,
+					      (cflags & REG_ICASE) != 0);
 
 	rc = g2m_musl_regcomp(&state->re, copy, cflags & ~REG_NOSUB);
 	free(copy);
@@ -1030,9 +1088,58 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 
 	last = range > length - start ? length : start + range;
 
-	for (pos = start;; pos++) {
+	/* A required first byte lets us skip straight to its next
+	 * occurrence (or fail without entering the engine at all). */
+	if (state->first_byte >= 0) {
+		const char *hit;
+
+		if ((size_t)start >= len) {
+			rc = -1;
+			goto out;
+		}
+		hit = memchr(string + start,
+			     (unsigned char)state->first_byte,
+			     (size_t)(last - start) + 1);
+		if (!hit) {
+			rc = -1;
+			goto out;
+		}
+		start = (g2m_regoff_t)(hit - string);
+	}
+
+	/*
+	 * From the start of the buffer, regexec's leftmost match is exactly
+	 * what re_search must return; accept it without re-verifying the
+	 * anchored context at its position.
+	 */
+	if (start == 0) {
+		int flags = not_eol ? REG_NOTEOL : 0;
+
+		if (not_bol)
+			flags |= REG_NOTBOL;
+		memset(m, 0xff, nmatch * sizeof(*m));
+		rc = g2m_musl_regexec(&state->re, buf, nmatch, m, flags);
+		if (rc == REG_NOMATCH) {
+			rc = -1;
+		} else if (rc != 0) {
+			rc = -2;
+		} else if (m[0].rm_so > (regoff_t)last) {
+			rc = -1;
+		} else {
+			rc = (int)m[0].rm_so;
+			if (regs && !no_sub) {
+				if (g2m_copy_registers(bufp, regs, m,
+						       nmatch) != 0)
+					rc = -2;
+			}
+		}
+		goto out;
+	}
+
+	for (pos = start;;) {
+		size_t next = SIZE_MAX;
 		int hit = g2m_match_at(state, buf, len, (size_t)pos, m,
-				       nmatch, not_bol, not_eol);
+				       nmatch, not_bol, not_eol, &next);
 
 		if (hit < 0) {
 			rc = -2;
@@ -1047,8 +1154,13 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 			}
 			break;
 		}
-		if (pos == last)
+		if (pos >= last)
 			break;
+		/* Skip positions the engine proved cannot start a match;
+		 * SIZE_MAX means no match exists in the rest of the subject. */
+		if (next == SIZE_MAX || next > (size_t)last)
+			break;
+		pos = (g2m_regoff_t)next;
 	}
 out:
 	free(m);
@@ -1088,6 +1200,13 @@ G2M_EXPORT g2m_regoff_t re_match(struct g2m_glibc_regex *bufp,
 	    memchr(string + start, '\n', len - (size_t)start))
 		return -2;
 
+	/* A required first byte rejects most non-matching starts without
+	 * entering the regex engine. */
+	if (state->first_byte >= 0 &&
+	    ((size_t)start >= len ||
+	     (unsigned char)string[start] != (unsigned char)state->first_byte))
+		return -1;
+
 	buf = malloc(len + 1);
 	if (!buf)
 		return -2;
@@ -1110,7 +1229,7 @@ G2M_EXPORT g2m_regoff_t re_match(struct g2m_glibc_regex *bufp,
 	}
 
 	hit = g2m_match_at(state, buf, len, (size_t)start, m, nmatch,
-			   not_bol, not_eol);
+			   not_bol, not_eol, NULL);
 	if (hit < 0) {
 		rc = -2;
 	} else if (hit == 0) {

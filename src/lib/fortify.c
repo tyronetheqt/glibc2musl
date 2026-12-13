@@ -380,7 +380,7 @@ G2M_EXPORT int __getdomainname_chk(char *buf, size_t len, size_t buflen)
 
 G2M_EXPORT int __getgroups_chk(int size, gid_t *list, size_t listlen)
 {
-	if (size < 0 || (size_t)size * sizeof(gid_t) > listlen) __chk_fail();
+	if (size < 0 || (size_t)size > listlen / sizeof(gid_t)) __chk_fail();
 	return getgroups(size, list);
 }
 

@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stddef.h>
@@ -594,6 +595,69 @@ static void test_attr_sigmask(void)
 	pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
+static void test_attr_sched(void)
+{
+	posix_spawnattr_t attr;
+	struct sched_param sp, got;
+	int policy = -1;
+	char *argv[] = { (char *)"/bin/sh", (char *)"-c",
+			 (char *)"exit 0", NULL };
+	pid_t pid;
+	int st;
+
+	/* glibc stores the values and rejects an unknown policy. */
+	CHECK_EQ(posix_spawnattr_init(&attr), 0);
+	memset(&sp, 0, sizeof sp);
+	sp.sched_priority = 1;
+	CHECK_EQ(posix_spawnattr_setschedparam(&attr, &sp), 0);
+	memset(&got, 0xff, sizeof got);
+	CHECK_EQ(posix_spawnattr_getschedparam(&attr, &got), 0);
+	CHECK_EQ(got.sched_priority, sp.sched_priority);
+	CHECK_EQ(posix_spawnattr_setschedpolicy(&attr, SCHED_FIFO), 0);
+	CHECK_EQ(posix_spawnattr_getschedpolicy(&attr, &policy), 0);
+	CHECK_EQ(policy, SCHED_FIFO);
+	CHECK_EQ(posix_spawnattr_setschedpolicy(&attr, 12345), EINVAL);
+	CHECK_EQ(posix_spawnattr_getschedpolicy(&attr, &policy), 0);
+	CHECK_EQ(policy, SCHED_FIFO);
+	posix_spawnattr_destroy(&attr);
+
+	/* The fast path applies a valid policy/param to the child. */
+	CHECK_EQ(posix_spawnattr_init(&attr), 0);
+	CHECK_EQ(posix_spawnattr_setflags(&attr,
+					 POSIX_SPAWN_SETSCHEDPARAM |
+					 POSIX_SPAWN_SETSCHEDULER), 0);
+	memset(&sp, 0, sizeof sp);
+	CHECK_EQ(posix_spawnattr_setschedparam(&attr, &sp), 0);
+	CHECK_EQ(posix_spawnattr_setschedpolicy(&attr, SCHED_OTHER), 0);
+	CHECK_EQ(posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, environ), 0);
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+	CHECK(WIFEXITED(st));
+	CHECK_EQ(WEXITSTATUS(st), 0);
+	posix_spawnattr_destroy(&attr);
+
+	/* closefrom forces the fork-based executor; it must apply the same
+	 * attributes there. */
+	{
+		posix_spawn_file_actions_t fa;
+
+		CHECK_EQ(posix_spawn_file_actions_init(&fa), 0);
+		CHECK_EQ(posix_spawn_file_actions_addclosefrom_np(&fa, 3), 0);
+		CHECK_EQ(posix_spawnattr_init(&attr), 0);
+		CHECK_EQ(posix_spawnattr_setflags(&attr,
+						 POSIX_SPAWN_SETSCHEDULER), 0);
+		CHECK_EQ(posix_spawnattr_setschedpolicy(&attr, SCHED_OTHER), 0);
+		CHECK_EQ(posix_spawn(&pid, "/bin/sh", &fa, &attr, argv,
+				     environ), 0);
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+			;
+		CHECK(WIFEXITED(st));
+		CHECK_EQ(WEXITSTATUS(st), 0);
+		posix_spawnattr_destroy(&attr);
+		posix_spawn_file_actions_destroy(&fa);
+	}
+}
+
 static void test_no_actions(void)
 {
 	int code = -1;
@@ -654,6 +718,7 @@ int main(void)
 	test_spawnp();
 	test_attr_pgroup();
 	test_attr_sigmask();
+	test_attr_sched();
 	test_no_actions();
 	test_destroy_no_leak();
 

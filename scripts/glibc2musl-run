@@ -771,15 +771,7 @@ if ! "$appimage"; then
 		--appimage-*) in_runtime -- "$image" "$@" ;;
 	esac
 fi
-tmpdir=${TMPDIR:-/tmp}
-tmpdir=$(realpath -e -- "$tmpdir") || die "temporary directory not found: ${TMPDIR:-/tmp}"
-[ -d "$tmpdir" ] || die "temporary directory is not a directory: $tmpdir"
-[ -w "$tmpdir" ] || die "temporary directory is not writable: $tmpdir"
-work=$(mktemp -d "$tmpdir/glibc2musl.XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+prepare_work
 # Let the embedded runtime decode its own SquashFS compression format.
 # TARGET_APPIMAGE would make the runtime extract a different file.
 (cd "$work" && unset TARGET_APPIMAGE && in_runtime -- "$image" --appimage-extract) >"$work/extract.log" ||

@@ -33,6 +33,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <netpacket/packet.h>
+#endif
 
 static int failures;
 
@@ -946,6 +949,10 @@ static void test_misc(void)
 			  sizeof(struct sockaddr_in6));
 		check_int("__libc_sa_len unix", p_sa_len(AF_UNIX),
 			  sizeof(struct sockaddr_un));
+#ifdef AF_PACKET
+		check_int("__libc_sa_len packet", p_sa_len(AF_PACKET),
+			  sizeof(struct sockaddr_ll));
+#endif
 		check_int("__libc_sa_len unknown", p_sa_len(1234), 0);
 	}
 

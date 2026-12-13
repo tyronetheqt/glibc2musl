@@ -262,13 +262,13 @@ static g2m_u128 g2m_load16(const volatile void *p)
 
 	/* The atomic ABI takes volatile pointers; the byte copy does not
 	 * need volatile accesses, so drop the qualifier once here.  */
-	memcpy(&v, (const void *)p, sizeof v);
+	memcpy(&v, (const void *)(uintptr_t)p, sizeof v);
 	return v;
 }
 
 static void g2m_store16(volatile void *p, g2m_u128 v)
 {
-	memcpy((void *)p, &v, sizeof v);
+	memcpy((void *)(uintptr_t)p, &v, sizeof v);
 }
 
 static int g2m_u128_equal(g2m_u128 a, g2m_u128 b)

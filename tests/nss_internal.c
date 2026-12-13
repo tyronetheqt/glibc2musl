@@ -548,6 +548,45 @@ test_netgroup_setent(void)
 }
 
 
+/*
+ * A group name that ends in a backslash followed directly by a newline
+ * makes the logical line's first appended byte the newline itself: the
+ * continuation join must not step back before the start of the buffer.
+ */
+static void
+test_netgroup_backslash_group(void)
+{
+	char path[] = "/tmp/g2m-netgroup-slash-XXXXXX";
+	static const char contents[] = "evil\\\n cont\n";
+	struct __netgrent ng;
+	enum nss_status status;
+	int fd;
+
+	fd = mkstemp(path);
+	check_int("mkstemp netgroup slash", fd >= 0, 1);
+	if (fd < 0)
+		return;
+	check_int("write netgroup slash",
+		  write(fd, contents, sizeof contents - 1),
+		  (long long)(sizeof contents - 1));
+	close(fd);
+	setenv("G2M_NETGROUP_FILE", path, 1);
+
+	memset(&ng, 0, sizeof(ng));
+	status = _nss_files_setnetgrent("evil\\", &ng);
+	check_status("netgroup slash setent", status, NSS_STATUS_SUCCESS);
+	if (ng.data != NULL)
+		check_str("netgroup slash joined", ng.data, "  cont\n");
+	else
+		check_int("netgroup slash data", 0, 1);
+	check_status("netgroup slash endent", _nss_files_endnetgrent(&ng),
+		     NSS_STATUS_SUCCESS);
+
+	unsetenv("G2M_NETGROUP_FILE");
+	unlink(path);
+}
+
+
 static void
 test_ethers(void)
 {
@@ -800,6 +839,7 @@ main(void)
 	test_readline();
 	test_netgroup_parse();
 	test_netgroup_setent();
+	test_netgroup_backslash_group();
 	test_ethers();
 	test_concurrent();
 	test_fork_locks();

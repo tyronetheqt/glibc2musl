@@ -404,61 +404,70 @@ G2M_EXPORT int utmpname(const char *file)
 	return 0;
 }
 
+/*
+ * Shared body of the _r entry points.  The search and the copy both happen
+ * under the lock: the entry lives in one static buffer, so copying after
+ * getutent()/getutid()/getutline() unlocked could return another thread's
+ * entry.
+ */
+enum g2m_utmp_match { G2M_UTMP_NEXT, G2M_UTMP_ID, G2M_UTMP_LINE };
+
+static int g2m_utmp_get_r(enum g2m_utmp_match how,
+			  const struct g2m_utmp *key,
+			  struct g2m_utmp *buffer,
+			  struct g2m_utmp **result)
+{
+	struct g2m_utmp *entry = NULL;
+
+	pthread_mutex_lock(&g2m_utmp_lock);
+	if (g2m_utmp_open(0) == 0) {
+		while ((entry = g2m_utmp_next_locked()) != NULL) {
+			if (how == G2M_UTMP_NEXT)
+				break;
+			if (how == G2M_UTMP_ID &&
+			    g2m_utmp_id_match(entry, key))
+				break;
+			if (how == G2M_UTMP_LINE &&
+			    memcmp(entry->ut_line, key->ut_line,
+				   G2M_UT_LINESIZE) == 0)
+				break;
+		}
+	}
+	if (entry != NULL)
+		memcpy(buffer, entry, sizeof *buffer);
+	*result = entry != NULL ? buffer : NULL;
+	pthread_mutex_unlock(&g2m_utmp_lock);
+	return entry != NULL ? 0 : -1;
+}
+
 G2M_EXPORT int getutent_r(struct g2m_utmp *buffer, struct g2m_utmp **result)
 {
-	struct g2m_utmp *entry;
-
 	if (buffer == NULL || result == NULL) {
 		errno = EINVAL;
 		return -1;
 	}
-	entry = getutent();
-	if (entry == NULL) {
-		*result = NULL;
-		return -1;
-	}
-	memcpy(buffer, entry, sizeof *buffer);
-	*result = buffer;
-	return 0;
+	return g2m_utmp_get_r(G2M_UTMP_NEXT, NULL, buffer, result);
 }
 
 G2M_EXPORT int getutid_r(const struct g2m_utmp *id, struct g2m_utmp *buffer,
 			 struct g2m_utmp **result)
 {
-	struct g2m_utmp *entry;
-
 	if (id == NULL || buffer == NULL || result == NULL) {
 		errno = EINVAL;
 		return -1;
 	}
-	entry = getutid(id);
-	if (entry == NULL) {
-		*result = NULL;
-		return -1;
-	}
-	memcpy(buffer, entry, sizeof *buffer);
-	*result = buffer;
-	return 0;
+	return g2m_utmp_get_r(G2M_UTMP_ID, id, buffer, result);
 }
 
 G2M_EXPORT int getutline_r(const struct g2m_utmp *line,
 			   struct g2m_utmp *buffer,
 			   struct g2m_utmp **result)
 {
-	struct g2m_utmp *entry;
-
 	if (line == NULL || buffer == NULL || result == NULL) {
 		errno = EINVAL;
 		return -1;
 	}
-	entry = getutline(line);
-	if (entry == NULL) {
-		*result = NULL;
-		return -1;
-	}
-	memcpy(buffer, entry, sizeof *buffer);
-	*result = buffer;
-	return 0;
+	return g2m_utmp_get_r(G2M_UTMP_LINE, line, buffer, result);
 }
 
 G2M_EXPORT void getutmp(const struct g2m_utmpx *utmpx, struct g2m_utmp *utmp)

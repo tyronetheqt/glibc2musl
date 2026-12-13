@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include <aliases.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fstab.h>
 #include <gshadow.h>
@@ -829,6 +830,45 @@ test_ttys(void)
 	}
 }
 
+/*
+ * /etc/ttys cannot be redirected, so the field splitter is reached through
+ * its test hook.  A field made only of quote characters leaves the write
+ * cursor at the start of the token; the terminator must stay inside the
+ * caller's buffer.
+ */
+static void
+test_tty_skip_edge(void)
+{
+	char *(*skip)(char *) = (char *(*)(char *))
+		dlsym(RTLD_DEFAULT, "g2m_test_tty_skip");
+	struct {
+		char canary[8];
+		char line[64];
+	} s;
+	char *rest;
+	int i, bad = 0;
+
+	if (skip == NULL) {
+		printf("SKIP g2m_test_tty_skip (not exported)\n");
+		return;
+	}
+	memset(&s, 0x5a, sizeof s);
+	strcpy(s.line, "\"\"");
+	rest = skip(s.line);
+	(void)rest;
+	for (i = 0; i < (int)sizeof s.canary; i++)
+		if (s.canary[i] != 0x5a)
+			bad = 1;
+	check_int("tty_skip quote-only canary", bad, 0);
+	check_int("tty_skip quote-only token", s.line[0], 0);
+
+	memset(&s, 0x5a, sizeof s);
+	strcpy(s.line, "tty1 rest");
+	rest = skip(s.line);
+	check_str("tty_skip token", s.line, "tty1");
+	check_str("tty_skip rest", rest, "rest");
+}
+
 int
 main(void)
 {
@@ -851,6 +891,7 @@ main(void)
 	test_rpc();
 	test_fstab();
 	test_ttys();
+	test_tty_skip_edge();
 
 	if (failures != 0) {
 		printf("%d failure(s)\n", failures);

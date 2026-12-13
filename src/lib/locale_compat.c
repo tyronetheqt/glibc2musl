@@ -282,7 +282,7 @@ static struct g2m_locale *g2m_wrap(locale_t real, int owns_real)
 		for (i = 0; i < 6; i++)
 			/* The glibc locale ABI stores these as void *;
 			 * musl's locale data is read-only.  */
-			w->pub.__locales[i] = (void *)m->cat[i];
+			w->pub.__locales[i] = (void *)(uintptr_t)m->cat[i];
 	}
 
 	w->next = g2m_locales;

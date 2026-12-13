@@ -13,9 +13,9 @@
  *     string expansion ABI.  The source bytes are packed into the remaining
  *     argument registers and the stack, with the length in a later argument;
  *     there is no ordinary C prototype that can reproduce it safely.
- *   - __libc_start_main, __libc_init_first, __libc_early_init, __libc_fatal,
- *     __libc_freeres: these need glibc loader/process state, not just a libc
- *     function.
+ *   - __libc_start_main, __libc_fatal, __libc_freeres: these need glibc
+ *     loader/process state, not just a libc function.  (__libc_init_first
+ *     and __libc_early_init are no-ops provided by libc_alloc.c.)
  *
  * __curbrk is a writable snapshot, not the kernel's break bookkeeping: it is
  * initialised from sbrk(0) at load time and refreshed by __sbrk below.
@@ -651,14 +651,16 @@ G2M_EXPORT size_t __libc_alloca_cutoff(size_t size)
 
 /*
  * sockaddr length by address family, for the families glibc's table covers.
- * Values copied from glibc's __libc_sa_len: AF_UNIX is sizeof sockaddr_un
- * (110), AF_INET/AF_INET6 are 16/28, and everything else is zero.
+ * Index AF-1; values match glibc 2.41 x86-64 (verified against the fixture
+ * libc.so.6): AF_UNIX is sizeof sockaddr_un (110), AF_INET/AF_INET6 are
+ * 16/28, AF_PACKET sizeof sockaddr_ll (20), AF_ASH 32 and AF_ECONET 16.
+ * Families glibc does not handle are zero.
  */
 G2M_EXPORT socklen_t __libc_sa_len(sa_family_t af)
 {
 	static const unsigned int lens[19] = {
 		110, 16, 16, 16, 16, 0, 0, 0, 0, 28, 28,
-		0, 0, 0, 0, 0, 0, 0, 20
+		0, 0, 0, 0, 0, 20, 32, 16
 	};
 
 	if (af >= 1 && af <= 19)

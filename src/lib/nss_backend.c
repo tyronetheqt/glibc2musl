@@ -329,7 +329,7 @@ _nss_files_initgroups_dyn(const char *user, gid_t group, long int *start,
 	enum nss_status status = NSS_STATUS_SUCCESS;
 
 	if (user == NULL || start == NULL || size == NULL || groupsp == NULL
-	    || *groupsp == NULL) {
+	    || *groupsp == NULL || *start < 0 || *size < 0) {
 		if (errnop)
 			*errnop = EINVAL;
 		return NSS_STATUS_UNAVAIL;
@@ -369,14 +369,18 @@ _nss_files_initgroups_dyn(const char *user, gid_t group, long int *start,
 		if (limit > 0 && *start >= limit)
 			break;
 		if (*start == *size) {
-			long int newsize = *size * 2;
+			long int newsize;
 			gid_t *grown;
 
+			if (*size > LONG_MAX / 2)
+				break;
+			newsize = *size * 2;
 			if (newsize <= *size)
 				newsize = *size + 1;
 			if (limit > 0 && newsize > limit)
 				newsize = limit;
-			if (newsize <= *size)
+			if (newsize <= *size
+			    || (size_t)newsize > SIZE_MAX / sizeof **groupsp)
 				break;
 			grown = realloc(*groupsp,
 					(size_t)newsize * sizeof **groupsp);

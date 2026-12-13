@@ -30,14 +30,18 @@ G2M_EXPORT size_t __mbrlen(const char *s, size_t n, mbstate_t *ps)
 }
 
 
+/* FORMAT is the caller's strftime format: a passthrough that -Wformat
+ * cannot check.  */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
 G2M_EXPORT size_t __strftime_l(char *s, size_t maxsize, const char *format,
 			       const struct tm *tp, locale_t loc)
 {
 	if (!loc)
 		return strftime(s, maxsize, format, tp);
-	/* FORMAT is the caller's strftime format; this is a passthrough.  */
 	return strftime_l(s, maxsize, format, tp, loc);
 }
+#pragma GCC diagnostic pop
 
 
 static void entropy_fatal(void)

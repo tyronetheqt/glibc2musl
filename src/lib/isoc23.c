@@ -34,13 +34,13 @@ static int g2m_base_ok(int base)
 static void g2m_set_end(char **end, const char *p)
 {
 	if (end)
-		*end = (char *)p;
+		*end = (char *)(uintptr_t)p;
 }
 
 static void g2m_set_wend(wchar_t **end, const wchar_t *p)
 {
 	if (end)
-		*end = (wchar_t *)p;
+		*end = (wchar_t *)(uintptr_t)p;
 }
 
 /* Fold one binary digit into V, saturating once the magnitude would exceed
