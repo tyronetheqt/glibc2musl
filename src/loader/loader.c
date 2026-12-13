@@ -53,6 +53,8 @@
 #endif
 
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -80,6 +82,7 @@
 #endif
 #endif
 #define SHIM_NAME "libglibc2musl.so.1"
+#define PRELOAD_CONF "/etc/glibc2musl/preload.conf"
 
 extern const ElfW(Ehdr) __ehdr_start;
 
@@ -611,6 +614,382 @@ static char *append_list(char *list, const char *part)
 	return n;
 }
 
+/*
+ * Preload policy.
+ *
+ * musl has no static-TLS surplus, so a DSO that uses initial-exec TLS can
+ * only be dlopen()ed if it was already present when the program started.
+ * The engine below turns the program's DT_NEEDED list into extra startup
+ * preloads, so one rule fixes every program instead of one application.
+ *
+ * Config syntax (default /etc/glibc2musl/preload.conf, overridable with
+ * G2M_PRELOAD_CONF; an empty G2M_PRELOAD_CONF disables the file):
+ *
+ *     # comment
+ *     needed <substring> -> preload <soname>
+ *
+ * <substring> is matched anywhere in a DT_NEEDED name.  <soname> must be a
+ * plain filename (no '/', ':', backslash, whitespace or "."/".."); malformed
+ * and over-long lines are ignored.  A rule only resolves in directories
+ * already on the shim library path (G2M_LIBDIR plus LD_LIBRARY_PATH or
+ * --library-path), never anywhere else, and duplicates are dropped.
+ *
+ * Built-in rules, applied before the config file:
+ *     DT_NEEDED libGL.so.1  -> libGLX_mesa.so.0, then libgallium*.so
+ *     DT_NEEDED libEGL.so.1 -> libEGL_mesa.so.0, then libgallium*.so
+ * (both vendor entry points are placed before gallium, which they use).
+ *
+ * Preload order is shim, policy, --preload, inherited LD_PRELOAD.  Static
+ * TLS is laid out in load order, and a library's dependencies load after it,
+ * so the vendor entry point has to precede the gallium implementation it
+ * pulls in; the shim stays first so it wins symbol resolution.
+ */
+#define POLICY_MAX_NEEDED 64
+#define POLICY_MAX_PRELOADS 64
+#define POLICY_MAX_RULES 64
+#define POLICY_MAX_NAME 256
+#define POLICY_LINE_MAX 512
+
+struct needed_list {
+	size_t count;
+	char name[POLICY_MAX_NEEDED][POLICY_MAX_NAME];
+};
+
+struct preload_list {
+	size_t count;
+	char name[POLICY_MAX_PRELOADS][POLICY_MAX_NAME];
+};
+
+struct policy_rule {
+	char needed[POLICY_MAX_NAME];
+	char soname[POLICY_MAX_NAME];
+};
+
+/* A plain filename, safe to append to a library-path directory. */
+static int valid_soname(const char *s)
+{
+	size_t i, n;
+
+	if (!s || !*s || !strcmp(s, ".") || !strcmp(s, ".."))
+		return 0;
+	n = strlen(s);
+	if (n >= POLICY_MAX_NAME)
+		return 0;
+	for (i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)s[i];
+
+		if (c == '/' || c == ':' || c == '\\' || isspace(c))
+			return 0;
+	}
+	return 1;
+}
+
+/* Read the DT_NEEDED names of the program at PATH.  Best effort: a
+ * malformed, truncated, foreign or hostile ELF just yields an empty list. */
+static void read_program_needed(const char *path, struct needed_list *out)
+{
+	int fd = -1, have_strtab = 0, saved = errno;
+	struct stat st;
+	ElfW(Ehdr) eh;
+	ElfW(Phdr) *ph = 0;
+	ElfW(Dyn) *dyn = 0;
+	char *strtab = 0;
+	size_t i, nph, ndyn = 0, strsz = 0, straddr = 0, stroff = 0;
+	uint64_t filesz;
+
+	out->count = 0;
+	if (!path) return;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) goto done;
+	if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof eh) goto done;
+	if (pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh) goto done;
+	if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+	    eh.e_ident[EI_CLASS] != (sizeof(void *) == 8 ? ELFCLASS64 :
+				    ELFCLASS32) ||
+	    eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+	    (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
+	    eh.e_phentsize != sizeof(ElfW(Phdr)) || eh.e_phnum == 0 ||
+	    eh.e_phnum > 512 ||
+	    (uint64_t)eh.e_phoff > (uint64_t)st.st_size ||
+	    (uint64_t)eh.e_phnum * sizeof(ElfW(Phdr)) >
+		    (uint64_t)st.st_size - (uint64_t)eh.e_phoff)
+		goto done;
+	nph = eh.e_phnum;
+	ph = malloc(nph * sizeof *ph);
+	if (!ph) goto done;
+	if (pread(fd, ph, nph * sizeof *ph, (off_t)eh.e_phoff) !=
+	    (ssize_t)(nph * sizeof *ph)) goto done;
+	for (i = 0; i < nph; i++) {
+		uint64_t off, len;
+
+		if (ph[i].p_type != PT_DYNAMIC) continue;
+		off = ph[i].p_offset;
+		len = ph[i].p_filesz;
+		if (off > (uint64_t)st.st_size ||
+		    len > (uint64_t)st.st_size - off ||
+		    len < sizeof(ElfW(Dyn))) break;
+		ndyn = len / sizeof(ElfW(Dyn));
+		if (ndyn > 4096) ndyn = 4096;
+		dyn = malloc(ndyn * sizeof *dyn);
+		if (!dyn) goto done;
+		if (pread(fd, dyn, ndyn * sizeof *dyn, (off_t)off) !=
+		    (ssize_t)(ndyn * sizeof *dyn)) goto done;
+		break;
+	}
+	if (!dyn) goto done;
+	for (i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; i++) {
+		if (dyn[i].d_tag == DT_STRTAB) straddr = dyn[i].d_un.d_ptr;
+		else if (dyn[i].d_tag == DT_STRSZ) strsz = dyn[i].d_un.d_val;
+	}
+	if (!straddr || !strsz || strsz > (1u << 20)) goto done;
+	for (i = 0; i < nph; i++) {
+		if (ph[i].p_type != PT_LOAD) continue;
+		if (straddr < ph[i].p_vaddr) continue;
+		if (straddr - ph[i].p_vaddr >= ph[i].p_filesz) continue;
+		filesz = ph[i].p_filesz - (straddr - ph[i].p_vaddr);
+		if (strsz > filesz) break;
+		stroff = ph[i].p_offset + (straddr - ph[i].p_vaddr);
+		have_strtab = 1;
+		break;
+	}
+	if (!have_strtab) goto done;
+	strtab = malloc(strsz);
+	if (!strtab) goto done;
+	if (pread(fd, strtab, strsz, (off_t)stroff) != (ssize_t)strsz) goto done;
+	for (i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; i++) {
+		size_t off, len, j;
+		char *nul;
+
+		if (dyn[i].d_tag != DT_NEEDED) continue;
+		off = dyn[i].d_un.d_val;
+		if (off >= strsz || out->count >= POLICY_MAX_NEEDED) continue;
+		nul = memchr(strtab + off, 0, strsz - off);
+		if (!nul) continue;
+		len = (size_t)(nul - (strtab + off));
+		if (len == 0 || len >= POLICY_MAX_NAME) continue;
+		for (j = 0; j < out->count; j++)
+			if (!strcmp(out->name[j], strtab + off)) break;
+		if (j != out->count) continue;
+		memcpy(out->name[out->count++], strtab + off, len + 1);
+	}
+done:
+	free(strtab);
+	free(dyn);
+	free(ph);
+	if (fd >= 0) close(fd);
+	errno = saved;
+}
+
+/* Does LIST (':'/whitespace separated, paths allowed) contain SONAME? */
+static int list_has_soname(const char *list, const char *soname)
+{
+	size_t sl = strlen(soname);
+
+	while (list && *list) {
+		const char *end, *base, *q;
+		size_t blen;
+
+		while (*list == ':' || isspace((unsigned char)*list)) list++;
+		if (!*list) break;
+		for (end = list; *end && *end != ':' &&
+		     !isspace((unsigned char)*end); end++) ;
+		for (base = list, q = list; q < end; q++)
+			if (*q == '/') base = q + 1;
+		blen = (size_t)(end - base);
+		if (blen == sl && !memcmp(base, soname, sl)) return 1;
+		list = end;
+	}
+	return 0;
+}
+
+/* First PATH directory containing SONAME, as a malloc'ed full path. */
+static char *resolve_on_path(const char *paths, const char *soname)
+{
+	size_t sl = strlen(soname);
+	const char *p = paths;
+
+	while (p && *p) {
+		const char *end = strchr(p, ':');
+		size_t len = end ? (size_t)(end - p) : strlen(p);
+
+		if (len && len <= SIZE_MAX - sl - 2) {
+			char *cand = malloc(len + sl + 2);
+			struct stat st;
+
+			if (!cand) return 0;
+			memcpy(cand, p, len);
+			cand[len] = '/';
+			memcpy(cand + len + 1, soname, sl + 1);
+			if (stat(cand, &st) == 0 && S_ISREG(st.st_mode))
+				return cand;
+			free(cand);
+		}
+		p = end ? end + 1 : 0;
+	}
+	return 0;
+}
+
+static void preload_add(struct preload_list *libs, const char *soname)
+{
+	size_t i;
+
+	if (!valid_soname(soname)) return;
+	for (i = 0; i < libs->count; i++)
+		if (!strcmp(libs->name[i], soname)) return;
+	if (libs->count >= POLICY_MAX_PRELOADS) return;
+	strcpy(libs->name[libs->count++], soname);
+}
+
+static int name_cmp(const void *a, const void *b)
+{
+	return strcmp((const char *)a, (const char *)b);
+}
+
+/* Every libgallium*.so in the library path, in a stable order. */
+static void preload_add_gallium(struct preload_list *libs, const char *paths)
+{
+	char found[POLICY_MAX_PRELOADS][POLICY_MAX_NAME];
+	size_t nfound = 0, i;
+	const char *p = paths;
+
+	while (p && *p) {
+		const char *end = strchr(p, ':');
+		size_t len = end ? (size_t)(end - p) : strlen(p);
+
+		if (len) {
+			char *dir = malloc(len + 1);
+			DIR *d;
+
+			if (!dir) return;
+			memcpy(dir, p, len);
+			dir[len] = 0;
+			d = opendir(dir);
+			if (d) {
+				struct dirent *de;
+
+				while ((de = readdir(d)) != 0) {
+					if (strncmp(de->d_name, "libgallium", 10) ||
+					    !strstr(de->d_name, ".so") ||
+					    !valid_soname(de->d_name))
+						continue;
+					for (i = 0; i < nfound; i++)
+						if (!strcmp(found[i], de->d_name))
+							break;
+					if (i == nfound &&
+					    nfound < POLICY_MAX_PRELOADS)
+						strcpy(found[nfound++],
+						       de->d_name);
+				}
+				closedir(d);
+			}
+			free(dir);
+		}
+		p = end ? end + 1 : 0;
+	}
+	qsort(found, nfound, sizeof found[0], name_cmp);
+	for (i = 0; i < nfound; i++)
+		preload_add(libs, found[i]);
+}
+
+/* One bounded line; returns 0 at EOF.  An over-long line is discarded
+ * whole but still counts as a line, so its prefix cannot become a rule. */
+static int read_conf_line(FILE *f, char *buf, size_t cap)
+{
+	size_t n = 0;
+	int c, over = 0;
+
+	while ((c = getc(f)) != EOF && c != '\n') {
+		if (n < cap - 1) buf[n++] = (char)c;
+		else over = 1;
+	}
+	buf[n] = 0;
+	if (over) buf[0] = 0;
+	return c != EOF || n != 0 || over;
+}
+
+static void policy_read_config(struct policy_rule *rules, size_t *nrules)
+{
+	const char *path = getenv("G2M_PRELOAD_CONF");
+	char line[POLICY_LINE_MAX];
+	FILE *f;
+	int fd;
+
+	*nrules = 0;
+	if (path && !*path) return;		/* explicitly disabled */
+	if (!path) path = PRELOAD_CONF;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return;			/* absent: defaults only */
+	f = fdopen(fd, "r");
+	if (!f) { close(fd); return; }
+	while (read_conf_line(f, line, sizeof line)) {
+		char *tok[6], *s;
+		size_t ntok = 0;
+
+		s = line;
+		while (*s && isspace((unsigned char)*s)) s++;
+		if (!*s || *s == '#') continue;
+		for (s = strtok(line, " \t\r\n"); s; s = strtok(0, " \t\r\n")) {
+			if (ntok < 6) tok[ntok] = s;
+			ntok++;
+		}
+		if (ntok != 5) continue;
+		if (strcmp(tok[0], "needed") || strcmp(tok[2], "->") ||
+		    strcmp(tok[3], "preload")) continue;
+		if (strlen(tok[1]) >= POLICY_MAX_NAME ||
+		    !valid_soname(tok[4]) || *nrules >= POLICY_MAX_RULES)
+			continue;
+		strcpy(rules[*nrules].needed, tok[1]);
+		strcpy(rules[*nrules].soname, tok[4]);
+		(*nrules)++;
+	}
+	fclose(f);
+}
+
+static void policy_apply(struct preload_list *libs,
+			 const struct needed_list *needed, const char *paths)
+{
+	struct policy_rule rules[POLICY_MAX_RULES];
+	size_t nrules, i, j;
+	int want_gl = 0, want_egl = 0;
+
+	libs->count = 0;
+	for (i = 0; i < needed->count; i++) {
+		if (strstr(needed->name[i], "libGL.so.1")) want_gl = 1;
+		if (strstr(needed->name[i], "libEGL.so.1")) want_egl = 1;
+	}
+	if (want_gl) preload_add(libs, "libGLX_mesa.so.0");
+	if (want_egl) preload_add(libs, "libEGL_mesa.so.0");
+	if (want_gl || want_egl) preload_add_gallium(libs, paths);
+	policy_read_config(rules, &nrules);
+	for (i = 0; i < nrules; i++)
+		for (j = 0; j < needed->count; j++)
+			if (strstr(needed->name[j], rules[i].needed)) {
+				preload_add(libs, rules[i].soname);
+				break;
+			}
+}
+
+static char *append_policy(char *preloads, const struct preload_list *libs,
+			   const char *paths, const char *user,
+			   const char *inherited)
+{
+	size_t i;
+
+	for (i = 0; i < libs->count; i++) {
+		char *full;
+
+		if (list_has_soname(preloads, libs->name[i]) ||
+		    list_has_soname(user, libs->name[i]) ||
+		    list_has_soname(inherited, libs->name[i]))
+			continue;
+		full = resolve_on_path(paths, libs->name[i]);
+		if (!full) continue;
+		preloads = append_list(preloads, full);
+		free(full);
+	}
+	return preloads;
+}
+
 static void usage(FILE *f, const char *self)
 {
 	fprintf(f,
@@ -655,6 +1034,8 @@ int main(int argc, char **argv)
 	char *prog;
 	int prog_owned = 0;
 	char *preloads = 0, *paths = 0;
+	struct needed_list needed;
+	struct preload_list policy;
 	char **newargv = 0;
 	int n = 0;
 	int handoff = 0;
@@ -779,6 +1160,12 @@ int main(int argc, char **argv)
 		eprint("cannot read %s: %s", preloads, strerror(errno));
 		goto out;
 	}
+	/* Static-TLS libraries must be present at startup: insert the policy
+	 * preloads after the shim but before the inherited ones. */
+	read_program_needed(prog, &needed);
+	policy_apply(&policy, &needed, paths);
+	preloads = append_policy(preloads, &policy, paths, user_preload,
+				 getenv("LD_PRELOAD"));
 	preloads = append_list(preloads, user_preload);
 	preloads = append_list(preloads, getenv("LD_PRELOAD"));
 

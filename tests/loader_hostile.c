@@ -622,6 +622,339 @@ cleanup:
 	(void)chdir(cwd);
 }
 
+/*
+ * Preload policy tests.
+ *
+ * A synthetic program ELF carries DT_NEEDED names, a policy directory
+ * stands in for G2M_LIBDIR (holding the shim and dummy vendor DSOs), and
+ * G2M_MUSL_LOADER points at /bin/true so nothing is actually loaded.
+ * G2M_DEBUG prints the final preload list on stderr, and that line is what
+ * the assertions inspect.
+ */
+static int write_file(const char *path, const void *data, size_t len,
+		      mode_t mode)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+
+	if (fd < 0)
+		return -1;
+	if (len && write(fd, data, len) != (ssize_t)len) {
+		close(fd);
+		return -1;
+	}
+	return close(fd);
+}
+
+static void dummy_lib(const char *dir, const char *name)
+{
+	char path[2048];
+
+	snprintf(path, sizeof path, "%s/%s", dir, name);
+	CHECK(write_file(path, "", 0, 0644) == 0);
+}
+
+static void remove_lib(const char *dir, const char *name)
+{
+	char path[2048];
+
+	snprintf(path, sizeof path, "%s/%s", dir, name);
+	unlink(path);
+}
+
+/* A minimal ET_EXEC with a PT_LOAD, a PT_DYNAMIC and DT_NEEDED entries. */
+static size_t build_needed_elf(unsigned char *buf, size_t cap,
+			       const char *const *needed, size_t nneeded)
+{
+	size_t phoff = sizeof(Elf64_Ehdr);
+	size_t doff = (phoff + PH(2) + 7) & ~(size_t)7;
+	size_t dynsz = (nneeded + 3) * sizeof(Elf64_Dyn);
+	size_t soff = (doff + dynsz + 7) & ~(size_t)7;
+	size_t strsz = 1, i, off = 1;
+	Elf64_Dyn *dyn;
+
+	for (i = 0; i < nneeded; i++)
+		strsz += strlen(needed[i]) + 1;
+	if (soff + strsz > cap)
+		return 0;
+	memset(buf, 0, soff + strsz);
+	put_ehdr(buf, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ET_EXEC,
+		 EM_X86_64, 0x400000, phoff, sizeof(Elf64_Phdr), 2);
+	put_phdr(buf + phoff, PT_LOAD, PF_R, 0, 0x400000,
+		 soff + strsz, soff + strsz, 0x1000);
+	put_phdr(buf + phoff + PH(1), PT_DYNAMIC, PF_R, doff, 0x400000 + doff,
+		 dynsz, dynsz, 8);
+	dyn = (Elf64_Dyn *)(buf + doff);
+	for (i = 0; i < nneeded; i++) {
+		dyn->d_tag = DT_NEEDED;
+		dyn->d_un.d_val = off;
+		dyn++;
+		memcpy(buf + soff + off, needed[i], strlen(needed[i]) + 1);
+		off += strlen(needed[i]) + 1;
+	}
+	dyn->d_tag = DT_STRTAB;
+	dyn->d_un.d_ptr = 0x400000 + soff;
+	dyn++;
+	dyn->d_tag = DT_STRSZ;
+	dyn->d_un.d_val = strsz;
+	dyn++;
+	dyn->d_tag = DT_NULL;
+	dyn->d_un.d_val = 0;
+	return soff + strsz;
+}
+
+/* Run the loader with a controlled environment, capturing stderr. */
+static int run_loader_capture(char *const argv[], const char *libdir,
+			      const char *conf, const char *ld_preload,
+			      char *err, size_t errlen)
+{
+	int pfd[2], status = 0;
+	pid_t pid;
+	ssize_t n;
+	size_t off = 0;
+
+	err[0] = 0;
+	if (pipe(pfd) != 0)
+		return -1;
+	pid = fork();
+	if (pid == 0) {
+		close(pfd[0]);
+		if (pfd[1] != 2) {
+			dup2(pfd[1], 2);
+			close(pfd[1]);
+		}
+		setenv("G2M_DEBUG", "1", 1);
+		setenv("G2M_LIBDIR", libdir, 1);
+		setenv("G2M_MUSL_LOADER", "/bin/true", 1);
+		unsetenv("LD_LIBRARY_PATH");
+		if (conf)
+			setenv("G2M_PRELOAD_CONF", conf, 1);
+		else
+			unsetenv("G2M_PRELOAD_CONF");
+		if (ld_preload)
+			setenv("LD_PRELOAD", ld_preload, 1);
+		else
+			unsetenv("LD_PRELOAD");
+		execv(loadpath, argv);
+		_exit(127);
+	}
+	close(pfd[1]);
+	if (pid < 0) {
+		close(pfd[0]);
+		return -1;
+	}
+	if (wait_timeout(pid, &status)) {
+		close(pfd[0]);
+		return -2;
+	}
+	while (off + 1 < errlen &&
+	       (n = read(pfd[0], err + off, errlen - 1 - off)) > 0)
+		off += (size_t)n;
+	err[off] = 0;
+	close(pfd[0]);
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* Copy the "preload: ..." debug line out of the captured stderr. */
+static int get_preload_list(const char *err, char *out, size_t outlen)
+{
+	const char *p = strstr(err, "preload: ");
+	size_t n = 0;
+
+	out[0] = 0;
+	if (!p)
+		return 0;
+	p += strlen("preload: ");
+	while (*p && *p != '\n' && n + 1 < outlen)
+		out[n++] = *p++;
+	out[n] = 0;
+	return 1;
+}
+
+/* Count entries whose basename is NAME in a ':'-separated preload list. */
+static int preload_count(const char *list, const char *name)
+{
+	size_t nl = strlen(name);
+	int count = 0;
+
+	while (list && *list) {
+		const char *end = strchr(list, ':');
+		size_t len = end ? (size_t)(end - list) : strlen(list);
+		const char *base = list;
+		size_t i;
+
+		for (i = 0; i < len; i++)
+			if (list[i] == '/')
+				base = list + i + 1;
+		if ((size_t)(list + len - base) == nl &&
+		    !memcmp(base, name, nl))
+			count++;
+		list = end ? end + 1 : NULL;
+	}
+	return count;
+}
+
+static void check_preload_policy(void)
+{
+	char pdir[1024], alt[1024], conf[1024], prog[1024], err[8192];
+	char list[8192], conftext[2048];
+	unsigned char b[4096];
+	static const char *const gl_egl[] = { "libGL.so.1", "libEGL.so.1" };
+	static const char *const gl_only[] = { "libGL.so.1" };
+	static const char *const foo_only[] = { "libfoo.so.1" };
+	char *run[5];
+	size_t n, off;
+	int rc;
+
+	if (access("/bin/true", X_OK) != 0) {
+		fprintf(stderr, "SKIP: /bin/true unavailable\n");
+		return;
+	}
+	snprintf(pdir, sizeof pdir, "%s/policy", tmpdir);
+	snprintf(alt, sizeof alt, "%s/alt", tmpdir);
+	snprintf(conf, sizeof conf, "%s/preload.conf", tmpdir);
+	snprintf(prog, sizeof prog, "%s/needed-elf", tmpdir);
+	CHECK(mkdir(pdir, 0755) == 0);
+	CHECK(mkdir(alt, 0755) == 0);
+	{
+		char shim[2048];
+
+		snprintf(shim, sizeof shim, "%s/libglibc2musl.so.1", pdir);
+		CHECK(write_file(shim, "", 0, 0644) == 0);
+	}
+	dummy_lib(pdir, "libGLX_mesa.so.0");
+	dummy_lib(pdir, "libEGL_mesa.so.0");
+	dummy_lib(pdir, "libgallium-1.0.so");
+	dummy_lib(pdir, "libcustom.so.1");
+	dummy_lib(alt, "libcustom.so.1");
+	run[0] = loadpath;
+	run[1] = prog;
+	run[2] = NULL;
+
+	/* Built-in defaults for libGL.so.1 + libEGL.so.1, no config file. */
+	n = build_needed_elf(b, sizeof b, gl_egl, 2);
+	CHECK(n > 0);
+	CHECK(write_file(prog, b, n, 0755) == 0);
+	rc = run_loader_capture(run, pdir, "/nonexistent-g2m-preload.conf",
+				NULL, err, sizeof err);
+	CHECK(rc == 0);
+	CHECK(get_preload_list(err, list, sizeof list));
+	CHECK(preload_count(list, "libglibc2musl.so.1") == 1);
+	CHECK(preload_count(list, "libGLX_mesa.so.0") == 1);
+	CHECK(preload_count(list, "libEGL_mesa.so.0") == 1);
+	CHECK(preload_count(list, "libgallium-1.0.so") == 1);
+	{
+		char *s = strstr(list, "libglibc2musl.so.1");
+		char *v = strstr(list, "libGLX_mesa.so.0");
+		char *e = strstr(list, "libEGL_mesa.so.0");
+		char *g = strstr(list, "libgallium-1.0.so");
+
+		CHECK(s && v && e && g && s < v && v < e && e < g);
+	}
+
+	/* libGL only: no EGL vendor lib.  A matching inherited preload is
+	 * not duplicated, and policy libs precede inherited LD_PRELOAD. */
+	n = build_needed_elf(b, sizeof b, gl_only, 1);
+	CHECK(write_file(prog, b, n, 0755) == 0);
+	rc = run_loader_capture(run, pdir, conf,
+				"libgallium-1.0.so:libinherited.so.1",
+				err, sizeof err);
+	CHECK(rc == 0);
+	CHECK(get_preload_list(err, list, sizeof list));
+	CHECK(preload_count(list, "libGLX_mesa.so.0") == 1);
+	CHECK(preload_count(list, "libEGL_mesa.so.0") == 0);
+	CHECK(preload_count(list, "libgallium-1.0.so") == 1);
+	{
+		char *v = strstr(list, "libGLX_mesa.so.0");
+		char *i = strstr(list, "libinherited.so.1");
+
+		CHECK(v && i && v < i);
+	}
+
+	/* An unresolvable candidate is skipped, not injected. */
+	remove_lib(pdir, "libGLX_mesa.so.0");
+	rc = run_loader_capture(run, pdir, conf, NULL, err, sizeof err);
+	CHECK(rc == 0);
+	CHECK(get_preload_list(err, list, sizeof list));
+	CHECK(preload_count(list, "libGLX_mesa.so.0") == 0);
+	CHECK(preload_count(list, "libgallium-1.0.so") == 1);
+	dummy_lib(pdir, "libGLX_mesa.so.0");
+
+	/* Valid config rule plus malformed/hostile lines that must not
+	 * reach the preload list (bad separators, extra tokens, dot names,
+	 * comments, missing files and an over-long line). */
+	off = (size_t)snprintf(conftext, sizeof conftext,
+		"# comment\n"
+		"needed libfoo.so -> preload libcustom.so.1\n"
+		"needed libfoo.so -> preload ../evil.so\n"
+		"needed libfoo.so -> preload bad:name.so\n"
+		"needed libfoo.so -> preload bad name.so\n"
+		"needed libfoo.so -> preload .\n"
+		"needed libfoo.so -> preload ..\n"
+		"needed libfoo.so -> preload\n"
+		"preload libwrong.so.1\n"
+		"needed libfoo.so preload libwrong2.so.1\n"
+		"needed libfoo.so -> preload libextra.so.1 trailing\n"
+		"needed libfoo.so -> preload libmissing.so.1\n"
+		"needed libfoo.so -> preload libtoolong.so.1 ");
+	while (off + 1 < sizeof conftext && off < 1500)
+		conftext[off++] = 'A';
+	conftext[off++] = '\n';
+	conftext[off] = 0;
+	CHECK(write_file(conf, conftext, off, 0644) == 0);
+	n = build_needed_elf(b, sizeof b, foo_only, 1);
+	CHECK(write_file(prog, b, n, 0755) == 0);
+	rc = run_loader_capture(run, pdir, conf, NULL, err, sizeof err);
+	CHECK(rc == 0);
+	CHECK(get_preload_list(err, list, sizeof list));
+	CHECK(preload_count(list, "libcustom.so.1") == 1);
+	CHECK(strstr(list, "evil") == NULL);
+	CHECK(strstr(list, "bad") == NULL);
+	CHECK(strstr(list, "libwrong") == NULL);
+	CHECK(strstr(list, "libextra") == NULL);
+	CHECK(strstr(list, "libmissing") == NULL);
+	CHECK(strstr(list, "libtoolong") == NULL);
+
+	/* An empty G2M_PRELOAD_CONF disables the file: defaults only. */
+	rc = run_loader_capture(run, pdir, "", NULL, err, sizeof err);
+	CHECK(rc == 0);
+	CHECK(get_preload_list(err, list, sizeof list));
+	CHECK(preload_count(list, "libcustom.so.1") == 0);
+
+	/* Rules resolve on the library path the stub passes on, and only
+	 * there: --library-path reaches the alternate directory, without
+	 * it the same rule finds nothing. */
+	remove_lib(pdir, "libcustom.so.1");
+	run[1] = "--library-path";
+	run[2] = alt;
+	run[3] = prog;
+	run[4] = NULL;
+	rc = run_loader_capture(run, pdir, conf, NULL, err, sizeof err);
+	CHECK(rc == 0);
+	CHECK(get_preload_list(err, list, sizeof list));
+	CHECK(preload_count(list, "libcustom.so.1") == 1);
+	run[1] = prog;
+	run[2] = NULL;
+	rc = run_loader_capture(run, pdir, conf, NULL, err, sizeof err);
+	CHECK(rc == 0);
+	CHECK(get_preload_list(err, list, sizeof list));
+	CHECK(preload_count(list, "libcustom.so.1") == 0);
+
+	remove_lib(pdir, "libGLX_mesa.so.0");
+	remove_lib(pdir, "libEGL_mesa.so.0");
+	remove_lib(pdir, "libgallium-1.0.so");
+	remove_lib(alt, "libcustom.so.1");
+	{
+		char shim[2048];
+
+		snprintf(shim, sizeof shim, "%s/libglibc2musl.so.1", pdir);
+		unlink(shim);
+	}
+	unlink(conf);
+	unlink(prog);
+	rmdir(pdir);
+	rmdir(alt);
+}
+
 int main(void)
 {
 	unsigned char b[8192];
@@ -853,6 +1186,7 @@ int main(void)
 	}
 
 	check_preloader_handoff();
+	check_preload_policy();
 
 	/* argv[0] == "" with --help must not crash. */
 	rc = run_argv(argv0, &hang, &sig);

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added policy-driven auto-preload to the loader for libraries that need initial-exec TLS.
 - Composed the loader stub with preloader-style start-ups, hardened /proc/self/maps parsing, and fixed SSE stack alignment in __cpu_indicator_init.
 - Virtualized realpath of /proc/self/exe so Wine can locate its own directory under the shim.
 - Added the fenv family, i386 strtof128/strfromf128 without tf helpers, and AT_EXECFN virtualization.
