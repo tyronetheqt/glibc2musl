@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added opt-in glibc constructor arguments (G2M_INIT_ARRAY_ARGS), a glibc-shaped robust mutex list, true __libc_argv, and __res_search.
 - Added an in-memory IRELATIVE/IFUNC rewriter for dlopen'd glibc DSOs (G2M_IRELATIVE=0 disables it).
 - Added policy-driven auto-preload to the loader for libraries that need initial-exec TLS.
 - Composed the loader stub with preloader-style start-ups, hardened /proc/self/maps parsing, and fixed SSE stack alignment in __cpu_indicator_init.

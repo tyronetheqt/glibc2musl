@@ -1163,6 +1163,19 @@ __res_query(const char *name, int class, int type, unsigned char *answer,
 	return res_query(name, class, type, answer, anslen);
 }
 
+/*
+ * glibc exports classic res_search under the double-underscore name as a
+ * libresolv compatibility symbol (GLIBC_2.2); its headers never redirect
+ * res_search itself.  musl implements the same search-list algorithm, so
+ * delegate to it.
+ */
+G2M_EXPORT int
+__res_search(const char *name, int class, int type, unsigned char *answer,
+	     int anslen)
+{
+	return res_search(name, class, type, answer, anslen);
+}
+
 G2M_EXPORT int
 __res_send(const unsigned char *msg, int msglen, unsigned char *answer,
 	   int anslen)

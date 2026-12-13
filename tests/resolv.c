@@ -341,6 +341,35 @@ test_nsaddr(void)
 	__res_iclose(st, 1);
 }
 
+/*
+ * glibc also exports the classic res_search entry point under its internal
+ * double-underscore name.  Use an over-long name so both functions fail in
+ * query construction, without touching the network.
+ */
+static void
+test_res_search_alias(void)
+{
+	typedef int (*res_search_fn)(const char *, int, int,
+				     unsigned char *, int);
+	res_search_fn p_res_search;
+	unsigned char answer[512];
+	char bad[NS_MAXDNAME + 8];
+	int a, b;
+
+	p_res_search = (res_search_fn)dlsym(RTLD_DEFAULT, "__res_search");
+	CHECK(p_res_search != NULL);
+	if (!p_res_search)
+		return;
+	memset(bad, 'a', sizeof bad - 1);
+	bad[sizeof bad - 1] = '\0';
+	errno = 0;
+	a = res_search(bad, ns_c_in, ns_t_a, answer, sizeof answer);
+	errno = 0;
+	b = p_res_search(bad, ns_c_in, ns_t_a, answer, sizeof answer);
+	CHECK(a == b);
+	CHECK(a == -1);
+}
+
 static void
 test_context(void)
 {
@@ -788,6 +817,7 @@ int main(void)
 	test_dn();
 	test_name_checks();
 	test_nsaddr();
+	test_res_search_alias();
 	test_context();
 	test_query_helpers();
 	test_mkquery();

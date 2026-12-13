@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -1089,6 +1090,69 @@ static void test_robust(void)
 }
 
 /*
+ * Chromium validates the kernel robust list before using it: it calls
+ * get_robust_list for the current thread and requires glibc's shape
+ * (three words, futex_offset = __lock - __list.__next).  It also relies on
+ * the doubly-linked list invariant when enqueueing its own mutexes.  Hold
+ * a robust mutex through the shim and check the glibc-shaped list.
+ */
+struct g2m_robust_list_head {
+	void *list;
+	long futex_offset;
+	void *pending;
+};
+
+static void test_robust_list_shape(void)
+{
+	struct g2m_robust_list_head *head = NULL;
+	size_t len = 0;
+	pthread_mutex_t m, m2;
+	pthread_mutexattr_t a;
+	char *node;
+	long expected = -(long)offsetof(pthread_mutex_t,
+					__data.__list.__next);
+
+	note("test_robust_list_shape");
+	CHECK(syscall(SYS_get_robust_list, 0, &head, &len) == 0);
+	CHECK(head != NULL);
+	CHECK(len == sizeof *head);
+	if (!head || len != sizeof *head)
+		return;
+	CHECK(head->futex_offset == expected);
+	CHECK(head->list == &head->list);
+
+	CHECK(pthread_mutexattr_init(&a) == 0);
+	CHECK(pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST) == 0);
+	CHECK(pthread_mutex_init(&m, &a) == 0);
+	CHECK(pthread_mutex_init(&m2, &a) == 0);
+	CHECK(pthread_mutexattr_destroy(&a) == 0);
+
+	CHECK(pthread_mutex_lock(&m) == 0);
+	node = (char *)&m + offsetof(pthread_mutex_t, __data.__list.__next);
+	CHECK(head->list == node);
+	CHECK(((void **)node)[-1] == &head->list);
+	CHECK((char *)head->list + head->futex_offset == (char *)&m);
+
+	/* A second lock nests; unlocking out of order must keep the
+	   doubly-linked list sound. */
+	CHECK(pthread_mutex_lock(&m2) == 0);
+	CHECK(head->list == (char *)&m2
+			    + offsetof(pthread_mutex_t, __data.__list.__next));
+	CHECK(((void **)head->list)[-1] == &head->list);
+	CHECK(((void **)head->list)[0] == node);
+	CHECK(((void **)node)[-1] == head->list);
+	CHECK(pthread_mutex_unlock(&m) == 0);
+	CHECK(head->list == (char *)&m2
+			    + offsetof(pthread_mutex_t, __data.__list.__next));
+	CHECK(((void **)head->list)[0] == &head->list);
+	CHECK(pthread_mutex_unlock(&m2) == 0);
+	CHECK(head->list == &head->list);
+
+	CHECK(pthread_mutex_destroy(&m) == 0);
+	CHECK(pthread_mutex_destroy(&m2) == 0);
+}
+
+/*
  * A fork child inherits the parent's TLS, tid cache included, but has its own
  * kernel tid.  The atfork child handler must clear the cache, or the owner
  * mirror would report the parent's tid in the child.  A second thread keeps
@@ -1693,6 +1757,7 @@ int main(void)
 	test_destroy();
 	test_pshared_rejected();
 	test_robust();
+	test_robust_list_shape();
 	test_concurrent_registry();
 	test_fork_tid();
 	test_many_objects();

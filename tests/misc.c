@@ -445,7 +445,46 @@ static int check_time64_entries(void)
 	return 0;
 }
 
-int main(void)
+/*
+ * __libc_argv must expose the application's real argv, not the loader
+ * invocation that /proc/self/cmdline still shows.  It is the same array
+ * main() received, and __libc_stack_end is the initial stack pointer
+ * (the address of argc), as in glibc.  glibc keeps all three in ld.so, so
+ * the test resolves them at run time.
+ */
+static int check_libc_argv(int argc, char **argv)
+{
+	char exe[512];
+	const char *base, *base_exe;
+	int *libc_argc;
+	char ***libc_argv;
+	void **stack_end;
+	ssize_t n;
+
+	libc_argc = (int *)dlsym(RTLD_DEFAULT, "__libc_argc");
+	libc_argv = (char ***)dlsym(RTLD_DEFAULT, "__libc_argv");
+	if (!libc_argc || !libc_argv) return 199;
+	if (*libc_argc != argc) return 200;
+	if (*libc_argv != argv) return 201;
+	if (argc < 1 || !argv[0]) return 202;
+	if (strstr(argv[0], "ld-musl") || strstr(argv[0], "ld-linux"))
+		return 203;
+	if (argv[argc] != NULL) return 204;
+	stack_end = (void **)dlsym(RTLD_DEFAULT, "__libc_stack_end");
+	if (!stack_end || *stack_end != (void *)&argv[-1]) return 205;
+
+	n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+	if (n <= 0) return 206;
+	exe[n] = '\0';
+	base = strrchr(argv[0], '/');
+	base = base ? base + 1 : argv[0];
+	base_exe = strrchr(exe, '/');
+	base_exe = base_exe ? base_exe + 1 : exe;
+	if (strcmp(base, base_exe) != 0) return 207;
+	return 0;
+}
+
+int main(int argc, char **argv)
 {
 	char *c = canonicalize_file_name("/tmp/..");
 	char *d;
@@ -454,6 +493,9 @@ int main(void)
 	int rc;
 	void *(*libc_dlopen_mode)(const char *, int);
 	void *(*libc_dlsym)(void *, const char *);
+
+	rc = check_libc_argv(argc, argv);
+	if (rc) return rc;
 
 	if (!c) return 1;
 	if (strcmp(c, "/") != 0) return 2;

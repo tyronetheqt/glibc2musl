@@ -69,6 +69,91 @@ struct r_debug_g2m {
 };
 G2M_EXPORT struct r_debug_g2m _r_debug = { 1, 0, 0, 0, 0 };
 
+/*
+ * The initial process stack is laid out as
+ *
+ *   argc, argv[0..argc-1], NULL, envp[0..], NULL, auxv pairs, AT_NULL, strings
+ *
+ * When a glibc program is started through the loader stub, the loader
+ * rewrites argc/argv in place so that they describe the application (its own
+ * options are dropped), but it exports no pointer to them.  /proc/self/cmdline
+ * still contains the loader invocation, so it cannot be used.
+ *
+ * AT_RANDOM points into the string area above the auxiliary vector.  Walk
+ * down to the vector, then down past the environment block to argv's NULL
+ * terminator, and finally locate argc by its self-describing value.  Every
+ * word read lies in the initial stack mapping, which is alive for the whole
+ * process (also when the shim is dlopen()ed later).
+ *
+ * Returns 1 and fills ARGCP, ARGVP and ARGCP_ADDR on success.
+ */
+static int g2m_initial_argc_argv(int *argcp, char ***argvp, void **argcp_addr)
+{
+	uintptr_t random = (uintptr_t)getauxval(AT_RANDOM);
+	uintptr_t q, auxv, limit;
+	size_t *p;
+	int argc;
+
+	if (random == 0)
+		return 0;
+
+	/* The search is bounded to 1 MiB below the string area.  */
+	limit = random > (1u << 20) ? random - (1u << 20) : 0;
+
+	/* Locate the AT_RANDOM pair.  Stack words are pointer-aligned.  */
+	for (q = random & ~(uintptr_t)(sizeof(uintptr_t) - 1);
+	     q > limit + 2 * sizeof(uintptr_t);
+	     q -= sizeof(uintptr_t))
+		if (((size_t *)q)[0] == AT_RANDOM
+		    && ((size_t *)q)[1] == random)
+			break;
+	if (q <= limit + 2 * sizeof(uintptr_t))
+		return 0;
+
+	/* Walk up (in address order) to the first auxiliary vector pair.
+	   The word before it is the environment block's NULL terminator.  */
+	for (auxv = q; auxv >= limit + 2 * sizeof(uintptr_t);
+	     auxv -= 2 * sizeof(uintptr_t)) {
+		size_t type = ((size_t *)auxv)[-2];
+
+		if (type == AT_NULL || type > 63)
+			break;
+	}
+	if (auxv <= limit + 2 * sizeof(uintptr_t))
+		return 0;
+
+	/* Skip the environment pointers to argv's NULL terminator.  Each
+	   non-NULL entry names a string above the vector, like argv.  */
+	p = (size_t *)auxv - 2;
+	while (p > (size_t *)limit && *p != 0) {
+		if ((uintptr_t)*p <= auxv
+		    || (uintptr_t)*p >= random + (1u << 20))
+			return 0;
+		p--;
+	}
+	if (*p != 0)
+		return 0;
+
+	/* argc is the small word just below argv[0], and equals the number
+	   of argv entries above it.  Validate the candidate's argv[0] as a
+	   pointer into the string area to reject stray stack values.  */
+	for (argc = 1; argc < 4096; argc++) {
+		char *arg0;
+
+		if (p[-(argc + 1)] != (size_t)argc)
+			continue;
+		arg0 = (char *)((char **)p)[-argc];
+		if ((uintptr_t)arg0 <= auxv
+		    || (uintptr_t)arg0 >= random + (1u << 20))
+			continue;
+		*argcp = argc;
+		*argvp = (char **)(p - argc);
+		*argcp_addr = (void *)(p - argc - 1);
+		return 1;
+	}
+	return 0;
+}
+
 static void g2m_init(void) __attribute__((constructor(101)));
 
 static void g2m_init(void)
@@ -78,6 +163,7 @@ static void g2m_init(void)
 	char *p, *end;
 	int argc = 0;
 	char **argv;
+	void *argc_addr = NULL;
 
 	/*
 	 * Match musl's libc.secure rule (see __libc_start_main.c): the
@@ -89,42 +175,54 @@ static void g2m_init(void)
 	__libc_enable_secure = getauxval(AT_SECURE) != 0
 		|| getuid() != geteuid() || getgid() != getegid();
 
-	/* Reconstruct argc/argv for the few libraries that read them. */
-	n = 0;
-	{
-		int fd = open("/proc/self/cmdline", O_RDONLY);
-		if (fd >= 0) {
-			n = read(fd, buf, sizeof buf - 1);
-			close(fd);
-		}
-	}
-	if (n > 0) {
-		buf[n] = 0;
-		for (p = buf, end = buf + n; p < end; p += strlen(p) + 1)
-			argc++;
-		argv = calloc((size_t)argc + 1, sizeof(char *));
-		if (argv) {
-			int i = 0;
-			for (p = buf; p < end; p += strlen(p) + 1) {
-				argv[i] = strdup(p);
-				if (!argv[i])
-					break;
-				i++;
+	/* Reconstruct argc/argv for the few libraries that read them.  The
+	   initial stack is authoritative; /proc/self/cmdline is only a last
+	   resort for environments without an auxiliary vector.  */
+	if (!g2m_initial_argc_argv(&argc, &argv, &argc_addr)) {
+		n = 0;
+		{
+			int fd = open("/proc/self/cmdline", O_RDONLY);
+
+			if (fd >= 0) {
+				n = read(fd, buf, sizeof buf - 1);
+				close(fd);
 			}
-			argv[i] = 0;
-			argc = i;
 		}
-	} else {
-		argc = 0;
-		argv = calloc(1, sizeof(char *));
+		if (n > 0) {
+			buf[n] = 0;
+			for (p = buf, end = buf + n; p < end;
+			     p += strlen(p) + 1)
+				argc++;
+			argv = calloc((size_t)argc + 1, sizeof(char *));
+			if (argv) {
+				int i = 0;
+
+				for (p = buf; p < end; p += strlen(p) + 1) {
+					argv[i] = strdup(p);
+					if (!argv[i])
+						break;
+					i++;
+				}
+				argv[i] = 0;
+				argc = i;
+			}
+		} else {
+			argc = 0;
+			argv = calloc(1, sizeof(char *));
+		}
 	}
 	__libc_argc = argc;
 	__libc_argv = argv;
 	_dl_argv = argv;
-	/* The initial environment block lives at the top of the stack.
-	 * environ is a good conservative upper bound for stack checks. */
-	__libc_stack_end = (void *)environ;
-	if (!__libc_stack_end) __libc_stack_end = __builtin_frame_address(0);
+	/* glibc's __libc_stack_end is the initial stack pointer, i.e. the
+	   address of argc.  For the fallback there is no better bound than
+	   the environment block.  */
+	if (argc_addr)
+		__libc_stack_end = argc_addr;
+	else
+		__libc_stack_end = (void *)environ;
+	if (!__libc_stack_end)
+		__libc_stack_end = __builtin_frame_address(0);
 }
 
 /* ---- strerror_r ABI -------------------------------------------------- */

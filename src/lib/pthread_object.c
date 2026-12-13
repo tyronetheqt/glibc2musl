@@ -1222,6 +1222,323 @@ static int g2m_shadow_released(const pthread_mutex_t *shadow)
 	return lock == 0;
 }
 
+/* ---- glibc-shaped robust list ---------------------------------------- */
+
+/*
+ * The kernel robust list is per thread and shared by every robust mutex
+ * implementation in the process.  glibc consumers (Chromium) call
+ * get_robust_list(0, ...) and require glibc's shape: a three-word
+ * robust_list_head whose futex_offset is
+ * offsetof(pthread_mutex_t, __data.__lock) -
+ * offsetof(pthread_mutex_t, __data.__list.__next)
+ * (-0x20 on x86-64, -0x14 on i386), with entries at
+ * &mutex->__data.__list.__next.
+ *
+ * musl registers a different head: its entries live at &mutex->_m_next and
+ * its offset is &_m_lock - &_m_next (-0x1c on x86-64).  Shadow mutexes are
+ * musl objects, and when musl's head is the registered one those entries
+ * become visible to the kernel and to glibc's introspectors with the wrong
+ * layout.
+ *
+ * The shim therefore registers its own glibc-shaped head for each thread
+ * and keeps glibc-shaped entries for shadow-backed robust mutexes.  The
+ * kernel marks the glibc __lock word when an owner dies; the shim transfers
+ * that state to the shadow's lock word so musl's EOWNERDEAD/consistent
+ * recovery still applies.  musl's private robust bookkeeping is userspace
+ * only and keeps working; a musl caller's process-shared robust mutex would
+ * register musl's head over this one, which no single per-thread list can
+ * combine with a glibc-shaped one.
+ */
+#if G2M_WORDSIZE == 64
+#define G2M_GLIBC_LIST_OFFSET 32
+#define G2M_GLIBC_FUTEX_OFFSET (-32L)
+#else
+#define G2M_GLIBC_LIST_OFFSET 20
+#define G2M_GLIBC_FUTEX_OFFSET (-20L)
+#endif
+
+#define G2M_FUTEX_OWNER_DIED 0x40000000
+#define G2M_FUTEX_TID_MASK 0x3fffffff
+
+/* glibc's magic __owner values while a robust mutex is not usable.  */
+#define G2M_MUTEX_INCONSISTENT INT_MAX
+#define G2M_MUTEX_NOTRECOVERABLE (INT_MAX - 1)
+
+/* musl mutex fields by byte offset: _m_type, _m_lock, _m_count.  */
+#define G2M_MUSL_MUTEX_LOCK 4
+#define G2M_MUSL_MUTEX_COUNT 20
+
+_Static_assert(offsetof(struct g2m_glibc_mutex, owner) + sizeof(int)
+	       <= G2M_GLIBC_LIST_OFFSET,
+	       "glibc mutex __owner precedes __list");
+
+/*
+ * The kernel-visible head.  glibc's circular list uses the __prev field of a
+ * sentinel element immediately before the head, so keep that layout: the
+ * address passed to set_robust_list is &list, and sentinel_prev is at
+ * &list - sizeof(void *).
+ */
+struct g2m_robust_head {
+	void *sentinel_prev;
+	void *list;
+	long futex_offset;
+	void *list_op_pending;
+};
+
+struct g2m_kernel_robust_head {
+	void *list;
+	long futex_offset;
+	void *list_op_pending;
+};
+
+static __thread struct g2m_robust_head g2m_robust_head;
+static __thread int g2m_robust_installed;
+
+static int g2m_word_load(const void *p)
+{
+	int v;
+
+	memcpy(&v, p, sizeof v);
+	return v;
+}
+
+static void g2m_word_store(void *p, int v)
+{
+	memcpy(p, &v, sizeof v);
+}
+
+static void g2m_robust_reset(void)
+{
+	g2m_robust_head.sentinel_prev = &g2m_robust_head.list;
+	g2m_robust_head.list = &g2m_robust_head.list;
+	g2m_robust_head.futex_offset = G2M_GLIBC_FUTEX_OFFSET;
+	g2m_robust_head.list_op_pending = NULL;
+}
+
+static void g2m_robust_install(void)
+{
+	if (g2m_robust_installed)
+		return;
+	g2m_robust_reset();
+	if (syscall(SYS_set_robust_list, &g2m_robust_head.list,
+		    sizeof(struct g2m_kernel_robust_head)) == 0)
+		g2m_robust_installed = 1;
+}
+
+/* Is NODE already linked into this thread's glibc-shaped list?  */
+static int g2m_robust_listed(const void *node)
+{
+	void *p = g2m_robust_head.list;
+
+	while (p != &g2m_robust_head.list) {
+		if (p == node)
+			return 1;
+		p = *(void **)p;
+	}
+	return 0;
+}
+
+/* Enqueue M as a glibc-layout robust entry.  M's __lock word must already
+ * hold the owning tid. */
+static void g2m_robust_enqueue(pthread_mutex_t *m)
+{
+	char *node = (char *)m + G2M_GLIBC_LIST_OFFSET;
+	void **head = &g2m_robust_head.list;
+	void *old = *head;
+
+	*(void **)((char *)old - sizeof(void *)) = node;
+	((void **)node)[-1] = head;
+	((void **)node)[0] = old;
+	__asm__ __volatile__("" ::: "memory");
+	*head = node;
+}
+
+/* Remove M's entry from this thread's list.  Handles any position, not
+ * just the most recent entry. */
+static void g2m_robust_dequeue(pthread_mutex_t *m)
+{
+	char *node = (char *)m + G2M_GLIBC_LIST_OFFSET;
+	void *next = ((void **)node)[0];
+	void *prev = ((void **)node)[-1];
+
+	if (!next || !prev || !g2m_robust_listed(node))
+		return;
+	*(void **)((char *)next - sizeof(void *)) = prev;
+	*(void **)prev = next;
+	((void **)node)[0] = NULL;
+	((void **)node)[-1] = NULL;
+}
+
+/*
+ * The kernel marked the glibc __lock word, because that is where the
+ * glibc-shaped entry points.  Transfer the owner-died state to the shadow's
+ * musl lock word so musl's own recovery path returns EOWNERDEAD and makes
+ * pthread_mutex_consistent work.
+ */
+static void g2m_robust_help_shadow(pthread_mutex_t *m, pthread_mutex_t *shadow)
+{
+	int glibc_lock = g2m_word_load((char *)m);
+	int shadow_lock;
+
+	if (!(glibc_lock & G2M_FUTEX_OWNER_DIED))
+		return;
+	shadow_lock = g2m_word_load((char *)shadow + G2M_MUSL_MUTEX_LOCK);
+	if ((shadow_lock & G2M_FUTEX_TID_MASK)
+	    && !(shadow_lock & G2M_FUTEX_OWNER_DIED))
+		__atomic_compare_exchange_n(
+			(int *)((char *)shadow + G2M_MUSL_MUTEX_LOCK),
+			&shadow_lock, shadow_lock | G2M_FUTEX_OWNER_DIED,
+			0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* Record ownership of a shadow-backed robust mutex in the glibc-shaped
+ * list.  A recursive re-lock already has its entry; FORCE covers a lock
+ * that recovered from EOWNERDEAD, where the old tid may even be reused. */
+static void g2m_robust_record(pthread_mutex_t *m, int force)
+{
+	int tid = g2m_thread_gettid();
+
+	if (!force && (g2m_word_load((char *)m) & G2M_FUTEX_TID_MASK) == tid)
+		return;
+	/* Publish the pending entry first so the kernel handles the lock
+	 * even if this thread dies between taking it and linking it. */
+	g2m_robust_head.list_op_pending =
+		(char *)m + G2M_GLIBC_LIST_OFFSET;
+	__asm__ __volatile__("" ::: "memory");
+	g2m_word_store((char *)m, tid);
+	if (!g2m_robust_listed((char *)m + G2M_GLIBC_LIST_OFFSET))
+		g2m_robust_enqueue(m);
+	__asm__ __volatile__("" ::: "memory");
+	g2m_robust_head.list_op_pending = NULL;
+}
+
+static int g2m_robust_lock(struct g2m_mutex_slot *slot, pthread_mutex_t *m)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int ret;
+
+	g2m_robust_install();
+	g2m_robust_help_shadow(m, &slot->shadow);
+	ret = r->mutex_lock(&slot->shadow);
+	if (ret == 0 || ret == EOWNERDEAD) {
+		if (ret == EOWNERDEAD)
+			g2m_word_store((char *)m
+				       + offsetof(struct g2m_glibc_mutex, owner),
+				       G2M_MUTEX_INCONSISTENT);
+		else
+			g2m_mirror_owner(m, 1);
+		g2m_robust_record(m, ret == EOWNERDEAD);
+	}
+	return ret;
+}
+
+static int g2m_robust_trylock(struct g2m_mutex_slot *slot, pthread_mutex_t *m)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int ret;
+
+	g2m_robust_install();
+	g2m_robust_help_shadow(m, &slot->shadow);
+	ret = r->mutex_trylock(&slot->shadow);
+	if (ret == 0 || ret == EOWNERDEAD) {
+		if (ret == EOWNERDEAD)
+			g2m_word_store((char *)m
+				       + offsetof(struct g2m_glibc_mutex, owner),
+				       G2M_MUTEX_INCONSISTENT);
+		else
+			g2m_mirror_owner(m, 1);
+		g2m_robust_record(m, ret == EOWNERDEAD);
+	}
+	return ret;
+}
+
+static int g2m_robust_timedlock(struct g2m_mutex_slot *slot,
+			       pthread_mutex_t *m,
+			       const struct timespec *abstime)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int ret;
+
+	g2m_robust_install();
+	g2m_robust_help_shadow(m, &slot->shadow);
+	ret = r->mutex_timedlock(&slot->shadow, abstime);
+	if (ret == 0 || ret == EOWNERDEAD) {
+		if (ret == EOWNERDEAD)
+			g2m_word_store((char *)m
+				       + offsetof(struct g2m_glibc_mutex, owner),
+				       G2M_MUTEX_INCONSISTENT);
+		else
+			g2m_mirror_owner(m, 1);
+		g2m_robust_record(m, ret == EOWNERDEAD);
+	}
+	return ret;
+}
+
+static int g2m_robust_unlock(struct g2m_mutex_slot *slot, pthread_mutex_t *m)
+{
+	struct g2m_real_pthread *r = g2m_real();
+	int tid = g2m_thread_gettid();
+	int lock = g2m_word_load((char *)m);
+	int shadow_lock =
+		g2m_word_load((char *)&slot->shadow + G2M_MUSL_MUTEX_LOCK);
+	int type = g2m_word_load(&slot->shadow);
+	int count = g2m_word_load((char *)&slot->shadow + G2M_MUSL_MUTEX_COUNT);
+	int partial = (type & 3) == PTHREAD_MUTEX_RECURSIVE && count != 0;
+
+	if ((lock & G2M_FUTEX_TID_MASK) == tid) {
+		if (partial) {
+			/* glibc reports a recursive mutex that is still
+			   inconsistent after the count drops as
+			   unrecoverable. */
+			int ret = r->mutex_unlock(&slot->shadow);
+
+			if (ret == 0 && (shadow_lock & G2M_FUTEX_OWNER_DIED))
+				return ENOTRECOVERABLE;
+			return ret;
+		}
+		{
+			int inconsistent =
+				(shadow_lock & G2M_FUTEX_OWNER_DIED) != 0;
+
+			g2m_robust_dequeue(m);
+			g2m_word_store((char *)m, 0);
+			if (inconsistent)
+				g2m_word_store(
+					(char *)m
+					+ offsetof(struct g2m_glibc_mutex,
+						   owner),
+					G2M_MUTEX_NOTRECOVERABLE);
+			else
+				g2m_mirror_owner(m, 0);
+		}
+	}
+	return r->mutex_unlock(&slot->shadow);
+}
+
+/* A condition wait releases the backing mutex without going through the
+ * mutex entry points, so take the glibc-shaped entry out first and put it
+ * back after musl re-locks the shadow. */
+static void g2m_robust_cond_depart(pthread_mutex_t *m)
+{
+	if ((g2m_word_load((char *)m) & G2M_FUTEX_TID_MASK)
+	    == g2m_thread_gettid()) {
+		g2m_robust_dequeue(m);
+		g2m_word_store((char *)m, 0);
+	}
+}
+
+static void g2m_robust_cond_return(struct g2m_mutex_slot *slot,
+				  pthread_mutex_t *m)
+{
+	int shadow_lock =
+		g2m_word_load((char *)&slot->shadow + G2M_MUSL_MUTEX_LOCK);
+
+	if ((shadow_lock & G2M_FUTEX_TID_MASK) == g2m_thread_gettid()) {
+		g2m_mirror_owner(m, 1);
+		g2m_robust_record(m, 0);
+	}
+}
+
 /*
  * Helpers shared with pthread_clock.c (same DSO, hidden symbols).  The
  * caller passes the classification of *its own* return address, because a
@@ -1568,9 +1885,10 @@ static int g2m_mutex_lock_impl(pthread_mutex_t *m, int caller_glibc,
 	}
 	g2m_debug_stack_mutex(m, 1, slot, ra);
 	{
-		int ret = r->mutex_lock(&slot->shadow);
+		int ret = slot->robust ? g2m_robust_lock(slot, m)
+				       : r->mutex_lock(&slot->shadow);
 
-		if (ret == 0)
+		if (ret == 0 && !slot->robust)
 			g2m_mirror_owner(m, 1);
 		g2m_debug_recursive_lock(m, slot, ret);
 		return ret;
@@ -1605,9 +1923,10 @@ static int g2m_mutex_trylock_impl(pthread_mutex_t *m, int caller_glibc)
 	if (!slot)
 		return forward ? r->mutex_trylock(m) : err;
 	{
-		int ret = r->mutex_trylock(&slot->shadow);
+		int ret = slot->robust ? g2m_robust_trylock(slot, m)
+				       : r->mutex_trylock(&slot->shadow);
 
-		if (ret == 0)
+		if (ret == 0 && !slot->robust)
 			g2m_mirror_owner(m, 1);
 		return ret;
 	}
@@ -1641,9 +1960,11 @@ static int g2m_mutex_timedlock_impl(pthread_mutex_t *m,
 	if (!slot)
 		return forward ? r->mutex_timedlock(m, abstime) : err;
 	{
-		int ret = r->mutex_timedlock(&slot->shadow, abstime);
+		int ret = slot->robust ? g2m_robust_timedlock(slot, m, abstime)
+				       : r->mutex_timedlock(&slot->shadow,
+							    abstime);
 
-		if (ret == 0)
+		if (ret == 0 && !slot->robust)
 			g2m_mirror_owner(m, 1);
 		return ret;
 	}
@@ -1678,9 +1999,11 @@ static int g2m_mutex_unlock_impl(pthread_mutex_t *m, int caller_glibc)
 	if (!slot)
 		return forward ? r->mutex_unlock(m) : err;
 	{
-		int ret = r->mutex_unlock(&slot->shadow);
+		int ret = slot->robust ? g2m_robust_unlock(slot, m)
+				       : r->mutex_unlock(&slot->shadow);
 
-		if (ret == 0 && g2m_shadow_released(&slot->shadow))
+		if (ret == 0 && !slot->robust
+		    && g2m_shadow_released(&slot->shadow))
 			g2m_mirror_owner(m, 0);
 		return ret;
 	}
@@ -1743,7 +2066,13 @@ G2M_EXPORT int pthread_mutex_consistent(pthread_mutex_t *m)
 	slot = g2m_slot_find((uintptr_t)m);
 	if (!slot)
 		return EINVAL;
-	return r->mutex_consistent(&slot->shadow);
+	{
+		int ret = r->mutex_consistent(&slot->shadow);
+
+		if (ret == 0 && slot->robust)
+			g2m_mirror_owner(m, 1);
+		return ret;
+	}
 }
 
 G2M_EXPORT int pthread_mutex_getprioceiling(const pthread_mutex_t *m,
@@ -1786,7 +2115,8 @@ G2M_EXPORT int pthread_cond_wait(pthread_cond_t *cond,
 				pthread_mutex_t *mutex)
 {
 	pthread_mutex_t *backing;
-	int err;
+	struct g2m_mutex_slot *slot = NULL;
+	int err, ret;
 
 	backing = g2m_cond_backing_at(mutex,
 				      (uintptr_t)__builtin_return_address(0),
@@ -1796,7 +2126,14 @@ G2M_EXPORT int pthread_cond_wait(pthread_cond_t *cond,
 	/* A process-shared cond cannot be paired with a per-process shadow. */
 	if (g2m_cond_shared(cond) && backing != mutex)
 		return ENOTSUP;
-	return g2m_musl_cond_wait(cond, backing);
+	if (backing != mutex)
+		slot = g2m_slot_find((uintptr_t)mutex);
+	if (slot && slot->robust)
+		g2m_robust_cond_depart(mutex);
+	ret = g2m_musl_cond_wait(cond, backing);
+	if (slot && slot->robust)
+		g2m_robust_cond_return(slot, mutex);
+	return ret;
 }
 
 G2M_EXPORT int pthread_cond_timedwait(pthread_cond_t *cond,
@@ -1804,9 +2141,10 @@ G2M_EXPORT int pthread_cond_timedwait(pthread_cond_t *cond,
 				     const struct timespec *abstime)
 {
 	pthread_mutex_t *backing;
+	struct g2m_mutex_slot *slot = NULL;
 	struct timespec ts;
 	uintptr_t ra = (uintptr_t)__builtin_return_address(0);
-	int err;
+	int err, ret;
 
 	backing = g2m_cond_backing_at(mutex, ra, &err);
 	if (!backing)
@@ -1814,7 +2152,14 @@ G2M_EXPORT int pthread_cond_timedwait(pthread_cond_t *cond,
 	if (g2m_cond_shared(cond) && backing != mutex)
 		return ENOTSUP;
 	g2m_timespec_from_caller(abstime, &ts, g2m_caller_is_glibc_cached(ra));
-	return g2m_musl_cond_timedwait(cond, backing, &ts);
+	if (backing != mutex)
+		slot = g2m_slot_find((uintptr_t)mutex);
+	if (slot && slot->robust)
+		g2m_robust_cond_depart(mutex);
+	ret = g2m_musl_cond_timedwait(cond, backing, &ts);
+	if (slot && slot->robust)
+		g2m_robust_cond_return(slot, mutex);
+	return ret;
 }
 
 /*
@@ -1830,9 +2175,10 @@ G2M_EXPORT int __pthread_cond_timedwait64(pthread_cond_t *cond,
 					 const void *abstime)
 {
 	pthread_mutex_t *backing;
+	struct g2m_mutex_slot *slot = NULL;
 	struct timespec ts;
 	uintptr_t ra = (uintptr_t)__builtin_return_address(0);
-	int err;
+	int err, ret;
 
 	backing = g2m_cond_backing_at(mutex, ra, &err);
 	if (!backing)
@@ -1840,7 +2186,14 @@ G2M_EXPORT int __pthread_cond_timedwait64(pthread_cond_t *cond,
 	if (g2m_cond_shared(cond) && backing != mutex)
 		return ENOTSUP;
 	memcpy(&ts, abstime, sizeof ts);
-	return g2m_musl_cond_timedwait(cond, backing, &ts);
+	if (backing != mutex)
+		slot = g2m_slot_find((uintptr_t)mutex);
+	if (slot && slot->robust)
+		g2m_robust_cond_depart(mutex);
+	ret = g2m_musl_cond_timedwait(cond, backing, &ts);
+	if (slot && slot->robust)
+		g2m_robust_cond_return(slot, mutex);
+	return ret;
 }
 
 /* ---- mutex attribute entry points ------------------------------------ */
@@ -3234,6 +3587,41 @@ fail:
 	return e;
 }
 
+struct g2m_thread_start {
+	void *(*entry)(void *);
+	void *arg;
+};
+
+static void *g2m_thread_trampoline(void *p)
+{
+	struct g2m_thread_start *s = p;
+	void *(*entry)(void *) = s->entry;
+	void *arg = s->arg;
+
+	free(s);
+	/* Install the glibc-shaped robust head before any application code
+	 * can inspect it through get_robust_list. */
+	g2m_robust_install();
+	return entry(arg);
+}
+
+static int g2m_create_wrapped(struct g2m_real_pthread *r, pthread_t *t,
+			      const pthread_attr_t *attr,
+			      void *(*entry)(void *), void *arg)
+{
+	struct g2m_thread_start *s = malloc(sizeof *s);
+	int e;
+
+	if (!s)
+		return ENOMEM;
+	s->entry = entry;
+	s->arg = arg;
+	e = r->create(t, attr, g2m_thread_trampoline, s);
+	if (e)
+		free(s);
+	return e;
+}
+
 static int g2m_create_impl(pthread_t *t, const pthread_attr_t *attr,
 			   void *(*entry)(void *), void *arg,
 			   int caller_glibc)
@@ -3248,7 +3636,7 @@ static int g2m_create_impl(pthread_t *t, const pthread_attr_t *attr,
 		e = g2m_glibc_attr_to_musl(attr, &local);
 		if (e)
 			return e;
-		e = r->create(t, &local, entry, arg);
+		e = g2m_create_wrapped(r, t, &local, entry, arg);
 		r->thread_attr_destroy(&local);
 		return e;
 	}
@@ -3256,7 +3644,7 @@ static int g2m_create_impl(pthread_t *t, const pthread_attr_t *attr,
 	if (!e)
 		e = r->thread_attr_setstacksize(&local, g2m_glibc_stacksize());
 	if (!e)
-		e = r->create(t, &local, entry, arg);
+		e = g2m_create_wrapped(r, t, &local, entry, arg);
 	r->thread_attr_destroy(&local);
 	return e;
 }
@@ -3432,6 +3820,14 @@ static void g2m_atfork_child(void)
 		__atomic_store_n(&g2m_real_state, 0, __ATOMIC_RELEASE);
 	g2m_tid_cache = 0;
 	g2m_tid_cache_page = 0;
+	/* The child inherits no ownership of robust mutexes.  The kernel
+	 * resets the registered list across fork, so rebuild the
+	 * glibc-shaped head and register it again. */
+	if (g2m_robust_installed) {
+		g2m_robust_reset();
+		syscall(SYS_set_robust_list, &g2m_robust_head.list,
+			sizeof(struct g2m_kernel_robust_head));
+	}
 }
 
 __attribute__((constructor))
@@ -3440,4 +3836,5 @@ static void g2m_pthread_object_init(void)
 	dl_iterate_phdr(g2m_snapshot_cb, 0);
 	pthread_atfork(g2m_atfork_prepare, g2m_atfork_parent,
 		       g2m_atfork_child);
+	g2m_robust_install();
 }
