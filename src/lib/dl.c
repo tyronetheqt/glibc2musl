@@ -255,6 +255,9 @@ G2M_EXPORT int _dl_find_object(void *address, void *result)
 		g2m_find_cache[i] = n;
 		g2m_find_cache_mru = i;
 		g2m_find_cache_next = (i + 1) % G2M_FIND_CACHE_SLOTS;
+		/* The caller gets the published entry, not the thread-local
+		 * staging map, which the next call would overwrite. */
+		*r = n->result;
 	}
 	return 0;
 hit:

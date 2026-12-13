@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Categorize glibc-exported symbols that musl+gcompat do not provide.
 
-Reads the symbol lists produced under build/symbols/ and writes
-build/symbols/gap-categories.tsv plus a small summary to stdout.
+Reads the symbol lists produced under vendor/analysis/symbols/ and writes
+vendor/analysis/symbols/gap-categories.tsv plus a small summary to stdout.
 """
 import re
 from pathlib import Path

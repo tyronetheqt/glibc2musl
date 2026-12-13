@@ -134,6 +134,30 @@ static void test_rfc2292_options(void)
 		      dp != NULL && dp[0] == IP6OPT_ROUTER_ALERT,
 	      "inet6_option_find did not find Router Alert");
 
+	/* IP6OPT_PAD1 has no length byte: exactly one byte is copied.  The
+	 * bogus 0xff after it must never be read as a 255-byte option
+	 * length (that used to overflow the ancillary buffer). */
+	{
+		struct cmsghdr *pad;
+		uint8_t *pd;
+
+		memset(opt, 0, sizeof opt);
+		CHECK(inet6_option_init(opt, &pad, IPV6_HOPOPTS) == 0,
+		      "inet6_option_init (PAD1) failed");
+		CHECK(inet6_option_append(pad,
+					 (uint8_t[]){ IP6OPT_PAD1, 0xff },
+					 1, 0) == 0,
+		      "inet6_option_append(PAD1) failed");
+		pd = (uint8_t *) CMSG_DATA(pad);
+		CHECK(pd[2] == IP6OPT_PAD1, "PAD1 not stored: %02x", pd[2]);
+		CHECK(pd[3] == IP6OPT_PADN,
+		      "PAD1 was not followed by alignment padding: %02x",
+		      pd[3]);
+		CHECK(pad->cmsg_len == CMSG_LEN(8),
+		      "PAD1 cmsg_len=%zu want %zu", (size_t) pad->cmsg_len,
+		      (size_t) CMSG_LEN(8));
+	}
+
 	dp = inet6_option_alloc(cmsg, 4, 4, 0);
 	CHECK(dp != NULL, "inet6_option_alloc returned NULL");
 	if (dp != NULL)

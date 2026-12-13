@@ -763,6 +763,29 @@ static int g2m_fn_rest(struct g2m_fn_match *m, const struct g2m_fn_node *node,
 }
 
 /*
+ * A literal run without metacharacters can be compared byte by byte:
+ * musl's fnmatch would only run its wildcard and escape machinery on it.
+ * FNM_PERIOD needs no special case here: a leading '.' is rejected exactly
+ * when the pattern's first byte is not '.', which byte equality already
+ * decides.  musl folds with tolower(), which is ASCII-only, so folding
+ * here gives the same FNM_CASEFOLD result.
+ */
+static int g2m_fn_lit_simple(const char *lit)
+{
+	for (; *lit; lit++)
+		if (*lit == '*' || *lit == '?' || *lit == '[' || *lit == '\\')
+			return 0;
+	return 1;
+}
+
+static int g2m_fn_fold(int c, int fold)
+{
+	if (fold && c >= 'A' && c <= 'Z')
+		return c + ('a' - 'A');
+	return c;
+}
+
+/*
  * Match one literal run against [POS, END).  The run is tried against
  * every prefix, and the rest of the sequence decides how much it must
  * consume.
@@ -781,6 +804,39 @@ static int g2m_fn_match_lit(struct g2m_fn_match *m,
 	size_t k;
 	int pat_heap = 0, buf_heap = 0;
 	int rc = 0;
+
+	/*
+	 * Plain literal: no buffer copies and no delegated calls are needed.
+	 * The prefix comparison is incremental, so the whole loop is linear
+	 * in the string span instead of one musl fnmatch per prefix.
+	 */
+	if (g2m_fn_lit_simple(node->lit)) {
+		int fold = (m->flags & FNM_CASEFOLD) != 0;
+
+		for (k = 0; k <= span && k <= plen; k++) {
+			if (k > 0
+			    && g2m_fn_fold((unsigned char)node->lit[k - 1],
+					   fold)
+			       != g2m_fn_fold((unsigned char)m->str[pos + k - 1],
+					      fold))
+				break;
+			/* A shorter prefix cannot match: musl compares the
+			 * whole literal against the shorter string and fails. */
+			if (k != plen)
+				continue;
+			if (node->next == G2M_FN_NONE && k != span
+			    && !(node->leading && (m->flags & FNM_LEADING_DIR)
+				 && m->str[pos + k] == '/'))
+				continue;
+			if (!g2m_fn_charge(m, plen + k + 1))
+				break;
+			if (g2m_fn_rest(m, node, pos + k, end))
+				return 1;
+			if (m->exhausted)
+				break;
+		}
+		return 0;
+	}
 
 	if (m->flags & FNM_PERIOD) {
 		if (pos == 0)
@@ -851,6 +907,39 @@ static int g2m_fn_match_lit(struct g2m_fn_match *m,
 }
 
 /*
+ * A sequence that is exactly one plain literal run.  Matching it against a
+ * span is a byte comparison, and only the span equal to its length can
+ * match, so the reach closure below does not have to try every length.
+ */
+static int g2m_fn_seq_literal(const struct g2m_fn_comp *c, size_t seq,
+			      const char **litp, size_t *lenp)
+{
+	size_t first = c->seqs[seq];
+	const struct g2m_fn_node *n;
+
+	if (first == G2M_FN_NONE)
+		return 0;
+	n = &c->nodes[first];
+	if (n->kind != G2M_FN_LITERAL || n->next != G2M_FN_NONE
+	    || !g2m_fn_lit_simple(n->lit))
+		return 0;
+	*litp = n->lit;
+	*lenp = strlen(n->lit);
+	return 1;
+}
+
+static int g2m_fn_lit_eq(const char *lit, size_t len, const char *s, int fold)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		if (g2m_fn_fold((unsigned char)lit[i], fold)
+		    != g2m_fn_fold((unsigned char)s[i], fold))
+			return 0;
+	return 1;
+}
+
+/*
  * Match a repetition group.  REACH[r] records that the group can consume
  * exactly [POS, POS+r); repetitions are then a closure over the
  * alternatives, so an alternative that matches the empty string cannot
@@ -865,6 +954,9 @@ static int g2m_fn_match_repeat(struct g2m_fn_match *m,
 	size_t r, e, i;
 	int reach_heap = 0;
 	int rc = 0;
+	int fold = (m->flags & FNM_CASEFOLD) != 0;
+	const char *lit;
+	size_t llen;
 
 	/* The reach table is one byte per possible consumed length. */
 	if (!g2m_fn_charge(m, span + 1))
@@ -887,6 +979,15 @@ static int g2m_fn_match_repeat(struct g2m_fn_match *m,
 		for (i = 0; i < node->alt_count; i++) {
 			size_t seq = m->comp->alts[node->alt_first + i];
 
+			if (g2m_fn_seq_literal(m->comp, seq, &lit, &llen)) {
+				if (!g2m_fn_charge(m, 1))
+					break;
+				if (llen <= span
+				    && g2m_fn_lit_eq(lit, llen, m->str + pos,
+						     fold))
+					reach[llen] = 1;
+				continue;
+			}
 			for (e = 0; e <= span; e++) {
 				if (!g2m_fn_charge(m, 1))
 					break;
@@ -903,6 +1004,17 @@ static int g2m_fn_match_repeat(struct g2m_fn_match *m,
 		for (i = 0; i < node->alt_count; i++) {
 			size_t seq = m->comp->alts[node->alt_first + i];
 
+			if (g2m_fn_seq_literal(m->comp, seq, &lit, &llen)) {
+				size_t ne = r + llen;
+
+				if (!g2m_fn_charge(m, 1))
+					break;
+				if (ne <= span && !reach[ne]
+				    && g2m_fn_lit_eq(lit, llen,
+						     m->str + pos + r, fold))
+					reach[ne] = 1;
+				continue;
+			}
 			for (e = r; e <= span; e++) {
 				if (!g2m_fn_charge(m, 1))
 					break;
@@ -941,7 +1053,22 @@ static int g2m_fn_match_group(struct g2m_fn_match *m,
 	case '@':
 		for (i = 0; i < node->alt_count; i++) {
 			size_t seq = m->comp->alts[node->alt_first + i];
+			const char *lit;
+			size_t llen;
 
+			/* A plain literal alternative can only match at its
+			 * exact length, so skip the other end positions. */
+			if (g2m_fn_seq_literal(m->comp, seq, &lit, &llen)) {
+				if (!g2m_fn_charge(m, 1))
+					return 0;
+				if (pos + llen <= end
+				    && g2m_fn_lit_eq(lit, llen, m->str + pos,
+						     (m->flags & FNM_CASEFOLD)
+						     != 0)
+				    && g2m_fn_rest(m, node, pos + llen, end))
+					return 1;
+				continue;
+			}
 			for (k = pos; k <= end; k++) {
 				if (!g2m_fn_charge(m, 1))
 					return 0;

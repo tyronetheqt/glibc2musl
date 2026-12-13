@@ -1912,6 +1912,17 @@ G2M_EXPORT int g2m_versionsort(const void **a, const void **b)
 #endif
 
 /*
+ * Bytes to copy for one directory entry: the fields preceding d_name plus
+ * the NUL-terminated name.  sizeof(struct dirent) must not be used here: it
+ * includes tail padding after d_name, so copying it would read past a short
+ * kernel record (the record length is only rounded up to its alignment).
+ */
+static size_t g2m_dirent_copy_bytes(const struct dirent *e)
+{
+	return offsetof(struct dirent, d_name) + strlen(e->d_name) + 1;
+}
+
+/*
  * Shared scandir walk.  CALLER64 selects the caller's dirent layout: on
  * i386 the plain entry points hand out glibc's 268-byte dirent while the
  * *64 ones use the 276-byte dirent64 (musl's own layout).  On x86-64 the
@@ -1929,19 +1940,16 @@ static int g2m_scandir_dir(DIR *d, void ***namelist,
 	(void)caller64;
 	if (!list) return -1;
 	while ((e = G2M_READDIR_NATIVE(d))) {
-		size_t namelen, sz;
+		size_t sz;
 		void *copy;
 		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-		namelen = strlen(e->d_name) + 1;
 #if G2M_WORDSIZE == 32
 		if (!caller64) {
 			sz = sizeof(struct g2m_caller_dirent);
 		} else
 #endif
 		{
-			if (__builtin_add_overflow(sizeof(struct dirent) - sizeof(e->d_name),
-						  namelen, &sz))
-				goto fail;
+			sz = g2m_dirent_copy_bytes(e);
 		}
 		copy = malloc(sz);
 		if (!copy) goto fail;
@@ -2070,6 +2078,28 @@ G2M_EXPORT int scandirat(int dirfd, const char *path, struct dirent ***namelist,
 			   (int (*)(const void *))filter,
 			   (int (*)(const void **, const void **))compar);
 #endif
+}
+
+/*
+ * Test hook (tests/largefile.c): bytes the scandir walk copies for an entry
+ * named NAME.  The fake entry is allocated exactly like a kernel record, so
+ * a copy size that includes the struct's tail padding is detectable.
+ */
+G2M_EXPORT size_t g2m_test_dirent_copy_bytes(const char *name)
+{
+	struct dirent *e;
+	size_t cap, n;
+
+	if (name == NULL)
+		return 0;
+	cap = offsetof(struct dirent, d_name) + strlen(name) + 1;
+	e = calloc(1, cap);
+	if (e == NULL)
+		return 0;
+	memcpy(e->d_name, name, strlen(name) + 1);
+	n = g2m_dirent_copy_bytes(e);
+	free(e);
+	return n;
 }
 
 G2M_EXPORT int alphasort64(const void **a, const void **b)

@@ -8,9 +8,11 @@
 #include <netinet/in.h>
 #include <resolv.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 /* Private glibc-compatibility entry points implemented by the shim.  */
 extern int __libc_res_hnok(const char *);
@@ -41,6 +43,8 @@ static dn_comp_fn p_dn_comp;
 static dn_expand_fn p_dn_expand;
 static dn_skipname_fn p_dn_skipname;
 static nmkquery_fn p_res_nmkquery;
+typedef const char *(*hostalias_fn)(void *, const char *, char *, size_t);
+static hostalias_fn p_hostalias;
 
 extern int __libc_res_nameinquery(const char *, int, int,
 				  const unsigned char *,
@@ -92,6 +96,8 @@ load_private(void)
 	p_dn_skipname = (dn_skipname_fn)dlsym(RTLD_DEFAULT, "__dn_skipname");
 	p_res_nmkquery =
 		(nmkquery_fn)dlsym(RTLD_DEFAULT, "__res_nmkquery");
+	p_hostalias =
+		(hostalias_fn)dlsym(RTLD_DEFAULT, "__res_context_hostalias");
 }
 
 static void
@@ -799,6 +805,40 @@ test_mkquery(void)
 	test_mkquery_alias();
 }
 
+/*
+ * HOSTALIASES is honoured through secure_getenv(): it must still work for
+ * an ordinary process (the secure case cannot be simulated from a test).
+ */
+static void
+test_hostalias(void)
+{
+	char template[] = "/tmp/g2m-hostalias.XXXXXX";
+	char dst[64];
+	int fd = mkstemp(template);
+
+	if (fd < 0) {
+		puts("NOTE: mkstemp failed for hostalias test");
+		return;
+	}
+	if (write(fd, "myalias myhost\n", 15) != 15) {
+		close(fd);
+		unlink(template);
+		puts("NOTE: write failed for hostalias test");
+		return;
+	}
+	close(fd);
+	CHECK(setenv("HOSTALIASES", template, 1) == 0);
+	CHECK_FN(p_hostalias,
+		 p_hostalias(NULL, "myalias", dst, sizeof dst) != NULL
+		 && strcmp(dst, "myhost") == 0);
+	CHECK_FN(p_hostalias,
+		 p_hostalias(NULL, "no-such-alias", dst, sizeof dst) == NULL);
+	CHECK_FN(p_hostalias,
+		 p_hostalias(NULL, "myalias", dst, 0) == NULL);
+	unsetenv("HOSTALIASES");
+	unlink(template);
+}
+
 int main(void)
 {
 	struct __res_state st;
@@ -821,6 +861,7 @@ int main(void)
 	test_context();
 	test_query_helpers();
 	test_mkquery();
+	test_hostalias();
 
 	if (failures) {
 		printf("resolv: %d failure(s)\n", failures);

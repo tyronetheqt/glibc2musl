@@ -54,17 +54,30 @@ typedef _Float128 f128;
 
 G2M_EXPORT int __finite(double x)
 {
-	return finite(x);
+	return __builtin_isfinite(x);
 }
 
 G2M_EXPORT int __finitef(float x)
 {
-	return finitef(x);
+	return __builtin_isfinite(x);
 }
 
 G2M_EXPORT int __finitel(long double x)
 {
-	return isfinite(x);
+	/*
+	 * x86 long double is the 80-bit x87 format on both targets: the
+	 * sign/exponent word sits after the 64-bit significand, and only an
+	 * all-ones exponent means infinity or NaN.
+	 */
+	union {
+		long double ld;
+		struct {
+			uint64_t significand;
+			uint16_t sign_exponent;
+		} w;
+	} v = { .ld = x };
+
+	return (v.w.sign_exponent & 0x7fff) != 0x7fff;
 }
 
 /* ---- __isinf / __isnan / __signbit family ---------------------------- */

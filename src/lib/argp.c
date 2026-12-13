@@ -190,6 +190,7 @@ struct parser {
 	size_t nlong;
 
 	void *arena;		/* one block backing the arrays above */
+	char arena_buf[512];	/* stack backing for typical argp trees */
 
 	struct argp_state state;
 
@@ -757,7 +758,8 @@ static error_t parser_parse_next(struct parser *p, int *arg_ebadkey)
 
 static void parser_free(struct parser *p)
 {
-	free(p->arena);
+	if (p->arena != p->arena_buf)
+		free(p->arena);
 	memset(p, 0, sizeof(*p));
 }
 
@@ -772,6 +774,25 @@ static int arena_place(size_t *off, size_t count, size_t size, size_t align,
 	    || __builtin_add_overflow(start, bytes, off))
 		return -1;
 	*at = start;
+	return 0;
+}
+
+/*
+ * getenv("POSIXLY_CORRECT") without paying musl's strlen + strncmp for
+ * every environment entry: the first byte rejects almost all of them.
+ */
+extern char **environ;
+static int posixly_correct(void)
+{
+	char *const *e;
+
+	for (e = environ; *e; e++) {
+		const char *s = *e;
+
+		if (s[0] == 'P' && !strncmp(s, "POSIXLY_CORRECT", 15)
+		    && s[15] == '=')
+			return 1;
+	}
 	return 0;
 }
 
@@ -809,7 +830,12 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 			   _Alignof(struct long_opt), &long_at)
 	    || arena_place(&total, maxopts + 1, 1, 1, &chars_at))
 		return ENOMEM;
-	p->arena = calloc(1, total ? total : 1);
+	if (total <= sizeof(p->arena_buf)) {
+		p->arena = p->arena_buf;
+		memset(p->arena, 0, total);
+	} else {
+		p->arena = calloc(1, total);
+	}
 	if (!p->arena)
 		return ENOMEM;
 	p->groups = (struct group *)((char *)p->arena + groups_at);
@@ -839,7 +865,7 @@ static error_t parser_init(struct parser *p, const struct argp *argp,
 		p->ordering = ORDER_RETURN;
 	else if (flags & ARGP_NO_ARGS)
 		p->ordering = ORDER_REQUIRE;
-	else if (getenv("POSIXLY_CORRECT"))
+	else if (posixly_correct())
 		p->ordering = ORDER_REQUIRE;
 	else
 		p->ordering = ORDER_PERMUTE;

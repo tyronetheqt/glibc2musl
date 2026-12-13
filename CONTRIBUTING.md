@@ -39,7 +39,8 @@ make check-mvec G2M_GLIBC_SYSROOT=/path/to/sysroot
 
 The scripts also look in `vendor/glibc-deb/root`. To rerun one shim test, use
 `tests/run.sh TESTNAME` with `G2M_GLIBC_SYSROOT` set. The runtime, AppImage,
-sanitizer and release checks are opt-in; see [tests/release.sh](tests/release.sh).
+sanitizer and release checks are opt-in (`make check-runtime`,
+`check-shim-appimage`, `check-sanitize` and `check-release` respectively).
 A glibc container can supply fixtures, but build and run the shim with musl.
 `make check-userland` boots a Debian-ish userland in bwrap and runs journald,
 systemd clients, a glibc bash ticker, coreutils, git and sqlite3 through the

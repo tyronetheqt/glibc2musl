@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <link.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -130,6 +131,55 @@ static void test_find_object_cache(void)
 	check(misses == 0, "_dl_find_object(segment) repeated");
 	check(after == before,
 	      "_dl_find_object cache does not reallocate known segments");
+}
+
+/*
+ * The link map returned by _dl_find_object must stay valid after the next
+ * call: entries are published once and never overwritten.  A fresh thread
+ * starts with an empty cache, so its first call takes the miss path, which
+ * used to hand back the thread-local staging map that the next call
+ * overwrites.
+ */
+struct find_stability {
+	int calls_ok;
+	int stable;
+};
+
+int main(void);
+
+static void *find_stability_thread(void *arg)
+{
+	struct find_stability *s = arg;
+	struct dl_find_object r1, r2;
+	void *other = dlsym(RTLD_DEFAULT, "strlen");
+	char saved[256];
+
+	if (other == NULL || _dl_find_object((void *)main, &r1) != 0
+	    || r1.dlfo_link_map == NULL)
+		return NULL;
+	snprintf(saved, sizeof saved, "%s",
+		 r1.dlfo_link_map->l_name ? r1.dlfo_link_map->l_name : "");
+	s->calls_ok = 1;
+	if (_dl_find_object(other, &r2) != 0
+	    || r2.dlfo_link_map == NULL)
+		return NULL;
+	s->stable = r1.dlfo_link_map->l_name != NULL
+		    && strcmp(r1.dlfo_link_map->l_name, saved) == 0;
+	return NULL;
+}
+
+static void test_find_object_stability(void)
+{
+	pthread_t t;
+	struct find_stability s = { 0, 0 };
+
+	if (pthread_create(&t, NULL, find_stability_thread, &s) != 0) {
+		puts("NOTE: cannot create a thread for _dl_find_object test");
+		return;
+	}
+	pthread_join(t, NULL);
+	check(s.calls_ok, "_dl_find_object in a fresh thread");
+	check(s.stable, "_dl_find_object link map survives the next call");
 }
 
 static struct link_map *check_link_map(const char *what, void *addr)
@@ -322,6 +372,7 @@ int main(void)
 	if (r.dlfo_eh_frame) puts("dl: eh_frame found");
 
 	test_find_object_cache();
+	test_find_object_stability();
 
 	h = dlopen(NULL, RTLD_LAZY);
 	check(h != 0, "dlopen(NULL)");

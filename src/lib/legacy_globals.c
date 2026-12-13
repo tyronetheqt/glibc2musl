@@ -306,8 +306,12 @@ G2M_EXPORT int sigstack(struct g2m_sigstack *ss, struct g2m_sigstack *oss)
 	return ret;
 }
 
-G2M_EXPORT int sigreturn(void)
+/* glibc's prototype takes the saved context; it is a stub either way.
+ * Declared here so the build does not depend on <signal.h> exposing it. */
+struct sigcontext;
+G2M_EXPORT int sigreturn(struct sigcontext *scp)
 {
+	(void)scp;
 	errno = ENOSYS;
 	return -1;
 }

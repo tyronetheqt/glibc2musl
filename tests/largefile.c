@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -384,6 +385,27 @@ static int check_lfs_extras(const char *path)
 	if (scandir64(NULL, &list, NULL, alphasort64) != -1 ||
 	    errno != EFAULT)
 		return fail("scandir64 NULL", 144);
+
+	/* The scandir copy must end at the entry's name.  Sizing it with
+	 * sizeof(struct dirent) includes the tail padding after d_name and
+	 * reads past short kernel records.  dirent64 is the layout the
+	 * *64 walk produces on both targets, so its d_name offset is the
+	 * expected header size. */
+	{
+		size_t (*copy_bytes)(const char *) = (size_t (*)(const char *))
+			dlsym(RTLD_DEFAULT, "g2m_test_dirent_copy_bytes");
+
+		if (copy_bytes == NULL) {
+			printf("NOTE: g2m_test_dirent_copy_bytes not exported\n");
+		} else {
+			const char *name = "short";
+			size_t want = offsetof(struct dirent64, d_name)
+				+ strlen(name) + 1;
+
+			if (copy_bytes(name) != want)
+				return fail("dirent copy bytes", 145);
+		}
+	}
 
 	/* scandirat64 through a dirfd takes the openat/fdopendir branch. */
 	dirfd = open(dir, O_RDONLY | O_DIRECTORY);

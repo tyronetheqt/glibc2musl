@@ -531,6 +531,15 @@ static void test_spawnp(void)
 	CHECK_EQ(WEXITSTATUS(st), 7);
 	CHECK_EQ(posix_spawn_file_actions_destroy(&fa), 0);
 
+	/* A PATH where nothing exists must report ENOENT, not success with a
+	   child that silently exits 127.  This is instrumentation-sensitive:
+	   the exec must leave the errno the spawn child reads intact. */
+	CHECK_EQ(setenv("PATH", "/nonexistent", 1), 0);
+	pid = -1;
+	CHECK_EQ(posix_spawnp(&pid, "g2m-definitely-missing", NULL, NULL,
+			      argv, environ), ENOENT);
+	CHECK_EQ(pid, -1);
+
 	if (oldpath)
 		setenv("PATH", oldpath, 1);
 	else

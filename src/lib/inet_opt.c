@@ -239,9 +239,12 @@ G2M_EXPORT struct cmsghdr *__cmsg_nxthdr(struct msghdr *mhdr,
 	return CMSG_NXTHDR(mhdr, cmsg);
 }
 
-/* Pad the extension header up to the next 8-octet boundary and store the
+/*
+ * Pad the extension header up to the next 8-octet boundary and store the
  * resulting extension-header length in the second byte.  Returns the padded
- * offset. */
+ * offset, or -1 when the header would no longer fit its 8-bit length (glibc
+ * rejects the same limit).
+ */
 static int opt2292_pad(struct cmsghdr *cmsg, int offset)
 {
 	unsigned char *data = (unsigned char *) CMSG_DATA(cmsg);
@@ -255,6 +258,8 @@ static int opt2292_pad(struct cmsghdr *cmsg, int offset)
 		memset(data + offset + 2, 0, (size_t) (padlen - 2));
 	}
 	offset += padlen;
+	if ((offset >> 3) - 1 >= 256)
+		return -1;
 	cmsg_set_length(cmsg, CMSG_LEN((size_t) offset));
 	data[1] = (uint8_t) ((offset >> 3) - 1);
 	return offset;
@@ -313,9 +318,10 @@ G2M_EXPORT int inet6_option_append(struct cmsghdr *cmsg, const uint8_t *typep,
 				  int multx, int plusy)
 {
 	unsigned char *data = (unsigned char *) CMSG_DATA(cmsg);
-	int cur, offset, end;
+	int cur, offset, end, optlen;
 
-	if (multx <= 0) {
+	if ((multx != 1 && multx != 2 && multx != 4 && multx != 8) ||
+	    plusy < 0 || plusy > 7) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -325,17 +331,18 @@ G2M_EXPORT int inet6_option_append(struct cmsghdr *cmsg, const uint8_t *typep,
 		return -1;
 	}
 	opt2292_fill_pad(data, cur, offset);
-	{
-		int optlen = (int) typep[1] + 2;
-
-		if (offset > INT_MAX - optlen) {
-			errno = EINVAL;
-			return -1;
-		}
-		memcpy(data + offset, typep, (size_t) optlen);
-		end = offset + optlen;
+	/* IP6OPT_PAD1 has no length byte: exactly one byte is copied. */
+	optlen = typep[0] == IP6OPT_PAD1 ? 1 : (int) typep[1] + 2;
+	if (offset > INT_MAX - optlen) {
+		errno = EINVAL;
+		return -1;
 	}
-	opt2292_pad(cmsg, end);
+	end = offset + optlen;
+	if (opt2292_pad(cmsg, end) < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	memcpy(data + offset, typep, (size_t) optlen);
 	return 0;
 }
 
@@ -345,7 +352,8 @@ G2M_EXPORT uint8_t *inet6_option_alloc(struct cmsghdr *cmsg, int datalen,
 	unsigned char *data = (unsigned char *) CMSG_DATA(cmsg);
 	int cur, offset, end;
 
-	if (multx <= 0 || datalen < 0) {
+	if ((multx != 1 && multx != 2 && multx != 4 && multx != 8) ||
+	    plusy < 0 || plusy > 7 || datalen < 0) {
 		errno = EINVAL;
 		return NULL;
 	}
@@ -360,7 +368,10 @@ G2M_EXPORT uint8_t *inet6_option_alloc(struct cmsghdr *cmsg, int datalen,
 		return NULL;
 	}
 	end = offset + datalen;
-	opt2292_pad(cmsg, end);
+	if (opt2292_pad(cmsg, end) < 0) {
+		errno = EINVAL;
+		return NULL;
+	}
 	return data + offset;
 }
 

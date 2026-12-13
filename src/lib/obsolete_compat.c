@@ -769,11 +769,13 @@ G2M_EXPORT int sgetsgent_r(const char *string, struct g2m_sgrp *result,
 			   char *buffer, size_t buflen,
 			   struct g2m_sgrp **resultp)
 {
-	char *buf_end = buffer + buflen;
+	char *buf_end;
 	char *buf_start, *line, *nl;
 
-	if (result == NULL || resultp == NULL || buffer == NULL || buflen == 0)
+	if (result == NULL || resultp == NULL || string == NULL ||
+	    buffer == NULL || buflen == 0)
 		return EINVAL;
+	buf_end = buffer + buflen;
 
 	if ((uintptr_t)string < (uintptr_t)buffer
 	    || (uintptr_t)string >= (uintptr_t)buf_end) {

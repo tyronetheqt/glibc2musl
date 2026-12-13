@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Second full audit: fixed further memory-safety, race and ABI issues, and optimized fnmatch, obstack, argp, regex and math hot paths.
 - Full security, quality and performance audit: fixed memory-safety, race and ABI bugs, corrected IDNA/getdate/spawn semantics, and sped up regex, glob, argp and obstack.
 - Hardened the in-memory IRELATIVE rewriter, matched glibc's dlsym(RTLD_NEXT) scope, and fixed ASan startup.
 - Added opt-in glibc constructor arguments (G2M_INIT_ARRAY_ARGS), a glibc-shaped robust mutex list, true __libc_argv, and __res_search.

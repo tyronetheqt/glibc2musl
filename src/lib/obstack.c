@@ -41,6 +41,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 
 #define G2M_DEFAULT_CHUNK_SIZE 4096u
 #define G2M_DEFAULT_ALIGNMENT ((size_t) _Alignof (max_align_t))
@@ -416,12 +418,177 @@ G2M_EXPORT void obstack_make_room (struct obstack *h, size_t length)
 	g2m_ensure_room (h, length);
 }
 
+/* ---- small formatter for the common printf subset ------------------- */
+
+/*
+ * Formats made only of literal text and the bare conversions %d %i %u %s
+ * %c %% carry no flags, width, precision or length to interpret, so they
+ * can be expanded directly into the obstack.  Anything else keeps the full
+ * vsnprintf path: this is a fast path, never a semantic replacement.
+ */
+static int g2m_simple_format (const char *fmt)
+{
+	for (; *fmt; fmt++)
+		{
+			if (*fmt != '%')
+				continue;
+			fmt++;
+			switch (*fmt)
+				{
+				case '%': case 'c': case 's':
+				case 'd': case 'i': case 'u':
+					break;
+				default:
+					return 0;
+				}
+			if (*fmt == '\0')
+				return 0;
+		}
+	return 1;
+}
+
+/* Append N bytes, growing the obstack when needed.  Returns nonzero when the
+   bytes could not be stored (the allocation-failure handler is expected to
+   abort, as everywhere else in this file). */
+static int g2m_put_mem (struct obstack *h, const char *p, size_t n)
+{
+	if ((size_t) (h->chunk_limit - h->next_free) < n)
+		{
+			_obstack_newchunk (h, n);
+			if ((size_t) (h->chunk_limit - h->next_free) < n)
+				return -1;
+		}
+	memcpy (h->next_free, p, n);
+	h->next_free += n;
+	return 0;
+}
+
+/* Append V in decimal; returns the number of digits written. */
+static int g2m_put_uint (struct obstack *h, unsigned long long v)
+{
+	char tmp[24];
+	size_t i = sizeof tmp;
+
+	do {
+		tmp[--i] = (char) ('0' + (int) (v % 10));
+		v /= 10;
+	} while (v);
+	g2m_put_mem (h, tmp + i, sizeof tmp - i);
+	return (int) (sizeof tmp - i);
+}
+
+/* printf returns int; refuse to wrap it for pathologically large output. */
+static int g2m_add_len (int *n, size_t add)
+{
+	if (add > (size_t) (INT_MAX - *n))
+		{
+			errno = EOVERFLOW;
+			return -1;
+		}
+	*n += (int) add;
+	return 0;
+}
+
+static int g2m_simple_vprintf (struct obstack *h, const char *fmt,
+			      va_list ap)
+{
+	const char *lit = fmt;
+	int n = 0;
+
+	for (; *fmt; fmt++)
+		{
+			int c, digits;
+			unsigned u;
+			const char *s;
+			size_t l;
+
+			if (*fmt != '%')
+				continue;
+			if (fmt > lit)
+				{
+					l = (size_t) (fmt - lit);
+					if (g2m_add_len (&n, l)
+					    || g2m_put_mem (h, lit, l))
+						return -1;
+				}
+			fmt++;
+			switch (*fmt)
+				{
+				case '%':
+					if (g2m_put_mem (h, "%", 1))
+						return -1;
+					n++;
+					break;
+				case 'c':
+					c = va_arg (ap, int);
+					{
+						char ch = (char) (unsigned char) c;
+
+						if (g2m_put_mem (h, &ch, 1))
+							return -1;
+					}
+					n++;
+					break;
+				case 's':
+					s = va_arg (ap, const char *);
+					if (s == NULL)
+						s = "(null)";
+					l = strlen (s);
+					if (g2m_add_len (&n, l)
+					    || g2m_put_mem (h, s, l))
+						return -1;
+					break;
+				case 'd':
+				case 'i':
+					c = va_arg (ap, int);
+					if (c < 0)
+						{
+							if (g2m_put_mem (h, "-", 1))
+								return -1;
+							n++;
+							digits = g2m_put_uint (h,
+								(unsigned long long)
+								-(long long) c);
+						}
+					else
+						digits = g2m_put_uint (h,
+							(unsigned long long) c);
+					if (g2m_add_len (&n, (size_t) digits))
+						return -1;
+					break;
+				case 'u':
+					u = va_arg (ap, unsigned int);
+					digits = g2m_put_uint (h, u);
+					if (g2m_add_len (&n, (size_t) digits))
+						return -1;
+					break;
+				}
+			lit = fmt + 1;
+		}
+	if (fmt > lit)
+		{
+			size_t l = (size_t) (fmt - lit);
+
+			if (g2m_add_len (&n, l) || g2m_put_mem (h, lit, l))
+				return -1;
+		}
+	return n;
+}
+
 G2M_EXPORT int obstack_vprintf (struct obstack *h, const char *format,
 				va_list ap)
 {
 	va_list ap2;
 	int n;
 	size_t room = (size_t)(h->chunk_limit - h->next_free);
+
+	if (g2m_simple_format (format))
+		{
+			va_copy (ap2, ap);
+			n = g2m_simple_vprintf (h, format, ap2);
+			va_end (ap2);
+			return n;
+		}
 
 	/*
 	 * Common case: the formatted result fits in the current chunk, so

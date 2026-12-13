@@ -803,7 +803,6 @@ static int g2m_match_at(struct g2m_gnu_state *state, const char *buf,
 	}
 	want = pos - base;
 
-	memset(m, 0xff, nmatch * sizeof(*m));
 	rc = g2m_musl_regexec(&state->re, subject, nmatch, m, flags);
 	if (rc == REG_NOMATCH)
 		return 0;
@@ -830,7 +829,6 @@ static int g2m_match_at(struct g2m_gnu_state *state, const char *buf,
 			int prev_word = isalnum(prev) || prev == '_';
 			int prev_nl = prev == '\n';
 
-			memset(m, 0xff, nmatch * sizeof(*m));
 			rc = g2m_musl_regexec(&state->re, buf + pos, nmatch,
 					      m, flags);
 			if (rc == REG_NOMATCH) {
@@ -1037,7 +1035,10 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 {
 	struct g2m_gnu_state *state;
 	regmatch_t *m;
+	regmatch_t stackm[8];
 	char *buf;
+	char stackbuf[256];
+	int buf_heap;
 	size_t nmatch, len;
 	int not_bol, not_eol, no_sub;
 	g2m_regoff_t last, pos;
@@ -1065,9 +1066,20 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 	    memchr(string + start, '\n', len - (size_t)start))
 		return -2;
 
-	buf = malloc(len + 1);
-	if (!buf)
-		return -2;
+	/*
+	 * Short subjects are the common case (command lines, file names):
+	 * keep the NUL-terminated copy and the match vector on the stack
+	 * instead of paying two malloc/free pairs per call.
+	 */
+	if (len + 1 <= sizeof stackbuf) {
+		buf = stackbuf;
+		buf_heap = 0;
+	} else {
+		buf = malloc(len + 1);
+		if (!buf)
+			return -2;
+		buf_heap = 1;
+	}
 	if (len)
 		memcpy(buf, string, len);
 	buf[len] = '\0';
@@ -1077,12 +1089,15 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 	not_eol = !!(bufp->flags & G2M_FLAG_NOT_EOL);
 	nmatch = state->re.re_nsub + 1;
 	if (nmatch > (size_t)INT_MAX || nmatch > SIZE_MAX / sizeof(*m)) {
-		free(buf);
+		if (buf_heap)
+			free(buf);
 		return -2;
 	}
-	m = malloc(nmatch * sizeof(*m));
+	m = nmatch <= sizeof stackm / sizeof stackm[0]
+		? stackm : malloc(nmatch * sizeof(*m));
 	if (!m) {
-		free(buf);
+		if (buf_heap)
+			free(buf);
 		return -2;
 	}
 
@@ -1117,7 +1132,6 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 
 		if (not_bol)
 			flags |= REG_NOTBOL;
-		memset(m, 0xff, nmatch * sizeof(*m));
 		rc = g2m_musl_regexec(&state->re, buf, nmatch, m, flags);
 		if (rc == REG_NOMATCH) {
 			rc = -1;
@@ -1163,8 +1177,10 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 		pos = (g2m_regoff_t)next;
 	}
 out:
-	free(m);
-	free(buf);
+	if (m != stackm)
+		free(m);
+	if (buf_heap)
+		free(buf);
 	return rc;
 }
 
@@ -1175,7 +1191,10 @@ G2M_EXPORT g2m_regoff_t re_match(struct g2m_glibc_regex *bufp,
 {
 	struct g2m_gnu_state *state;
 	regmatch_t *m;
+	regmatch_t stackm[8];
 	char *buf;
+	char stackbuf[256];
+	int buf_heap;
 	size_t nmatch, len;
 	int not_bol, not_eol, no_sub;
 	int hit, rc;
@@ -1207,9 +1226,15 @@ G2M_EXPORT g2m_regoff_t re_match(struct g2m_glibc_regex *bufp,
 	     (unsigned char)string[start] != (unsigned char)state->first_byte))
 		return -1;
 
-	buf = malloc(len + 1);
-	if (!buf)
-		return -2;
+	if (len + 1 <= sizeof stackbuf) {
+		buf = stackbuf;
+		buf_heap = 0;
+	} else {
+		buf = malloc(len + 1);
+		if (!buf)
+			return -2;
+		buf_heap = 1;
+	}
 	if (len)
 		memcpy(buf, string, len);
 	buf[len] = '\0';
@@ -1219,12 +1244,15 @@ G2M_EXPORT g2m_regoff_t re_match(struct g2m_glibc_regex *bufp,
 	not_eol = !!(bufp->flags & G2M_FLAG_NOT_EOL);
 	nmatch = state->re.re_nsub + 1;
 	if (nmatch > (size_t)INT_MAX || nmatch > SIZE_MAX / sizeof(*m)) {
-		free(buf);
+		if (buf_heap)
+			free(buf);
 		return -2;
 	}
-	m = malloc(nmatch * sizeof(*m));
+	m = nmatch <= sizeof stackm / sizeof stackm[0]
+		? stackm : malloc(nmatch * sizeof(*m));
 	if (!m) {
-		free(buf);
+		if (buf_heap)
+			free(buf);
 		return -2;
 	}
 
@@ -1241,8 +1269,10 @@ G2M_EXPORT g2m_regoff_t re_match(struct g2m_glibc_regex *bufp,
 				rc = -2;
 		}
 	}
-	free(m);
-	free(buf);
+	if (m != stackm)
+		free(m);
+	if (buf_heap)
+		free(buf);
 	return rc;
 }
 

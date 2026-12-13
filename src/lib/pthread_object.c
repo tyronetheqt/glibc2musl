@@ -2085,16 +2085,26 @@ G2M_EXPORT int pthread_mutex_consistent(pthread_mutex_t *m)
 {
 	struct g2m_real_pthread *r = g2m_real();
 	struct g2m_mutex_slot *slot;
+	int lock;
 
 	if (!G2M_CALLER_IS_GLIBC())
 		return r->mutex_consistent(m);
 	slot = g2m_slot_find((uintptr_t)m);
-	if (!slot)
+	if (!slot || !slot->robust)
+		return EINVAL;
+	/*
+	 * After an inconsistent unlock musl poisons the shadow with
+	 * OWNER_DIED | TID_MASK; glibc reports EINVAL for that state because
+	 * __owner is NOTRECOVERABLE, not INCONSISTENT.  musl's own check
+	 * would return EPERM, since the poisoned owner is not our tid.
+	 */
+	lock = g2m_word_load((char *)&slot->shadow + G2M_MUSL_MUTEX_LOCK);
+	if ((lock & G2M_FUTEX_TID_MASK) == G2M_FUTEX_TID_MASK)
 		return EINVAL;
 	{
 		int ret = r->mutex_consistent(&slot->shadow);
 
-		if (ret == 0 && slot->robust)
+		if (ret == 0)
 			g2m_mirror_owner(m, 1);
 		return ret;
 	}

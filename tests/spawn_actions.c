@@ -218,8 +218,8 @@ static void test_attrs(void)
 		CHECK(pg == 1234);
 	}
 
-	/* musl stubs the spawn scheduling accessors with ENOSYS and the
-	   shim does not replace them, unlike glibc where they succeed. */
+	/* The shim provides the glibc sched accessors (spawn_compat.c), so
+	   these must succeed and round-trip, unlike musl's ENOSYS stubs. */
 	sp.sched_priority = 0;
 	{
 		int r1 = posix_spawnattr_setschedparam(&attr, &sp);
@@ -227,12 +227,11 @@ static void test_attrs(void)
 		int r3 = posix_spawnattr_setschedpolicy(&attr, SCHED_OTHER);
 		int r4 = posix_spawnattr_getschedpolicy(&attr, &policy);
 
-		CHECK(r1 == 0 || r1 == ENOSYS);
-		CHECK(r2 == 0 || r2 == ENOSYS);
-		CHECK(r3 == 0 || r3 == ENOSYS);
-		CHECK(r4 == 0 || r4 == ENOSYS);
-		if (r1 == ENOSYS)
-			puts("note: spawn schedparam/policy accessors are ENOSYS");
+		CHECK(r1 == 0);
+		CHECK(r2 == 0);
+		CHECK(r3 == 0);
+		CHECK(r4 == 0);
+		CHECK(policy == SCHED_OTHER);
 	}
 
 	/* The cgroup extension is not implemented: it reports ENOTSUP and
@@ -306,11 +305,12 @@ static void test_pidfd(void)
 	}
 
 	/* A missing program still reports ENOENT (the pidfd child uses the
-	   raw execve path, so errno is reliable even under instrumentation). */
+	   raw execve path, so errno is reliable even under instrumentation),
+	   and a failed spawn leaves the output parameter untouched. */
 	r = pidfd_spawnp(&pidfd, "g2m-definitely-missing", NULL, NULL, missing,
 			 environ);
 	CHECK(r == ENOENT);
-	CHECK(pidfd == -1 || pidfd == 0 || pidfd > 0);
+	CHECK(pidfd == -1);
 	if (pidfd >= 0)
 		close(pidfd);
 }

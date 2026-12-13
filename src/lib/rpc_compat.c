@@ -67,6 +67,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -936,19 +937,23 @@ static struct auth_ops g2m_authnone_ops = {
 	g2m_authnone_destroy,
 };
 
+static AUTH g2m_authnone;
+static pthread_once_t g2m_authnone_once = PTHREAD_ONCE_INIT;
+
+static void g2m_authnone_init(void)
+{
+	g2m_authnone.ah_cred = _null_auth;
+	g2m_authnone.ah_verf = _null_auth;
+	g2m_authnone.ah_ops = &g2m_authnone_ops;
+	g2m_authnone.ah_private = NULL;
+}
+
 G2M_EXPORT AUTH *authnone_create(void)
 {
-	static AUTH auth;
-	static int initialised;
-
-	if (!initialised) {
-		auth.ah_cred = _null_auth;
-		auth.ah_verf = _null_auth;
-		auth.ah_ops = &g2m_authnone_ops;
-		auth.ah_private = NULL;
-		initialised = 1;
-	}
-	return &auth;
+	/* glibc uses __libc_once here: concurrent first callers must not
+	   observe a half-initialised handle. */
+	pthread_once(&g2m_authnone_once, g2m_authnone_init);
+	return &g2m_authnone;
 }
 
 struct g2m_audata {

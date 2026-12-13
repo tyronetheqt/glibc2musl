@@ -40,6 +40,7 @@ jobs:
         run: |
           docker run --rm -i -v "$PWD:/src" -w /src alpine:3.20 sh -eu <<'EOF'
           for f in scripts/*.sh scripts/glibc2musl-run scripts/glibc2musl-setup \
+                   scripts/glibc2musl-check scripts/shim-gap-scan \
                    tests/*.sh tests/libmvec/*.sh; do
             printf 'sh -n %s\n' "$f"
             sh -n "$f"
@@ -58,6 +59,7 @@ jobs:
         run: |
           docker run --rm -i -v "$PWD:/src" -w /src debian:bookworm-slim sh -eu <<'EOF'
           for f in scripts/*.sh scripts/glibc2musl-run scripts/glibc2musl-setup \
+                   scripts/glibc2musl-check scripts/shim-gap-scan \
                    tests/*.sh tests/libmvec/*.sh; do
             printf 'sh -n %s\n' "$f"
             sh -n "$f"

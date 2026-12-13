@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1186,13 +1187,20 @@ struct g2m_onexit {
 
 static struct g2m_onexit *g2m_onexit_list;
 static int g2m_onexit_registered;
+static pthread_mutex_t g2m_onexit_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void g2m_onexit_run(void)
 {
 	struct g2m_onexit *node;
 
-	while ((node = g2m_onexit_list) != NULL) {
-		g2m_onexit_list = node->next;
+	for (;;) {
+		pthread_mutex_lock(&g2m_onexit_lock);
+		node = g2m_onexit_list;
+		if (node != NULL)
+			g2m_onexit_list = node->next;
+		pthread_mutex_unlock(&g2m_onexit_lock);
+		if (node == NULL)
+			break;
 		node->fn(0, node->arg);
 		free(node);
 	}
@@ -1206,30 +1214,41 @@ G2M_EXPORT int on_exit(void (*fn)(int, void *), void *arg)
 		return -1;
 	node->fn = fn;
 	node->arg = arg;
+	pthread_mutex_lock(&g2m_onexit_lock);
 	node->next = g2m_onexit_list;
 	g2m_onexit_list = node;
 	if (!g2m_onexit_registered) {
 		if (atexit(g2m_onexit_run) != 0) {
 			g2m_onexit_list = node->next;
+			pthread_mutex_unlock(&g2m_onexit_lock);
 			free(node);
 			return -1;
 		}
 		g2m_onexit_registered = 1;
 	}
+	pthread_mutex_unlock(&g2m_onexit_lock);
 	return 0;
 }
 
 G2M_EXPORT int sethostid(long id)
 {
 	int fd;
-	uint32_t v = (uint32_t)id;
+	int32_t v = (int32_t)id;
 	ssize_t n;
 
-	if (geteuid() != 0) {
+	/* glibc writes a 32-bit id (bi-arch /etc/hostid) but keeps the
+	 * long argument, so an out-of-range value is EOVERFLOW. */
+	if ((long)v != id) {
+		errno = EOVERFLOW;
+		return -1;
+	}
+	/* glibc checks secure mode (AT_SECURE), not euid: any user may set
+	 * the id when /etc/hostid is writable. */
+	if (getauxval(AT_SECURE)) {
 		errno = EPERM;
 		return -1;
 	}
-	fd = open("/etc/hostid", O_WRONLY | O_CREAT, 0644);
+	fd = open("/etc/hostid", O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0)
 		return -1;
 	n = write(fd, &v, sizeof v);

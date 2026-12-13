@@ -551,11 +551,18 @@ static int g2m_execvpe_mode(const char *file, char *const argv[],
 	return -1;
 }
 
-/* musl calls attr->__fn with exactly these three arguments. */
+/*
+ * musl calls attr->__fn with exactly these three arguments.  The spawn
+ * child reads musl's errno after this returns, so do not call the
+ * interposed execve: RTLD_NEXT can bind another libc's execve, which sets
+ * that libc's errno instead, and with --coverage GCC wraps the call in
+ * __gcov_dump/__gcov_reset, which clobbers errno when exec fails.  The
+ * kernel entry point is exactly what musl's own execve does.
+ */
 static int g2m_execvpe(const char *file, char *const argv[],
 		       char *const envp[])
 {
-	return g2m_execvpe_mode(file, argv, envp, 0);
+	return g2m_execvpe_mode(file, argv, envp, 1);
 }
 
 struct g2m_fork_args {

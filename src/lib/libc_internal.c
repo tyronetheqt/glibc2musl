@@ -634,8 +634,12 @@ G2M_EXPORT int __libc_sigaction(int sig, const struct sigaction *act,
  * thread whose stack is smaller than 256 KiB uses a quarter of it.  musl
  * has no per-thread stack-size accessor here, so the process RLIMIT_STACK
  * is the best available approximation (8 MiB when unlimited).
+ *
+ * The return type is int, not size_t: glibc's internal declaration
+ * (include/alloca.h) is "int __libc_alloca_cutoff (size_t size)" and the
+ * result is only a yes/no answer.
  */
-G2M_EXPORT size_t __libc_alloca_cutoff(size_t size)
+G2M_EXPORT int __libc_alloca_cutoff(size_t size)
 {
 	struct rlimit rl;
 	size_t stack = 8 * 1024 * 1024;

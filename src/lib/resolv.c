@@ -1092,7 +1092,7 @@ __res_context_hostalias(struct resolv_context *ctx, const char *name,
 	statp = (ctx != NULL && ctx->resp != NULL) ? ctx->resp : __res_state();
 	if (statp->options & RES_NOALIASES)
 		return NULL;
-	file = getenv("HOSTALIASES");
+	file = secure_getenv("HOSTALIASES");
 	if (file == NULL || (fp = fopen(file, "r")) == NULL)
 		return NULL;
 	while (fgets(buf, sizeof buf, fp)) {
