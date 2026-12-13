@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 static int failures;
 
@@ -98,6 +99,74 @@ static struct link_map *check_link_map(const char *what, void *addr)
 	}
 	return lm;
 }
+
+static int write_file(const char *path, const char *text)
+{
+	FILE *f = fopen(path, "w");
+	int ok;
+
+	if (!f)
+		return -1;
+	ok = fputs(text, f) >= 0;
+	if (fclose(f) != 0)
+		ok = 0;
+	return ok ? 0 : -1;
+}
+
+/* Compile SRC into the shared object SO; 0 on success.  Probe the compiler
+ * that built this tree first, then the usual names, like tests/init_args.c. */
+static int build_fixture(const char *src, const char *so)
+{
+	const char *envcc = getenv("CC");
+	const char *candidates[5];
+	size_t n = 0, i;
+
+	if (envcc && *envcc && !strchr(envcc, ' '))
+		candidates[n++] = envcc;
+	candidates[n++] = "cc";
+	candidates[n++] = "gcc";
+	candidates[n++] = "x86_64-pc-linux-musl-gcc";
+	candidates[n] = NULL;
+
+	for (i = 0; i < n; i++) {
+		char *const args[] = {
+			(char *)candidates[i], (char *)"-shared",
+			(char *)"-fPIC", (char *)"-O2", (char *)"-o",
+			(char *)so, (char *)src, NULL
+		};
+		pid_t pid = fork();
+		int st = 0;
+
+		if (pid < 0)
+			continue;
+		if (pid == 0) {
+			execvp(args[0], args);
+			_exit(127);
+		}
+		while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+			;
+		if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+			return 0;
+	}
+	return -1;
+}
+
+/*
+ * The caller of dlsym() must be code in this DSO, so the lookup of
+ * RTLD_NEXT starts after the last-loaded object.  The volatile store after
+ * the call keeps the compiler from turning it into a tail call, which
+ * would make the caller the executable again.
+ */
+static const char next_fixture_src[] =
+	"#include <dlfcn.h>\n"
+	"int g2m_dso_marker(void) { return 42; }\n"
+	"static volatile int g2m_sink;\n"
+	"void *g2m_dso_next(const char *name)\n"
+	"{\n"
+	"	void *p = dlsym(RTLD_NEXT, name);\n"
+	"	g2m_sink = p != 0;\n"
+	"	return p;\n"
+	"}\n";
 
 int main(void)
 {
@@ -346,6 +415,90 @@ int main(void)
 		} else {
 			puts("NOTE: no companion DSO for dladdr1 check");
 		}
+	}
+
+	/*
+	 * dlsym(RTLD_NEXT) from a late DSO.  musl starts at the caller's next
+	 * link-map entry, but glibc searches the caller's local scope, which
+	 * for a dlopen()ed object includes libc; the shim must match glibc.
+	 * Also check that RTLD_NEXT keeps preferring the next object when it
+	 * has the symbol, and that RTLD_DEFAULT is unchanged.
+	 */
+	{
+		char dir[] = "/tmp/g2m-dl-next.XXXXXX";
+		char src[PATH_MAX], so[PATH_MAX];
+		void *dso = 0, *libc;
+		void *next_fn = 0, *marker = 0;
+		void *libc_localtime, *libc_fopen;
+		void *shim_fopen, *got;
+
+		libc = dlopen("libc.so.6", RTLD_NOLOAD | RTLD_LAZY);
+		libc_localtime = libc ? dlsym(libc, "localtime") : 0;
+		libc_fopen = libc ? dlsym(libc, "fopen") : 0;
+
+		/* The shim interposes fopen, so it is the next object after
+		 * this executable and RTLD_NEXT must return it, not libc's. */
+		shim_fopen = dlsym(RTLD_DEFAULT, "fopen");
+		got = dlsym(RTLD_NEXT, "fopen");
+		check(shim_fopen && got == shim_fopen,
+		      "RTLD_NEXT prefers the next object's symbol");
+		check(!libc_fopen || got != libc_fopen,
+		      "RTLD_NEXT did not fall through to libc");
+		check(libc_localtime
+		      && dlsym(RTLD_DEFAULT, "localtime") == libc_localtime,
+		      "RTLD_DEFAULT still finds libc's symbol");
+
+		if (!mkdtemp(dir)
+		    || snprintf(src, sizeof src, "%s/next.c", dir)
+		       >= (int)sizeof src
+		    || snprintf(so, sizeof so, "%s/next.so", dir)
+		       >= (int)sizeof so) {
+			puts("NOTE: no temporary directory for RTLD_NEXT DSO");
+		} else if (write_file(src, next_fixture_src)
+			   || build_fixture(src, so)) {
+			puts("NOTE: no compiler for RTLD_NEXT DSO");
+			unlink(src);
+			rmdir(dir);
+		} else {
+			dso = dlopen(so, RTLD_NOW | RTLD_GLOBAL);
+			unlink(so);
+			unlink(src);
+			rmdir(dir);
+			if (!dso) {
+				printf("FAIL: dlopen(RTLD_NEXT fixture): %s\n",
+				       dlerror());
+				failures++;
+			} else {
+				next_fn = dlsym(dso, "g2m_dso_next");
+				marker = dlsym(dso, "g2m_dso_marker");
+			}
+		}
+		if (dso && next_fn && libc_localtime) {
+			dlerror();
+			got = ((void *(*)(const char *))next_fn)("localtime");
+			check(got == libc_localtime,
+			      "DSO dlsym(RTLD_NEXT, localtime) is libc's");
+			check(dlerror() == 0,
+			      "successful RTLD_NEXT fallback clears dlerror");
+		}
+		if (dso && next_fn) {
+			dlerror();
+			got = ((void *(*)(const char *))next_fn)
+				("g2m_no_such_symbol");
+			check(got == 0,
+			      "DSO dlsym(RTLD_NEXT, missing) returns NULL");
+			check(dlerror() != 0,
+			      "DSO dlsym(RTLD_NEXT, missing) reports an error");
+		}
+		if (dso && marker) {
+			got = dlsym(RTLD_NEXT, "g2m_dso_marker");
+			check(got == marker,
+			      "RTLD_NEXT reaches the later DSO's symbol");
+		}
+		if (dso)
+			dlclose(dso);
+		if (libc)
+			dlclose(libc);
 	}
 
 	if (failures) {

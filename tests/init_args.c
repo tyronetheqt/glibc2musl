@@ -18,7 +18,9 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <link.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +79,89 @@ static const char fixture_src[] =
  */
 static uintptr_t exe_rdi, exe_rsi, exe_rdx;
 
+/*
+ * Set when a page of this executable's PT_GNU_RELRO is writable from inside
+ * an init array constructor.  The shim patches the init array (which lives
+ * in RELRO) by temporarily mprotecting it and must have restored the
+ * protection by the time the constructor runs.
+ */
+static int exe_relro_writable;
+static uintptr_t exe_relro_pages;
+
+static void record_exe(void);
+
+static int addr_is_writable(uintptr_t addr)
+{
+	static char maps[1 << 18];
+	int fd = open("/proc/self/maps", O_RDONLY);
+	ssize_t n = -1;
+	size_t done = 0;
+	char *line;
+
+	if (fd < 0)
+		return 0;
+	while (done < sizeof maps - 1) {
+		n = read(fd, maps + done, sizeof maps - 1 - done);
+		if (n <= 0)
+			break;
+		done += (size_t)n;
+	}
+	close(fd);
+	if (done == 0)
+		return 0;
+	maps[done] = 0;
+	for (line = maps; line && *line; line = strchr(line, '\n')) {
+		unsigned long lo, hi;
+		char perms[8];
+
+		if (*line == '\n')
+			line++;
+		if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3)
+			continue;
+		if (addr >= (uintptr_t)lo && addr < (uintptr_t)hi)
+			return perms[1] == 'w';
+	}
+	return 0;
+}
+
+static int relro_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+	uintptr_t me = (uintptr_t)(void *)record_exe;
+	size_t i;
+	int mine = 0;
+
+	(void)size;
+	(void)data;
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+		uintptr_t start;
+
+		if (ph->p_type != PT_LOAD)
+			continue;
+		start = info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+		if (me >= start && me < start + (uintptr_t)ph->p_memsz)
+			mine = 1;
+	}
+	if (!mine)
+		return 0;
+	for (i = 0; i < info->dlpi_phnum; i++) {
+		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+		uintptr_t start, end, page;
+
+		if (ph->p_type != PT_GNU_RELRO)
+			continue;
+		start = info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+		end = start + (uintptr_t)ph->p_memsz;
+		for (page = start & ~(uintptr_t)0xfff; page < end;
+		     page += 0x1000) {
+			exe_relro_pages++;
+			if (addr_is_writable(page))
+				exe_relro_writable = 1;
+		}
+	}
+	return 1;
+}
+
 static void record_exe(void)
 {
 	struct {
@@ -90,6 +175,7 @@ static void record_exe(void)
 	exe_rdi = r.rdi;
 	exe_rsi = r.rsi;
 	exe_rdx = r.rdx;
+	dl_iterate_phdr(relro_cb, NULL);
 }
 
 static void (*const exe_entry)(void)
@@ -161,6 +247,9 @@ static int child_check(int argc, char **argv)
 		      "executable rsi is argv");
 		check(exe_rdx == (uintptr_t)(void *)environ,
 		      "executable rdx is envp");
+		check(exe_relro_pages > 0, "executable has a RELRO segment");
+		check(!exe_relro_writable,
+		      "RELRO pages are read-only after patching");
 	} else {
 		check(*count == 0,
 		      "nothing was patched with the option off");

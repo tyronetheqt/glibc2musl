@@ -35,6 +35,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures;
@@ -793,6 +795,31 @@ static int write_blob(const char *path, const void *data, size_t len)
 	return 0;
 }
 
+static int read_blob(const char *path, void *data, size_t len)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return -1;
+	n = read(fd, data, len);
+	close(fd);
+	return n == (ssize_t)len ? 0 : -1;
+}
+
+/* File offset of the (single) PT_DYNAMIC segment of a fixture image. */
+static size_t image_dyn_off(const unsigned char *img)
+{
+	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)img;
+	const Elf64_Phdr *ph = (const Elf64_Phdr *)(img + eh->e_phoff);
+	size_t i;
+
+	for (i = 0; i < eh->e_phnum; i++)
+		if (ph[i].p_type == PT_DYNAMIC)
+			return (size_t)ph[i].p_offset;
+	return 0;
+}
+
 static int maps_contains(const char *needle)
 {
 	FILE *fp = fopen("/proc/self/maps", "r");
@@ -835,6 +862,22 @@ static int maps_writable(uintptr_t addr)
 	return r;
 }
 
+/* Anonymous writable memory in kB, to catch leaked file images. */
+static long vmdata_kb(void)
+{
+	FILE *fp = fopen("/proc/self/status", "r");
+	char line[256];
+	long kb = -1;
+
+	if (!fp)
+		return -1;
+	while (fgets(line, sizeof line, fp))
+		if (sscanf(line, "VmData: %ld kB", &kb) == 1)
+			break;
+	fclose(fp);
+	return kb;
+}
+
 #define NTHREADS 16
 static int (*volatile th_call)(void);
 static volatile int th_start;
@@ -845,6 +888,16 @@ static void *th_worker(void *arg)
 	while (!th_start)
 		;
 	return (void *)(long)th_call();
+}
+
+static const char *th_dl_path;
+
+static void *th_dl_worker(void *arg)
+{
+	(void)arg;
+	while (!th_start)
+		;
+	return dlopen(th_dl_path, RTLD_NOW | RTLD_LOCAL);
 }
 
 int main(void)
@@ -1223,6 +1276,417 @@ int main(void)
 				dlclose(h);
 			else
 				dlerror();
+		}
+		/*
+		 * ---- hostile images that reach the image builder --------
+		 * Each fixture starts as a valid DSO and is then mutated.
+		 * A refusal must be clean (no crash, dlopen error) and an
+		 * accepted image must still work.
+		 */
+		{
+			char path[PATH_MAX];
+			unsigned char img[IMG_SIZE];
+			Elf64_Dyn *dyn;
+			Elf64_Phdr phdrs[8];
+			size_t dyn_off, k, nph;
+
+			/* Trailing bytes beyond every PT_LOAD: the appended
+			 * segments must not be laid over the original file
+			 * image (that used to overflow the output buffer
+			 * and put the trampolines past EOF). */
+			memset(&f, 0, sizeof f);
+			f.with_ifunc = 1;
+			f.with_dlsym = 1;
+			f.needed = "libc.so.6";
+			snprintf(path, sizeof path, "%s/libtail.so",
+				 fx_tmpdir);
+			CHECK(fx_finish(&f, path) == 0);
+			CHECK(truncate(path, IMG_SIZE + 0x5000) == 0);
+			h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+			CHECK(h != NULL);
+			if (h) {
+				int (*cv)(void) = (int (*)(void))
+					dlsym(h, "call_value");
+
+				CHECK(cv != NULL && cv() == 42);
+				dlclose(h);
+				h = NULL;
+			}
+			unlink(path);
+
+			/* Two REL IRELATIVE entries for one slot: musl adds
+			 * the load bias for every REL_RELATIVE, so a
+			 * duplicate would corrupt the trampoline pointer
+			 * and the resolver cell. */
+			memset(&f, 0, sizeof f);
+			f.with_ifunc = 1;
+			snprintf(path, sizeof path, "%s/libreldup.so",
+				 fx_tmpdir);
+			CHECK(fx_finish(&f, path) == 0);
+			CHECK(read_blob(path, img, sizeof img) == 0);
+			dyn_off = image_dyn_off(img);
+			CHECK(dyn_off != 0);
+			dyn = (Elf64_Dyn *)(img + dyn_off);
+			for (k = 0; k < 32 && dyn[k].d_tag != DT_NULL;
+			     k++) {
+				if (dyn[k].d_tag == DT_RELA) {
+					dyn[k].d_tag = DT_REL;
+					dyn[k].d_un.d_ptr = IMG_DATA + 0x800;
+				} else if (dyn[k].d_tag == DT_RELASZ) {
+					dyn[k].d_tag = DT_RELSZ;
+					dyn[k].d_un.d_val =
+						2 * sizeof(Elf64_Rel);
+				} else if (dyn[k].d_tag == DT_RELAENT) {
+					dyn[k].d_tag = DT_RELENT;
+					dyn[k].d_un.d_val =
+						sizeof(Elf64_Rel);
+				}
+			}
+			{
+				Elf64_Rel rl;
+				uint64_t res = f.label[L_RES_V];
+
+				/* a REL entry takes its addend from the slot */
+				memcpy(img + SLOT(0), &res, sizeof res);
+				memset(&rl, 0, sizeof rl);
+				rl.r_offset = SLOT(0);
+				rl.r_info = ELF64_R_INFO(
+					0, R_X86_64_IRELATIVE);
+				memcpy(img + IMG_DATA + 0x800, &rl,
+				       sizeof rl);
+				memcpy(img + IMG_DATA + 0x800 + sizeof rl,
+				       &rl, sizeof rl);
+			}
+			CHECK(write_blob(path, img, sizeof img) == 0);
+			CHECK(test_validate(path) < 0);
+			h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+			CHECK(h == NULL);
+			if (h)
+				dlclose(h);
+			else
+				dlerror();
+			h = NULL;
+			unlink(path);
+
+			/* Overlapping PT_LOADs: a later read-only mapping
+			 * covers the slot, so the loader's final protection
+			 * is not writable even though an earlier segment is. */
+			memset(&f, 0, sizeof f);
+			f.with_ifunc = 1;
+			snprintf(path, sizeof path, "%s/libovl.so",
+				 fx_tmpdir);
+			CHECK(fx_finish(&f, path) == 0);
+			CHECK(read_blob(path, img, sizeof img) == 0);
+			nph = ((Elf64_Ehdr *)img)->e_phnum;
+			memcpy(phdrs, img + sizeof(Elf64_Ehdr),
+			       nph * sizeof(Elf64_Phdr));
+			for (k = 0; k < nph; k++)
+				if (phdrs[k].p_type == PT_GNU_RELRO) {
+					phdrs[k].p_type = PT_LOAD;
+					phdrs[k].p_flags = PF_R;
+				}
+			memcpy(img + sizeof(Elf64_Ehdr), phdrs,
+			       nph * sizeof(Elf64_Phdr));
+			CHECK(write_blob(path, img, sizeof img) == 0);
+			CHECK(test_validate(path) < 0);
+			h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+			CHECK(h == NULL);
+			if (h)
+				dlclose(h);
+			else
+				dlerror();
+			h = NULL;
+			unlink(path);
+
+			/* PT_GNU_RELRO reaching past the last PT_LOAD must
+			 * not swallow the appended trampolines. */
+			memset(&f, 0, sizeof f);
+			f.with_ifunc = 1;
+			snprintf(path, sizeof path, "%s/librelro.so",
+				 fx_tmpdir);
+			CHECK(fx_finish(&f, path) == 0);
+			CHECK(read_blob(path, img, sizeof img) == 0);
+			nph = ((Elf64_Ehdr *)img)->e_phnum;
+			memcpy(phdrs, img + sizeof(Elf64_Ehdr),
+			       nph * sizeof(Elf64_Phdr));
+			for (k = 0; k < nph; k++)
+				if (phdrs[k].p_type == PT_GNU_RELRO)
+					phdrs[k].p_memsz = 0x3000;
+			memcpy(img + sizeof(Elf64_Ehdr), phdrs,
+			       nph * sizeof(Elf64_Phdr));
+			CHECK(write_blob(path, img, sizeof img) == 0);
+			h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+			CHECK(h != NULL);
+			if (h) {
+				int (*ci)(void) = (int (*)(void))
+					dlsym(h, "call_ifunc");
+
+				CHECK(ci != NULL && ci() == 42);
+				dlclose(h);
+				h = NULL;
+			}
+			unlink(path);
+
+			/* DT_JMPREL without DT_PLTREL: musl reads the table
+			 * as REL entries on every architecture. */
+			memset(&f, 0, sizeof f);
+			f.with_dlsym = 1;
+			snprintf(path, sizeof path, "%s/libpltrel.so",
+				 fx_tmpdir);
+			CHECK(fx_finish(&f, path) == 0);
+			CHECK(read_blob(path, img, sizeof img) == 0);
+			dyn_off = image_dyn_off(img);
+			CHECK(dyn_off != 0);
+			dyn = (Elf64_Dyn *)(img + dyn_off);
+			for (k = 0; k < 32 && dyn[k].d_tag != DT_NULL;
+			     k++) {
+				if (dyn[k].d_tag == DT_JMPREL)
+					dyn[k].d_un.d_ptr = IMG_DATA + 0x800;
+				else if (dyn[k].d_tag == DT_PLTRELSZ)
+					dyn[k].d_un.d_val = 48;
+				else if (dyn[k].d_tag == DT_PLTREL)
+					dyn[k].d_tag = DT_DEBUG;
+			}
+			{
+				Elf64_Rela ra[2];
+
+				memset(ra, 0, sizeof ra);
+				ra[0].r_offset = SLOT(0);
+				ra[0].r_info = ELF64_R_INFO(
+					0, R_X86_64_IRELATIVE);
+				ra[0].r_addend =
+					(Elf64_Sxword)f.label[L_RES_V];
+				ra[1].r_offset = SLOT(1);
+				ra[1].r_info = ELF64_R_INFO(
+					0, R_X86_64_NONE);
+				memcpy(img + IMG_DATA + 0x800, ra,
+				       sizeof ra);
+			}
+			CHECK(write_blob(path, img, sizeof img) == 0);
+			CHECK(test_validate(path) < 0);
+			h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+			CHECK(h == NULL);
+			if (h)
+				dlclose(h);
+			else
+				dlerror();
+			h = NULL;
+			unlink(path);
+
+			/* DT_RELR is applied after REL/RELA: a target on a
+			 * rewritten slot (here a bitmap hit) is refused. */
+			memset(&f, 0, sizeof f);
+			snprintf(path, sizeof path, "%s/librelr.so",
+				 fx_tmpdir);
+			CHECK(fx_finish(&f, path) == 0);
+			CHECK(read_blob(path, img, sizeof img) == 0);
+			dyn_off = image_dyn_off(img);
+			CHECK(dyn_off != 0);
+			dyn = (Elf64_Dyn *)(img + dyn_off);
+			{
+				int have_relr = 0, have_sz = 0;
+
+				for (k = 0;
+				     k < 32 && dyn[k].d_tag != DT_NULL;
+				     k++) {
+					if (dyn[k].d_tag == DT_RUNPATH) {
+						dyn[k].d_tag = DT_RELR;
+						dyn[k].d_un.d_ptr =
+							IMG_DATA + 0x900;
+						have_relr = 1;
+					} else if (dyn[k].d_tag ==
+						   DT_RELAENT) {
+						dyn[k].d_tag = DT_RELRSZ;
+						dyn[k].d_un.d_val = 16;
+						have_sz = 1;
+					}
+				}
+				CHECK(have_relr && have_sz);
+			}
+			{
+				uint64_t words[2];
+
+				/* plain address 0xff8, bitmap targeting
+				 * the IRELATIVE slot at 0x1000 */
+				words[0] = 0xff8;
+				words[1] = (2u << 2) | 1u;
+				memcpy(img + IMG_DATA + 0x900, words,
+				       sizeof words);
+			}
+			CHECK(write_blob(path, img, sizeof img) == 0);
+			CHECK(test_validate(path) < 0);
+
+			/* The same shape without a slot target is fine:
+			 * no false positive on ordinary RELR data. */
+			{
+				uint64_t words[2];
+
+				words[0] = fx_fixed[L_D_RUNS];
+				words[1] = 3;	/* address words[0]+8 */
+				memcpy(img + IMG_DATA + 0x900, words,
+				       sizeof words);
+			}
+			CHECK(write_blob(path, img, sizeof img) == 0);
+			CHECK(test_validate(path) == 0);
+			unlink(path);
+
+			/* Duplicate dynamic tag: musl's decode_vec keeps the
+			 * last occurrence, so the rewriter must too.  The
+			 * second DT_RELASZ here is absurd. */
+			memset(&f, 0, sizeof f);
+			snprintf(path, sizeof path, "%s/libdup.so",
+				 fx_tmpdir);
+			CHECK(fx_finish(&f, path) == 0);
+			CHECK(read_blob(path, img, sizeof img) == 0);
+			dyn_off = image_dyn_off(img);
+			CHECK(dyn_off != 0);
+			dyn = (Elf64_Dyn *)(img + dyn_off);
+			{
+				int have = 0;
+
+				for (k = 0;
+				     k < 32 && dyn[k].d_tag != DT_NULL;
+				     k++) {
+					if (dyn[k].d_tag == DT_RUNPATH) {
+						dyn[k].d_tag = DT_RELASZ;
+						dyn[k].d_un.d_val =
+							~(Elf64_Xword)0;
+						have = 1;
+					}
+				}
+				CHECK(have);
+			}
+			CHECK(write_blob(path, img, sizeof img) == 0);
+			CHECK(test_validate(path) < 0);
+			unlink(path);
+
+			/* A clean pass-through DSO must not leak its file
+			 * image: with a large trailing size the leak would
+			 * be visible as anonymous memory.  ASan keeps freed
+			 * chunks in quarantine, so the measurement is only
+			 * meaningful without it. */
+			if (!dlsym(RTLD_DEFAULT, "__asan_init")) {
+				memset(&f, 0, sizeof f);
+				f.simple = 1;
+				f.symname = "clean_value";
+				f.symvalue = 7;
+				snprintf(path, sizeof path, "%s/libleak.so",
+					 fx_tmpdir);
+				CHECK(fx_finish(&f, path) == 0);
+				CHECK(truncate(path,
+					       IMG_SIZE + (16u << 20)) == 0);
+				{
+					long before = vmdata_kb(), after;
+
+					h = dlopen(path, RTLD_NOW |
+						   RTLD_LOCAL);
+					after = vmdata_kb();
+
+					CHECK(h != NULL);
+					if (h) {
+						dlclose(h);
+						h = NULL;
+					}
+					CHECK(before > 0 && after > 0 &&
+					      after - before < 4096);
+				}
+				unlink(path);
+			}
+
+			/* ---- no /proc: the documented temp-file fallback --- */
+			{
+				char p2[PATH_MAX];
+				int (*cv)(void);
+
+				memset(&f, 0, sizeof f);
+				f.with_ifunc = 1;
+				snprintf(p2, sizeof p2, "%s/libnoproc.so",
+					 fx_tmpdir);
+				CHECK(fx_finish(&f, p2) == 0);
+				CHECK(setenv("G2M_IRELATIVE_NO_PROC", "1",
+					     1) == 0);
+				h = dlopen(p2, RTLD_NOW | RTLD_LOCAL);
+				CHECK(h != NULL);
+				if (h) {
+					cv = (int (*)(void))
+						dlsym(h, "call_value");
+					CHECK(cv != NULL && cv() == 42);
+					dlclose(h);
+					h = NULL;
+				}
+				unsetenv("G2M_IRELATIVE_NO_PROC");
+				unlink(p2);
+			}
+
+			/* ---- fork inherits the cache and an unlocked lock -- */
+			{
+				char p3[PATH_MAX];
+				pid_t pid;
+				int st = 0;
+
+				memset(&f, 0, sizeof f);
+				f.with_ifunc = 1;
+				snprintf(p3, sizeof p3, "%s/libfork.so",
+					 fx_tmpdir);
+				CHECK(fx_finish(&f, p3) == 0);
+				h = dlopen(p3, RTLD_NOW | RTLD_LOCAL);
+				CHECK(h != NULL);
+				if (h) {
+					dlclose(h);
+					h = NULL;
+				}
+				fflush(NULL);
+				pid = fork();
+				if (pid == 0) {
+					void *ch;
+					int (*fcv)(void);
+
+					alarm(20);
+					ch = dlopen(p3, RTLD_NOW | RTLD_LOCAL);
+					fcv = ch ? (int (*)(void))
+						dlsym(ch, "call_value") : NULL;
+					_exit(fcv && fcv() == 42 ? 0 : 1);
+				}
+				CHECK(pid > 0);
+				if (pid > 0) {
+					while (waitpid(pid, &st, 0) < 0)
+						;
+					CHECK(WIFEXITED(st) &&
+					      WEXITSTATUS(st) == 0);
+				}
+				unlink(p3);
+			}
+
+			/* ---- concurrent dlopen of one fresh image --------- */
+			{
+				char p4[PATH_MAX];
+				pthread_t t[8];
+				int started = 0;
+
+				memset(&f, 0, sizeof f);
+				f.with_ifunc = 1;
+				snprintf(p4, sizeof p4, "%s/libmt.so",
+					 fx_tmpdir);
+				CHECK(fx_finish(&f, p4) == 0);
+				th_dl_path = p4;
+				th_start = 0;
+				for (i = 0; i < 8; i++)
+					CHECK(pthread_create(&t[i], NULL,
+							     th_dl_worker,
+							     NULL) == 0);
+				th_start = 1;
+				for (i = 0; i < 8; i++) {
+					void *rv = NULL;
+
+					if (pthread_join(t[i], &rv) == 0 &&
+					    rv != NULL) {
+						started++;
+						dlclose(rv);
+					}
+				}
+				CHECK(started == 8);
+				unlink(p4);
+			}
 		}
 		/* Parser-level mutations: must be refused, never crash.
 		 * These run under ASan/UBSan in check-sanitize. */

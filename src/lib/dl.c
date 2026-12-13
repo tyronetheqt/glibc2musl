@@ -638,3 +638,414 @@ G2M_EXPORT int dlinfo(void *handle, int request, void *arg)
 		return -1;
 	}
 }
+
+/* ---- dlsym ---------------------------------------------------------- */
+
+/*
+ * musl's dlsym(RTLD_NEXT) starts at the caller's next entry in link-map
+ * order.  glibc instead searches the caller's local scope, and for a
+ * dlopen()ed object that includes the whole global scope, so a libc symbol
+ * is still found from the last-loaded DSO.  libcef's localtime wrapper
+ * relies on that: a NULL made it call itself through pthread_once until
+ * the process deadlocked.
+ *
+ * Interpose dlsym: every other handle keeps musl's own answer, while
+ * RTLD_NEXT searches after the caller's object first and, only when that
+ * finds nothing, retries in the default scope.  The caller's object is
+ * located by walking musl's link map directly, never through the
+ * interposed dl_iterate_phdr() (whose own dlsym call would recurse).
+ *
+ * The real dlsym cannot be found with dlsym(RTLD_NEXT): a call from this
+ * shim would resolve back to the interposer.  musl's debugger interface
+ * exposes the head of the link map, whose dynamic symbol tables are
+ * searched directly for the next definition of "dlsym".
+ */
+
+/* Mirror of musl's private struct debug prefix (ldso/dynlink.c). */
+struct g2m_ld_debug {
+	int ver;
+	void *head;
+};
+
+extern struct g2m_ld_debug *g2m_dl_debug_addr __asm__("_dl_debug_addr");
+
+/*
+ * dlsym is reachable before musl runs any constructor: __libc_start_main()
+ * is interposed and resolves itself with dlsym() first (init_array.c is
+ * deliberately uninstrumented for that window).  The ASan runtime lives in
+ * its own DSO whose constructor has therefore not run either, and it calls
+ * dlsym(RTLD_NEXT) while initializing, so no part of this path may touch
+ * ASan shadow memory.  Every function here is a pure pointer walk and
+ * carries no instrumentation.
+ */
+#if defined(__GNUC__) && __has_attribute(no_sanitize_address)
+# define G2M_EARLY __attribute__((no_sanitize_address))
+#else
+# define G2M_EARLY
+#endif
+
+struct g2m_dyn {
+	const ElfW(Sym) *symtab;
+	const char *strtab;
+	size_t strsz;
+	const uint32_t *hash;
+	const uint32_t *gnu;
+	const ElfW(Half) *versym;
+};
+
+#define G2M_SYM_OK_TYPES (1u << STT_NOTYPE | 1u << STT_OBJECT \
+			  | 1u << STT_FUNC | 1u << STT_COMMON \
+			  | 1u << STT_TLS)
+#define G2M_SYM_OK_BINDS (1u << STB_GLOBAL | 1u << STB_WEAK \
+			  | 1u << STB_GNU_UNIQUE)
+
+G2M_EARLY
+static int g2m_dyn_parse(struct g2m_dyn *d, uintptr_t base,
+			 const ElfW(Dyn) *dyn)
+{
+	memset(d, 0, sizeof *d);
+	if (!dyn)
+		return 0;
+	for (; dyn->d_tag != DT_NULL; dyn++) {
+		switch (dyn->d_tag) {
+		case DT_SYMTAB:
+			d->symtab = (const ElfW(Sym) *)(base
+						       + dyn->d_un.d_ptr);
+			break;
+		case DT_STRTAB:
+			d->strtab = (const char *)(base + dyn->d_un.d_ptr);
+			break;
+		case DT_STRSZ:
+			d->strsz = dyn->d_un.d_val;
+			break;
+		case DT_HASH:
+			d->hash = (const uint32_t *)(base + dyn->d_un.d_ptr);
+			break;
+		case DT_GNU_HASH:
+			d->gnu = (const uint32_t *)(base + dyn->d_un.d_ptr);
+			break;
+		case DT_VERSYM:
+			d->versym = (const ElfW(Half) *)(base
+							+ dyn->d_un.d_ptr);
+			break;
+		}
+	}
+	return d->symtab && d->strtab;
+}
+
+/* Bounded string equality against STRTAB+OFF. */
+G2M_EARLY
+static int g2m_sym_name_eq(const struct g2m_dyn *d, size_t off,
+			   const char *name)
+{
+	const char *s;
+
+	if (off >= d->strsz)
+		return 0;
+	s = d->strtab + off;
+	for (; off < d->strsz; off++, s++, name++) {
+		if (*s != *name)
+			return 0;
+		if (*s == 0)
+			return 1;
+	}
+	return 0;
+}
+
+/* The SysV ELF hash, as used by musl's sysv_hash(). */
+G2M_EARLY
+static uint32_t g2m_sysv_hash(const char *s)
+{
+	uint32_t h = 0;
+
+	while (*s) {
+		h = 16 * h + (unsigned char)*s++;
+		h ^= (h >> 24) & 0xf0;
+	}
+	return h & 0xfffffff;
+}
+
+G2M_EARLY
+static uint32_t g2m_gnu_hash(const char *s)
+{
+	uint32_t h = 5381;
+
+	while (*s)
+		h += h * 32 + (unsigned char)*s++;
+	return h;
+}
+
+G2M_EARLY
+static int g2m_versym_ok(const struct g2m_dyn *d, uint32_t i)
+{
+	return !d->versym || (int16_t)d->versym[i] >= 0;
+}
+
+/*
+ * First symbol called NAME in one object's dynamic symbol table, using
+ * the same GNU-hash or SysV-hash walk as musl's loader.  Tables come from
+ * objects musl already loaded and validated, so they are trusted the same
+ * way musl trusts them.
+ */
+G2M_EARLY
+static const ElfW(Sym) *g2m_sym_lookup(const struct g2m_dyn *d,
+				       const char *name)
+{
+	const ElfW(Sym) *s;
+	uint32_t h, i;
+
+	if (d->gnu) {
+		const size_t bits = 8 * sizeof(size_t);
+		const uint32_t *g = d->gnu;
+		const size_t *bloom = (const size_t *)(g + 4);
+		uint32_t nbuckets = g[0], symoffset = g[1];
+		uint32_t bloom_size = g[2], bloom_shift = g[3];
+		const uint32_t *buckets, *chain;
+		size_t word, mask;
+
+		/* The ABI requires a power-of-two bloom size. */
+		if (!nbuckets || !bloom_size
+		    || (bloom_size & (bloom_size - 1)))
+			return NULL;
+		buckets = (const uint32_t *)(bloom + bloom_size);
+		chain = buckets + nbuckets;
+		h = g2m_gnu_hash(name);
+		word = bloom[(h / bits) & (bloom_size - 1)];
+		mask = (size_t)1 << (h % bits);
+		mask |= (size_t)1 << ((h >> bloom_shift) % bits);
+		if ((word & mask) != mask)
+			return NULL;
+		i = buckets[h % nbuckets];
+		if (i < symoffset)
+			return NULL;
+		for (;;) {
+			uint32_t ch = chain[i - symoffset];
+
+			s = &d->symtab[i];
+			if ((ch | 1) == (h | 1)
+			    && g2m_versym_ok(d, i)
+			    && g2m_sym_name_eq(d, s->st_name, name))
+				return s;
+			if (ch & 1)
+				return NULL;
+			i++;
+		}
+	}
+	if (d->hash) {
+		uint32_t nbucket = d->hash[0], nchain = d->hash[1];
+		const uint32_t *buckets = d->hash + 2;
+		const uint32_t *chain = buckets + nbucket;
+
+		h = g2m_sysv_hash(name);
+		for (i = buckets[h % nbucket]; i && i < nchain;
+		     i = chain[i]) {
+			s = &d->symtab[i];
+			if (g2m_versym_ok(d, i)
+			    && g2m_sym_name_eq(d, s->st_name, name))
+				return s;
+		}
+	}
+	return NULL;
+}
+
+/* The symbol filters of musl's find_sym2() for dlsym (need_def == 0). */
+G2M_EARLY
+static int g2m_sym_usable(const ElfW(Sym) *s)
+{
+	unsigned type = s->st_info & 0xf;
+	unsigned bind = s->st_info >> 4;
+
+	if (!s->st_shndx)
+		return 0;
+	if (!s->st_value && type != STT_TLS)
+		return 0;
+	if (!((1u << type) & G2M_SYM_OK_TYPES))
+		return 0;
+	if (!((1u << bind) & G2M_SYM_OK_BINDS))
+		return 0;
+	return 1;
+}
+
+static void *g2m_dlsym_sym;
+
+/* PT_LOAD range of MAP, read from its own ELF header.  The main
+ * executable's link_map has l_addr 0 on non-PIE builds, so a zero base is
+ * never dereferenced; such a caller is treated like musl's addr2dso()
+ * failure, which starts the search after the first object anyway. */
+G2M_EARLY
+static int g2m_map_bounds(struct g2m_link_map *map, uintptr_t *lo,
+			  uintptr_t *hi)
+{
+	const ElfW(Ehdr) *eh;
+	const ElfW(Phdr) *ph;
+	uintptr_t start, end, l = UINTPTR_MAX, h = 0;
+
+	if (!map->l_addr)
+		return 0;
+	eh = (const void *)(uintptr_t)map->l_addr;
+	if (eh->e_ident[EI_MAG0] != ELFMAG0
+	    || eh->e_ident[EI_MAG1] != ELFMAG1
+	    || eh->e_ident[EI_MAG2] != ELFMAG2
+	    || eh->e_ident[EI_MAG3] != ELFMAG3
+	    || eh->e_phentsize != sizeof(ElfW(Phdr)))
+		return 0;
+	ph = (const void *)((uintptr_t)eh + eh->e_phoff);
+	for (int i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD)
+			continue;
+		start = map->l_addr + ph[i].p_vaddr;
+		end = start + ph[i].p_memsz;
+		if (start < l)
+			l = start;
+		if (end > h)
+			h = end;
+	}
+	if (l >= h)
+		return 0;
+	*lo = l;
+	*hi = h;
+	return 1;
+}
+
+G2M_EARLY
+static struct g2m_link_map *g2m_caller_map(uintptr_t caller)
+{
+	struct g2m_ld_debug *dbg = g2m_dl_debug_addr;
+	struct g2m_link_map *map;
+	uintptr_t lo, hi;
+
+	if (!dbg)
+		return NULL;
+	for (map = dbg->head; map; map = map->l_next)
+		if (g2m_map_bounds(map, &lo, &hi)
+		    && caller >= lo && caller < hi)
+			return map;
+	return NULL;
+}
+
+static struct g2m_link_map *g2m_shim_map;
+
+G2M_EARLY
+static void *g2m_find_dlsym(void)
+{
+	struct g2m_ld_debug *dbg = g2m_dl_debug_addr;
+	struct g2m_link_map *map;
+
+	if (!dbg)
+		return NULL;
+	for (map = dbg->head; map; map = map->l_next) {
+		struct g2m_dyn d;
+		const ElfW(Sym) *s;
+		void *p;
+
+		if (!g2m_dyn_parse(&d, map->l_addr, map->l_ld))
+			continue;
+		s = g2m_sym_lookup(&d, "dlsym");
+		if (!s || !g2m_sym_usable(s))
+			continue;
+		p = (void *)(map->l_addr + s->st_value);
+		if (p == (void *)(uintptr_t)&dlsym) {
+			/* This shim; remember it so its own callers can be
+			 * told apart below. */
+			g2m_shim_map = map;
+			continue;
+		}
+		return p;
+	}
+	return NULL;
+}
+
+/* Pointer stores are idempotent and a resolved slot is never cleared, so
+ * concurrent first calls are safe. */
+G2M_EARLY
+static void *g2m_real_dlsym(void)
+{
+	void *p = __atomic_load_n(&g2m_dlsym_sym, __ATOMIC_ACQUIRE);
+
+	if (!p) {
+		p = g2m_find_dlsym();
+		if (p)
+			__atomic_store_n(&g2m_dlsym_sym, p,
+					 __ATOMIC_RELEASE);
+	}
+	return p;
+}
+
+/*
+ * What musl's RTLD_NEXT lookup would find for CALLER: the first acceptable
+ * definition after the object containing CALLER.  When CALLER is in no
+ * object musl starts at the head object and searches from the second one.
+ * A TLS definition is reported through TLS instead of being materialized;
+ * the default-scope fallback in dlsym() resolves it.
+ */
+G2M_EARLY
+static void *g2m_next_lookup(uintptr_t caller, const char *name, int *tls,
+			     int *caller_is_shim)
+{
+	struct g2m_ld_debug *dbg = g2m_dl_debug_addr;
+	struct g2m_link_map *map;
+
+	*tls = 0;
+	*caller_is_shim = 0;
+	if (!dbg || !dbg->head)
+		return NULL;
+	map = g2m_caller_map(caller);
+	if (map) {
+		*caller_is_shim = map == g2m_shim_map;
+		map = map->l_next;
+	} else {
+		map = ((struct g2m_link_map *)dbg->head)->l_next;
+	}
+	for (; map; map = map->l_next) {
+		struct g2m_dyn d;
+		const ElfW(Sym) *s;
+
+		if (!g2m_dyn_parse(&d, map->l_addr, map->l_ld))
+			continue;
+		s = g2m_sym_lookup(&d, name);
+		if (!s)
+			continue;
+		if ((s->st_info & 0xf) == STT_TLS) {
+			*tls = 1;
+			return NULL;
+		}
+		if (!g2m_sym_usable(s))
+			continue;
+		return (void *)(map->l_addr + s->st_value);
+	}
+	return NULL;
+}
+
+G2M_EARLY
+G2M_EXPORT void *dlsym(void *handle, const char *name)
+{
+	typedef void *(*g2m_dlsym_fn)(void *, const char *);
+	g2m_dlsym_fn real = (g2m_dlsym_fn)g2m_real_dlsym();
+	void *r;
+	int tls, caller_is_shim;
+
+	if (!real)
+		return NULL;
+	if (handle != RTLD_NEXT)
+		return real(handle, name);
+	r = g2m_next_lookup((uintptr_t)__builtin_return_address(0), name,
+			    &tls, &caller_is_shim);
+	if (r)
+		return r;
+	/*
+	 * Nothing usable after the caller: glibc still searches the
+	 * caller's local scope, so retry in the default scope.  Calls made
+	 * by the shim itself must not do that for code symbols: the
+	 * default scope contains this shim, so the retry could hand an
+	 * interposed function its own address and recurse (execveat()
+	 * does exactly that).  musl's next-object answer is the right one
+	 * for those calls.  TLS data cannot recurse, so it still falls
+	 * through.
+	 */
+	if (caller_is_shim && !tls)
+		return NULL;
+	r = real(RTLD_DEFAULT, name);
+	if (r)
+		dlerror();
+	return r;
+}

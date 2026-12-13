@@ -71,9 +71,10 @@
  *
  * Hostile input is expected (AppImage/Steam content), so every offset,
  * size and count is range-checked against its containing PT_LOAD and
- * checked for arithmetic overflow, tables have hard caps, and every
- * unsupported case falls back to musl's own dlopen() error instead of a
- * crash.
+ * checked for arithmetic overflow, tables have hard caps, overlapping
+ * PT_LOADs must agree on permissions, DT_RELR targets that collide with a
+ * rewritten slot are refused, and every unsupported case falls back to
+ * musl's own dlopen() error instead of a crash.
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -450,11 +451,21 @@ static int g2m_irel_vaddr_avail(const struct g2m_irel_elf *v, uint64_t addr,
 	return -1;
 }
 
-/* Is [ADDR, ADDR+LEN) inside a PT_LOAD that has all WANT permission bits? */
+/*
+ * Is [ADDR, ADDR+LEN) inside PT_LOADs that all have WANT permission bits?
+ *
+ * Overlapping PT_LOADs are mapped in program header order, so the last one
+ * covering an address wins at run time.  Requiring every covering segment
+ * to grant the permission is conservative: a disagreement means the
+ * loader's final protection is not obvious from the headers, and the image
+ * is refused instead of writing to (or jumping into) a page that may not
+ * allow it.
+ */
 static int g2m_irel_vaddr_perm(const struct g2m_irel_elf *v, uint64_t addr,
 			      uint64_t len, uint32_t want)
 {
 	size_t i;
+	int found = 0;
 
 	for (i = 0; i < v->phnum; i++) {
 		const ElfW(Phdr) *p = &v->ph[i];
@@ -465,13 +476,21 @@ static int g2m_irel_vaddr_perm(const struct g2m_irel_elf *v, uint64_t addr,
 		delta = addr - p->p_vaddr;
 		if (delta > p->p_memsz || len > p->p_memsz - delta)
 			continue;
-		if (((uint32_t)p->p_flags & want) == want)
-			return 1;
+		if (((uint32_t)p->p_flags & want) != want)
+			return 0;
+		found = 1;
 	}
-	return 0;
+	return found;
 }
 
-static uint64_t g2m_irel_max_vaddr(const struct g2m_irel_elf *v)
+/*
+ * Highest virtual address the rewritten image must stay above.  Besides the
+ * PT_LOAD segments this includes PT_GNU_RELRO: musl mprotects the RELRO
+ * range (rounded down at both ends) to PROT_READ after relocating, so
+ * placing the appended RX trampolines inside it would make them
+ * non-executable.
+ */
+static int g2m_irel_max_vaddr(const struct g2m_irel_elf *v, uint64_t *out)
 {
 	uint64_t max = 0;
 	size_t i;
@@ -480,27 +499,35 @@ static uint64_t g2m_irel_max_vaddr(const struct g2m_irel_elf *v)
 		const ElfW(Phdr) *p = &v->ph[i];
 		uint64_t end;
 
-		if (p->p_type != PT_LOAD)
+		if (p->p_type != PT_LOAD && p->p_type != PT_GNU_RELRO)
 			continue;
-		end = p->p_vaddr + p->p_memsz;
+		if (g2m_irel_add_u64(p->p_vaddr, p->p_memsz, &end))
+			return -1;
 		if (end > max)
 			max = end;
 	}
-	return max;
+	*out = max;
+	return 0;
 }
 
-/* Dynamic entry -> index in the table, or -1. */
+/*
+ * Dynamic entry -> index in the table, or -1.  musl's decode_vec() keeps
+ * the last occurrence of a duplicated tag, so the same one is used here;
+ * anything else would let the rewriter and the loader disagree about what a
+ * dynamic table says.
+ */
 static int g2m_irel_dyn_find(const struct g2m_irel_elf *v, int tag)
 {
+	int found = -1;
 	size_t i;
 
 	for (i = 0; i < v->dynnum; i++) {
 		if (v->dyn[i].d_tag == DT_NULL)
-			return -1;
+			break;
 		if (v->dyn[i].d_tag == tag)
-			return (int)i;
+			found = (int)i;
 	}
-	return -1;
+	return found;
 }
 
 /*
@@ -552,6 +579,7 @@ struct g2m_irel_range {
 struct g2m_irel_slot {
 	uint64_t got;
 	uint64_t resolver;
+	int rel;		/* came from a REL (implicit addend) range */
 };
 
 struct g2m_irel_ifunc {
@@ -579,7 +607,7 @@ static void g2m_irel_plan_free(struct g2m_irel_plan *p)
 }
 
 static int g2m_irel_slot_push(struct g2m_irel_plan *p, uint64_t got,
-			     uint64_t resolver)
+			     uint64_t resolver, int rel)
 {
 	if (p->nslots == G2M_IREL_MAX_RELOCS) {
 		errno = ENOEXEC;
@@ -599,6 +627,7 @@ static int g2m_irel_slot_push(struct g2m_irel_plan *p, uint64_t got,
 	}
 	p->slots[p->nslots].got = got;
 	p->slots[p->nslots].resolver = resolver;
+	p->slots[p->nslots].rel = rel;
 	p->nslots++;
 	return 0;
 }
@@ -643,7 +672,10 @@ static int g2m_irel_slot_cmp(const void *a, const void *b)
  * Sort by slot address and collapse duplicates.  The same slot can be
  * named by overlapping relocation ranges (DT_RELA and DT_JMPREL pointing
  * at one table); two entries for one slot must agree on the resolver, or
- * the file is malformed and is refused.
+ * the file is malformed and is refused.  For REL (implicit addend) tables
+ * even an identical duplicate is refused: musl adds the load base to the
+ * slot for every REL_RELATIVE entry, so applying it twice would corrupt
+ * the trampoline pointer and the resolver cell.
  */
 static int g2m_irel_dedupe_slots(struct g2m_irel_plan *p)
 {
@@ -655,6 +687,8 @@ static int g2m_irel_dedupe_slots(struct g2m_irel_plan *p)
 	for (i = 0; i < p->nslots; i++) {
 		if (n && p->slots[n - 1].got == p->slots[i].got) {
 			if (p->slots[n - 1].resolver != p->slots[i].resolver)
+				return -1;
+			if (p->slots[n - 1].rel || p->slots[i].rel)
 				return -1;
 			continue;
 		}
@@ -680,6 +714,113 @@ static long g2m_irel_slot_find(const struct g2m_irel_plan *p, uint64_t got)
 			hi = mid;
 	}
 	return -1;
+}
+
+/* First slot index whose address is >= ADDR (slots are sorted). */
+static size_t g2m_irel_slot_lower(const struct g2m_irel_plan *p, uint64_t addr)
+{
+	size_t lo = 0, hi = p->nslots;
+
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+
+		if (p->slots[mid].got < addr)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/*
+ * musl applies DT_RELR after REL/RELA, as `*addr += load_base`.  A RELR
+ * target that names a slot we rewrote (or a byte of the appended data
+ * segment) would corrupt a trampoline pointer or resolver cell, so such an
+ * image is refused.  In a well-formed DSO every RELR target lies inside a
+ * PT_LOAD, below CODE_START, and never overlaps an IRELATIVE slot.
+ */
+static int g2m_irel_relr_check(const struct g2m_irel_elf *v,
+			      const struct g2m_irel_plan *p,
+			      uint64_t code_start)
+{
+	int ri = g2m_irel_dyn_find(v, DT_RELR);
+	int si = g2m_irel_dyn_find(v, DT_RELRSZ);
+	const uint64_t w = sizeof(ElfW(Addr));
+	const uint64_t span = 8 * w - 1;
+	uint64_t relr, size, next = 0;
+	size_t off, n, k;
+	int have_next = 0;
+
+	if (ri < 0 || si < 0 || !v->dyn[si].d_un.d_val)
+		return 0;
+	relr = (uint64_t)v->dyn[ri].d_un.d_ptr;
+	size = (uint64_t)v->dyn[si].d_un.d_val;
+	if (size % w || g2m_irel_vaddr_to_off(v, relr, size, &off))
+		return -1;
+	n = (size_t)(size / w);
+	if (n > G2M_IREL_MAX_RELOCS)
+		return -1;
+	for (k = 0; k < n; k++) {
+		ElfW(Addr) word;
+
+		memcpy(&word, v->data + off + k * w, (size_t)w);
+		if (!(word & 1)) {
+			uint64_t at = (uint64_t)word;
+			size_t i;
+
+			if (g2m_irel_add_u64(at, w, &next))
+				return -1;
+			have_next = 1;
+			if (at >= code_start || w > code_start - at)
+				return -1;
+			i = g2m_irel_slot_lower(p, at);
+			if (i > 0 && p->slots[i - 1].got + w > at)
+				return -1;
+			if (i < p->nslots && p->slots[i].got < at + w)
+				return -1;
+			continue;
+		}
+		if (!have_next)
+			return -1;
+		{
+			unsigned h = (unsigned)(8 * w - 1 -
+				(unsigned)__builtin_clzl((unsigned long)word));
+
+			if (h >= 1) {
+				uint64_t last;
+
+				if (g2m_irel_mul_u64((uint64_t)(h - 1), w, &last) ||
+				    g2m_irel_add_u64(next, last, &last) ||
+				    last >= code_start ||
+				    w > code_start - last)
+					return -1;
+			}
+		}
+		{
+			size_t i = g2m_irel_slot_lower(p, next);
+			uint64_t lim;
+
+			if (g2m_irel_add_u64(next, span * w, &lim))
+				return -1;
+			if (i > 0 && p->slots[i - 1].got + w > next)
+				return -1;
+			for (; i < p->nslots && p->slots[i].got < lim; i++) {
+				uint64_t idx = (p->slots[i].got - next) / w;
+
+				if (idx < span &&
+				    ((word >> (idx + 1)) & 1))
+					return -1;
+				if (idx + 1 < span &&
+				    ((word >> (idx + 2)) & 1) &&
+				    next + (idx + 1) * w <
+				    p->slots[i].got + w)
+					return -1;
+			}
+		}
+		if (g2m_irel_add_u64(next, span * w, &next))
+			return -1;
+	}
+	return 0;
 }
 
 /*
@@ -726,6 +867,10 @@ static int g2m_irel_sym_count(const struct g2m_irel_elf *v,
 			return -1;
 		memcpy(hdr, v->data + hoff, 16);
 		if (hdr[2] > (1u << 24))
+			return -1;
+		/* Bound the bucket walk below; a real table has roughly one
+		 * bucket per symbol and the symbol count is capped too. */
+		if (hdr[0] > G2M_IREL_MAX_SYMS)
 			return -1;
 		if (g2m_irel_mul_u64(hdr[2], sizeof(ElfW(Addr)),
 				    &bloombytes) ||
@@ -897,12 +1042,14 @@ static int g2m_irel_plan_scan(struct g2m_irel_plan *p,
 		int pi = g2m_irel_dyn_find(v, DT_JMPREL);
 		int si = g2m_irel_dyn_find(v, DT_PLTRELSZ);
 		int ti = g2m_irel_dyn_find(v, DT_PLTREL);
-		int rela = ti >= 0 ? v->dyn[ti].d_un.d_val == DT_RELA
-#if G2M_WORDSIZE == 64
-				   : 1;
-#else
-				   : 0;
-#endif
+		/*
+		 * musl's do_relocs() uses stride 2+(DT_PLTREL==DT_RELA);
+		 * a missing DT_PLTREL decodes to (size_t)-1, so it is REL on
+		 * every architecture.  A 64-bit default of RELA here would
+		 * make us rewrite the table with a different entry size
+		 * than the loader uses.
+		 */
+		int rela = ti >= 0 && v->dyn[ti].d_un.d_val == DT_RELA;
 		uint64_t sz = v->dyn[si].d_un.d_val;
 
 		p->ranges[p->nranges].vaddr =
@@ -971,7 +1118,7 @@ static int g2m_irel_plan_scan(struct g2m_irel_plan *p,
 			if (!resolver ||
 			    !g2m_irel_vaddr_perm(v, resolver, 1, PF_X))
 				goto bad;
-			if (g2m_irel_slot_push(p, got, resolver))
+			if (g2m_irel_slot_push(p, got, resolver, !rr->rela))
 				goto bad;
 		}
 	}
@@ -999,6 +1146,14 @@ static int g2m_irel_plan_scan(struct g2m_irel_plan *p,
 		goto bad;
 	if (p->nslots > G2M_IREL_MAX_SLOTS)
 		goto bad;
+	{
+		uint64_t maxv, code_start;
+
+		if (g2m_irel_max_vaddr(v, &maxv) ||
+		    g2m_irel_align_u64(maxv, G2M_IREL_PAGE, &code_start) ||
+		    g2m_irel_relr_check(v, p, code_start))
+			goto bad;
+	}
 	if (g2m_irel_scan_ifuncs(p, v))
 		goto bad;
 	if (p->nslots + p->nifuncs > G2M_IREL_MAX_SLOTS)
@@ -1634,7 +1789,13 @@ static int g2m_irel_find_needed(const char *parent,
 		return 0;
 	}
 	g2m_irel_dir_name(parent, origin, sizeof origin);
-	env = getenv("LD_LIBRARY_PATH");
+	/*
+	 * musl only honours LD_LIBRARY_PATH when the process is not
+	 * privileged (AT_SECURE); secure_getenv gives the same answer, so a
+	 * setuid process never prepares (and redirects a DT_NEEDED to) a
+	 * library from an attacker-controlled directory.
+	 */
+	env = secure_getenv("LD_LIBRARY_PATH");
 	if (env) {
 		const char *s = env;
 
@@ -1874,13 +2035,31 @@ static int g2m_irel_build(struct g2m_irel_built *out,
 		goto fail;
 	if (g2m_irel_mul_u64(ntramp, G2M_IREL_TRAMP_STRIDE, &code_size))
 		goto fail;
-	maxv = g2m_irel_max_vaddr(v);
+	if (g2m_irel_max_vaddr(v, &maxv))
+		goto fail;
 	if (g2m_irel_align_u64(maxv, G2M_IREL_PAGE, &code_vaddr) ||
 	    g2m_irel_add_u64(code_vaddr, code_size, &t) ||
 	    g2m_irel_align_u64(t, G2M_IREL_PAGE, &data_vaddr) ||
 	    g2m_irel_align_u64(v->size, G2M_IREL_PAGE, &code_off))
 		goto fail;
-	data_off = data_vaddr;
+#if G2M_WORDSIZE == 32
+	/*
+	 * On i386 the new phdrs store 32-bit addresses: a hostile PT_LOAD
+	 * near the top of the address space must not wrap the appended
+	 * segments back over the original image.
+	 */
+	if (code_vaddr > UINTPTR_MAX || data_vaddr > UINTPTR_MAX)
+		goto fail;
+#endif
+	/*
+	 * The data segment's file offset must not alias the original bytes
+	 * (which are still reachable through PT_LOADs whose p_offset is
+	 * larger than their p_vaddr) nor the trampolines: place it after
+	 * both in the file.  Its virtual address is independent.
+	 */
+	if (g2m_irel_add_u64(code_off, code_size, &t) ||
+	    g2m_irel_align_u64(t, G2M_IREL_PAGE, &data_off))
+		goto fail;
 	if (g2m_irel_mul_u64(ntramp, G2M_IREL_CELL_SIZE, &t) ||
 	    g2m_irel_align_u64(t, 8, &used))
 		goto fail;
@@ -1964,6 +2143,10 @@ static int g2m_irel_build(struct g2m_irel_built *out,
 	    g2m_irel_align_u64(used, 8, &used))
 		goto fail;
 	data_size = used;
+#if G2M_WORDSIZE == 32
+	if (data_size > UINTPTR_MAX - data_vaddr)
+		goto fail;
+#endif
 	if (g2m_irel_add_u64(data_off, data_size, &total64) ||
 	    total64 > G2M_IREL_MAX_IMAGE ||
 	    g2m_irel_to_size(total64, &total) ||
@@ -2234,9 +2417,9 @@ static int g2m_irel_build(struct g2m_irel_built *out,
 				goto fail;
 			nd[k++] = e;
 		}
-		nd[k].d_tag = DT_NULL;
 		if (k + 1 != dyn_count)
 			goto fail;
+		nd[k].d_tag = DT_NULL;
 	}
 
 	/* new program header table, placed inside the new data segment */
@@ -2635,7 +2818,8 @@ static int g2m_irel_prepare_one(const char *path, int depth,
 		if (!e)
 			goto done;
 		e->valid = 1;
-		return 0;
+		rc = 0;
+		goto done;
 	}
 	{
 		struct g2m_irel_built b;

@@ -220,7 +220,7 @@ static int g2m_ia_page_prot(const struct dl_phdr_info *info, uintptr_t page,
 {
 	size_t i;
 	uintptr_t relro_lo = 0, relro_hi = 0;
-	int found = 0, p = 0;
+	int found = 0, agree = 1, p = 0;
 
 	for (i = 0; i < info->dlpi_phnum; i++) {
 		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
@@ -234,23 +234,46 @@ static int g2m_ia_page_prot(const struct dl_phdr_info *info, uintptr_t page,
 			relro_lo = g2m_ia_down(start, pagesz);
 			relro_hi = g2m_ia_down(end, pagesz);
 		} else if (ph->p_type == PT_LOAD && ph->p_memsz) {
+			int q;
+
 			if (g2m_ia_add(info->dlpi_addr,
 				       (uintptr_t)ph->p_vaddr, &start) ||
 			    g2m_ia_add(start, (uintptr_t)ph->p_memsz, &end))
 				continue;
-			if (page >= g2m_ia_down(start, pagesz) &&
-			    page < g2m_ia_up(end, pagesz)) {
-				p = ((ph->p_flags & PF_R) ? PROT_READ : 0) |
-				    ((ph->p_flags & PF_W) ? PROT_WRITE : 0) |
-				    ((ph->p_flags & PF_X) ? PROT_EXEC : 0);
+			if (page < g2m_ia_down(start, pagesz) ||
+			    page >= g2m_ia_up(end, pagesz))
+				continue;
+			q = ((ph->p_flags & PF_R) ? PROT_READ : 0) |
+			    ((ph->p_flags & PF_W) ? PROT_WRITE : 0) |
+			    ((ph->p_flags & PF_X) ? PROT_EXEC : 0);
+			if (!found) {
+				p = q;
 				found = 1;
+			} else if (q != p) {
+				/*
+				 * Overlapping PT_LOADs with different flags:
+				 * the loader maps them in order, so the final
+				 * protection is not visible from the headers
+				 * alone.  Refuse to guess; the slot stays
+				 * unpatched and nothing is mprotected.
+				 */
+				agree = 0;
 			}
 		}
 	}
 	if (!found)
 		return -1;
-	if (relro_hi > relro_lo && page >= relro_lo && page < relro_hi)
-		p = PROT_READ;
+	/*
+	 * musl rounds both RELRO ends down and mprotects the range to
+	 * PROT_READ after relocating, so a page inside it is exactly
+	 * read-only regardless of the PT_LOAD flags.
+	 */
+	if (relro_hi > relro_lo && page >= relro_lo && page < relro_hi) {
+		*prot = PROT_READ;
+		return 0;
+	}
+	if (!agree)
+		return -1;
 	*prot = p;
 	return 0;
 }
@@ -326,9 +349,12 @@ static void g2m_ia_gen(unsigned char *p, uintptr_t ctor,
 {
 	size_t n = 0;
 
-#if defined(__CET__) && (__CET__ & 1)
+	/*
+	 * ENDBR32 unconditionally: it is a NOP on CPUs without CET (the
+	 * encoding lives in the NOP space), and the slot is reached by an
+	 * indirect call.  Same reasoning as endbr64 above.
+	 */
 	p[n++] = 0xf3; p[n++] = 0x0f; p[n++] = 0x1e; p[n++] = 0xfb;
-#endif
 	p[n++] = 0x68; g2m_ia_put32(p + n, (uint32_t)ctx->envp); n += 4;
 	p[n++] = 0x68; g2m_ia_put32(p + n, (uint32_t)ctx->argv); n += 4;
 	p[n++] = 0x68; g2m_ia_put32(p + n, (uint32_t)ctx->argc); n += 4;
@@ -405,11 +431,15 @@ static int g2m_ia_object(struct dl_phdr_info *info, size_t size, void *data)
 			return 0;
 		if (!g2m_ia_range_ok(info, at, (size_t)ph->p_memsz))
 			return 0;
+		/*
+		 * musl's kernel_mapped_dso records every PT_DYNAMIC and the
+		 * last one wins; use the same one.  Any malformed entry
+		 * above skips the whole object instead of guessing.
+		 */
 		dyn = (const ElfW(Dyn) *)at;
 		ndyn = (size_t)(ph->p_memsz / sizeof(ElfW(Dyn)));
 		if (ndyn > G2M_IA_MAX_DYN)
 			ndyn = G2M_IA_MAX_DYN;
-		break;
 	}
 	if (!dyn)
 		return 0;
