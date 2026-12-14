@@ -265,7 +265,7 @@ __nss_files_fopen(const char *path)
 {
 	FILE *fp;
 
-	fp = fopen(path, "r");
+	fp = fopen(path, "re");
 	if (fp == NULL)
 		return NULL;
 	if (fseeko(fp, 0, SEEK_SET) < 0) {
@@ -821,7 +821,7 @@ _nss_files_setnetgrent(const char *group, struct __netgrent *result)
 				}
 				curlen = getline(&line, &line_len, fp);
 				if (curlen <= 0) {
-					if (curlen < 0 && ferror(fp))
+					if (curlen < 0 && !feof(fp))
 						read_error = 1;
 					break;
 				}
@@ -840,16 +840,18 @@ _nss_files_setnetgrent(const char *group, struct __netgrent *result)
 				}
 			}
 
+			/* A failed read cannot produce a complete entry. */
+			if (read_error) {
+				status = NSS_STATUS_UNAVAIL;
+				break;
+			}
 			if (found) {
 				status = NSS_STATUS_SUCCESS;
+				*result->cursor = '\0';
 				result->cursor = result->data;
 				result->first = 1;
 				break;
 			}
-			/* A read error leaves the stream position
-			   indeterminate; do not retry the read.  */
-			if (read_error)
-				break;
 		}
 the_end:
 		free(line);

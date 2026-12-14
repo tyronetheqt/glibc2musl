@@ -111,8 +111,13 @@ if command -v rsync >/dev/null 2>&1; then
 	rsync -a --exclude='/.git' --exclude='/build' --exclude='/vendor' \
 		"$ROOT/" "$tree/"
 else
-	cp -a "$ROOT/." "$tree/"
-	rm -rf -- "$tree/.git" "$tree/build" "$tree/vendor"
+	for entry in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
+		case ${entry##*/} in
+			.git|build|vendor) continue ;;
+		esac
+		[ -e "$entry" ] || [ -L "$entry" ] || continue
+		cp -a -- "$entry" "$tree/"
+	done
 fi
 for d in .git build vendor; do
 	if [ -e "$tree/$d" ] || [ -L "$tree/$d" ]; then

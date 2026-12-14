@@ -151,7 +151,7 @@ static int g2m_maps_load(void)
 	int fd;
 	size_t len = 0;
 
-	fd = open("/proc/self/maps", O_RDONLY);
+	fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return 0;
 	for (;;) {
@@ -217,7 +217,7 @@ static void g2m_maps_open(struct g2m_maps *m)
 		m->len = g2m_maps_len;
 		return;
 	}
-	m->fd = open("/proc/self/maps", O_RDONLY);
+	m->fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
 }
 
 static void g2m_maps_rewind(struct g2m_maps *m)
@@ -272,9 +272,16 @@ static int g2m_maps_next(struct g2m_maps *m, const char **line)
 		char c;
 
 		if (m->ri == m->rn) {
-			m->rn = read(m->fd, m->rbuf, sizeof m->rbuf);
+			do {
+				m->rn = read(m->fd, m->rbuf, sizeof m->rbuf);
+			} while (m->rn < 0 && errno == EINTR);
 			m->ri = 0;
-			if (m->rn <= 0) {
+			if (m->rn < 0) {
+				m->rn = 0;
+				m->linelen = 0;
+				return 0;
+			}
+			if (m->rn == 0) {
 				if (m->linelen) {
 					m->line[m->linelen] = 0;
 					m->line_len = m->linelen;

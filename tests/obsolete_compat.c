@@ -316,10 +316,10 @@ static void pidfd_normal_cases(void)
 	char dir[] = "/tmp/g2m-pidfd-path.XXXXXX";
 	char prog[PATH_MAX];
 	char buf[32];
-	char *true_argv[] = { (char *)"/bin/true", NULL };
-	char *probe_argv[] = { (char *)"g2m-pidfd-probe", (char *)"-c",
-			       (char *)"printf g2m-pidfd-dup2; exit 42", NULL };
-	char *bad_argv[] = { (char *)"/nonexistent/g2m-pidfd-noexec", NULL };
+	char *true_argv[] = { (char []){"/bin/true"}, NULL };
+	char *probe_argv[] = { (char []){"g2m-pidfd-probe"}, (char []){"-c"},
+			       (char []){"printf g2m-pidfd-dup2; exit 42"}, NULL };
+	char *bad_argv[] = { (char []){"/nonexistent/g2m-pidfd-noexec"}, NULL };
 	posix_spawn_file_actions_t fa;
 	int op[2] = { -1, -1 };
 	int have_dir = 0;
@@ -439,7 +439,7 @@ out:
  */
 static void pidfd_sigchld_cases(void)
 {
-	char *argv[] = { (char *)"/bin/true", NULL };
+	char *argv[] = { (char []){"/bin/true"}, NULL };
 	int i;
 
 	signal(SIGCHLD, SIG_IGN);
@@ -590,8 +590,8 @@ static void test_des(void)
 			}
 	}
 
-	passwd2des((char *)"password", pw_key);
-	passwd2des((char *)"password", pw_key2);
+	passwd2des((char []){"password"}, pw_key);
+	passwd2des((char []){"password"}, pw_key2);
 	expected_passwd2des("password", want);
 	check_int("passwd2des deterministic", memcmp(pw_key, pw_key2, 8), 0);
 	check_int("passwd2des algorithm", memcmp(pw_key, want, 8), 0);

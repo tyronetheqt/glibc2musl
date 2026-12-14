@@ -16,6 +16,30 @@
 
 static int failures;
 
+static void check_plain_parens(void)
+{
+	size_t len = 2 * 1024 * 1024;
+	char *subject = malloc(len + 1);
+	int rc;
+
+	if (!subject) {
+		fprintf(stderr, "FAIL: ordinary fnmatch: out of memory\n");
+		failures++;
+		return;
+	}
+	subject[0] = '(';
+	memset(subject + 1, 'a', len - 1);
+	subject[len] = '\0';
+	/* A literal '(' must not subject the ordinary wildcard to the
+	 * extglob engine's match budget, even with an empty pattern cache. */
+	rc = fnmatch("(*", subject, FNM_EXTMATCH);
+	free(subject);
+	if (rc != 0) {
+		fprintf(stderr, "FAIL: ordinary fnmatch with '(' returned %d\n", rc);
+		failures++;
+	}
+}
+
 static void check(const char *pat, const char *str, int flags, int want)
 {
 	int got = fnmatch(pat, str, flags) == 0;
@@ -58,8 +82,75 @@ static void check_hostile(void)
 	}
 }
 
+/*
+ * The compiled-pattern cache must be keyed by pattern contents and flags,
+ * not by address or by the last pattern seen: the same buffer can be
+ * rewritten between calls, the same text can be called with different
+ * flags, and more distinct patterns can be used than there are slots.
+ */
+static void check_cache(void)
+{
+	char buf[64];
+	int i;
+
+	/* Same pattern many times with different subjects. */
+	for (i = 0; i < 50; i++) {
+		check("@(foo|bar)*", i & 1 ? "barx" : "fooy",
+		      FNM_EXTMATCH, 1);
+		check("@(foo|bar)*", "baz", FNM_EXTMATCH, 0);
+	}
+
+	/* Same address, rewritten contents. */
+	strcpy(buf, "@(aaa|bbb)");
+	check(buf, "aaa", FNM_EXTMATCH, 1);
+	check(buf, "ccc", FNM_EXTMATCH, 0);
+	strcpy(buf, "@(ccc|ddd)");
+	check(buf, "ccc", FNM_EXTMATCH, 1);
+	check(buf, "aaa", FNM_EXTMATCH, 0);
+
+	/* Same pattern text, different flags. */
+	strcpy(buf, "@(ABC)");
+	check(buf, "abc", FNM_EXTMATCH, 0);
+	check(buf, "abc", FNM_EXTMATCH | FNM_CASEFOLD, 1);
+	check(buf, "abc", FNM_EXTMATCH, 0);
+
+	/* More distinct patterns than cache slots. */
+	for (i = 0; i < 20; i++) {
+		char pat[32], sub[32];
+
+		snprintf(pat, sizeof pat, "@(p%02dz|q%02dz)", i, i);
+		if (i & 1) {
+			snprintf(sub, sizeof sub, "q%02dz", i);
+			check(pat, sub, FNM_EXTMATCH, 1);
+		} else {
+			snprintf(sub, sizeof sub, "r%02dz", i);
+			check(pat, sub, FNM_EXTMATCH, 0);
+		}
+	}
+
+	/* Uncached (very long) pattern still matches correctly. */
+	{
+		char *longpat = malloc(700 + 8);
+		char *subject = malloc(700 + 8);
+
+		if (longpat && subject) {
+			strcpy(longpat, "@(");
+			memset(longpat + 2, 'a', 600);
+			strcpy(longpat + 602, "|b)");
+			memset(subject, 'a', 600);
+			subject[600] = '\0';
+			check(longpat, subject, FNM_EXTMATCH, 1);
+			check(longpat, "b", FNM_EXTMATCH, 1);
+			check(longpat, "c", FNM_EXTMATCH, 0);
+		}
+		free(longpat);
+		free(subject);
+	}
+}
+
 int main(void)
 {
+	check_plain_parens();
 
 	/* flags: FNM_EXTMATCH */
 	check("a?(b)c", "ac", FNM_EXTMATCH, 1);
@@ -269,6 +360,7 @@ int main(void)
 	check("?(a)b", "ab", 0, 0);
 	check("?(a)b", "b", 0, 0);
 
+	check_cache();
 	check_hostile();
 
 	if (failures) {

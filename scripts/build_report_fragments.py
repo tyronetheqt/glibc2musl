@@ -3,7 +3,6 @@
 """Summarize local symbol-analysis data as Markdown fragments."""
 from collections import Counter, defaultdict
 from pathlib import Path
-import re
 
 ROOT = Path(__file__).resolve().parent.parent
 SYM = ROOT / "vendor" / "analysis" / "symbols"
@@ -175,6 +174,8 @@ def main():
     (OUT / "ld-gap.md").write_text("```\n" + wrap_names(items) + "\n```\n")
 
     per_pkg = defaultdict(lambda: {"files": set(), "syms": set()})
+    refs = Counter()
+    bins = defaultdict(set)
     path = SYM / "corpus-undefined.tsv"
     for lineno, (name, _bind, path_) in read_tsv(path, 3):
         p = Path(path_)
@@ -189,20 +190,16 @@ def main():
         pkg = rel.parts[0]
         per_pkg[pkg]["files"].add(path_)
         per_pkg[pkg]["syms"].add(name.split("@")[0])
+        _, separator, ver = name.partition("@GLIBC_")
+        if separator:
+            refs[ver] += 1
+            bins[ver].add(path_)
     lines = ["| Debian package | ELF binaries with GLIBC refs | Unique GLIBC symbols |",
              "|---|---:|---:|"]
     for pkg in sorted(per_pkg):
         d = per_pkg[pkg]
         lines.append(f"| {pkg} | {len(d['files'])} | {len(d['syms'])} |")
     (OUT / "corpus-packages.md").write_text("\n".join(lines) + "\n")
-
-    refs = Counter()
-    bins = defaultdict(set)
-    for _lineno, (name, _bind, path_) in read_tsv(SYM / "corpus-undefined.tsv", 3):
-        if "@GLIBC_" in name:
-            ver = name.split("@GLIBC_")[1]
-            refs[ver] += 1
-            bins[ver].add(path_)
 
     def version_key(ver):
         try:

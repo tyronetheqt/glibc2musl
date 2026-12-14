@@ -945,6 +945,7 @@ static void test_socket_time64(void)
 	int sv[2], one = 1, got = 0;
 	socklen_t len = sizeof got;
 	char buf[8];
+	char payload[] = "ping";
 	struct iovec iov;
 	struct msghdr msg;
 
@@ -966,8 +967,8 @@ static void test_socket_time64(void)
 	CHECK(got == 1);
 
 	memset(&msg, 0, sizeof msg);
-	iov.iov_base = (void *)"ping";
-	iov.iov_len = 4;
+	iov.iov_base = payload;
+	iov.iov_len = sizeof payload - 1;
 	msg.msg_iov = &iov;
 	msg.msg_iovlen = 1;
 	CHECK(sendmsg64(sv[0], &msg, 0) == 4);

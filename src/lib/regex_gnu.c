@@ -1066,6 +1066,23 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 	    memchr(string + start, '\n', len - (size_t)start))
 		return -2;
 
+	last = range > length - start ? length : start + range;
+
+	/* A required first byte lets us reject a miss before copying the
+	 * subject.  The caller supplies exactly LENGTH bytes, not a C string. */
+	if (state->first_byte >= 0) {
+		const char *hit;
+		size_t stop = last == length ? len : (size_t)last + 1;
+
+		if ((size_t)start >= stop)
+			return -1;
+		hit = memchr(string + start, (unsigned char)state->first_byte,
+			     stop - (size_t)start);
+		if (!hit)
+			return -1;
+		start = (g2m_regoff_t)(hit - string);
+	}
+
 	/*
 	 * Short subjects are the common case (command lines, file names):
 	 * keep the NUL-terminated copy and the match vector on the stack
@@ -1099,27 +1116,6 @@ G2M_EXPORT g2m_regoff_t re_search(struct g2m_glibc_regex *bufp,
 		if (buf_heap)
 			free(buf);
 		return -2;
-	}
-
-	last = range > length - start ? length : start + range;
-
-	/* A required first byte lets us skip straight to its next
-	 * occurrence (or fail without entering the engine at all). */
-	if (state->first_byte >= 0) {
-		const char *hit;
-
-		if ((size_t)start >= len) {
-			rc = -1;
-			goto out;
-		}
-		hit = memchr(string + start,
-			     (unsigned char)state->first_byte,
-			     (size_t)(last - start) + 1);
-		if (!hit) {
-			rc = -1;
-			goto out;
-		}
-		start = (g2m_regoff_t)(hit - string);
 	}
 
 	/*

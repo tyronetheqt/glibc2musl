@@ -501,12 +501,20 @@ static const struct option g_longopts[] = {
 	{ NULL, 0, NULL, 0 },
 };
 
-static void scenario(const char *label, char *const argv[], int argc,
+static void scenario(const char *label, const char *const args[], int argc,
 		     const char *optstring, const struct option *longopts,
 		     int longonly, int posix)
 {
-	int ret, idx;
+	char **argv = calloc((size_t)argc + 1, sizeof *argv);
+	int ret, idx, call, i;
 
+	if (!argv)
+		abort();
+	for (i = 0; i < argc; i++) {
+		argv[i] = strdup(args[i]);
+		if (!argv[i])
+			abort();
+	}
 	if (posix)
 		setenv("POSIXLY_CORRECT", "1", 1);
 	else
@@ -516,7 +524,6 @@ static void scenario(const char *label, char *const argv[], int argc,
 	opterr = 0;
 	optopt = 0;
 	optarg = NULL;
-	int call;
 
 	emit("-- %s", label);
 	/* A fixed number of calls keeps the transcript aligned even when the
@@ -543,7 +550,7 @@ static void scenario(const char *label, char *const argv[], int argc,
 				show_arg = 1;
 			else if (ret > 0 && ret < 256) {
 				if (idx >= 0 && longopts)
-					show_arg = g_longopts[idx].has_arg !=
+					show_arg = longopts[idx].has_arg !=
 						   no_argument;
 				else {
 					const char *p = strchr(optstring, ret);
@@ -572,91 +579,97 @@ static void scenario(const char *label, char *const argv[], int argc,
 	{
 		char rest[512];
 		size_t o = 0;
-		int i;
-
 		rest[0] = '\0';
-		for (i = optind; i < argc; i++)
-			o += (size_t)snprintf(rest + o, sizeof rest - o,
-					     " [%d]=%s", i, argv[i]);
+		for (i = optind; i < argc; i++) {
+			int n = snprintf(rest + o, sizeof rest - o,
+					 " [%d]=%s", i, argv[i]);
+
+			if (n < 0 || (size_t)n >= sizeof rest - o)
+				abort();
+			o += (size_t)n;
+		}
 		emit("end optind=%d argv=%s", optind, rest);
 	}
 	unsetenv("POSIXLY_CORRECT");
+	for (i = 0; i < argc; i++)
+		free(argv[i]);
+	free(argv);
 }
 
 static void run_short(void)
 {
 	{
-		char *av[] = { "p", "-a", "-b", "foo", "-c", NULL };
+		const char *av[] = { "p", "-a", "-b", "foo", "-c", NULL };
 
 		scenario("short basic", av, 5, "ab:c", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-abfoo", NULL };
+		const char *av[] = { "p", "-abfoo", NULL };
 
 		scenario("short cluster", av, 2, "ab:", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-acd", NULL };
+		const char *av[] = { "p", "-acd", NULL };
 
 		scenario("short optional cluster", av, 2, "ac::d", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-cfoo", NULL };
+		const char *av[] = { "p", "-cfoo", NULL };
 
 		scenario("short optional attached", av, 2, "c::", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-c", "foo", NULL };
+		const char *av[] = { "p", "-c", "foo", NULL };
 
 		scenario("short optional separate", av, 3, "c::", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-b", NULL };
+		const char *av[] = { "p", "-b", NULL };
 
 		scenario("short missing arg", av, 2, "ab:", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-b", NULL };
+		const char *av[] = { "p", "-b", NULL };
 
 		scenario("short missing arg colon", av, 2, ":ab:", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-x", NULL };
+		const char *av[] = { "p", "-x", NULL };
 
 		scenario("short invalid", av, 2, "ab:", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-x", NULL };
+		const char *av[] = { "p", "-x", NULL };
 
 		scenario("short invalid colon", av, 2, ":ab:", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-a", "-b", "foo", "-c", NULL };
+		const char *av[] = { "p", "-a", "-b", "foo", "-c", NULL };
 
 		scenario("short plus", av, 5, "+ab:c", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-a", "-b", "foo", "-c", NULL };
+		const char *av[] = { "p", "-a", "-b", "foo", "-c", NULL };
 
 		scenario("short minus", av, 5, "-ab:c", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "foo", "-a", "bar", "-b", "baz", NULL };
+		const char *av[] = { "p", "foo", "-a", "bar", "-b", "baz", NULL };
 
 		scenario("short permute", av, 6, "ab:", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "foo", "-a", "bar", "-b", "baz", NULL };
+		const char *av[] = { "p", "foo", "-a", "bar", "-b", "baz", NULL };
 
 		scenario("short posixly", av, 6, "ab:", NULL, 0, 1);
 	}
 	{
-		char *av[] = { "p", "-a", "--", "-b", NULL };
+		const char *av[] = { "p", "-a", "--", "-b", NULL };
 
 		scenario("short dashdash", av, 4, "ab:", NULL, 0, 0);
 	}
 	{
-		char *av[] = { "p", "-a", "-", "-b", NULL };
+		const char *av[] = { "p", "-a", "-", "-b", NULL };
 
 		scenario("short lone dash", av, 4, "ab:", NULL, 0, 0);
 	}
@@ -665,87 +678,87 @@ static void run_short(void)
 static void run_long(void)
 {
 	{
-		char *av[] = { "p", "--alpha=foo", NULL };
+		const char *av[] = { "p", "--alpha=foo", NULL };
 
 		scenario("long required eq", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--alpha", "foo", NULL };
+		const char *av[] = { "p", "--alpha", "foo", NULL };
 
 		scenario("long required space", av, 3, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--alpha=", NULL };
+		const char *av[] = { "p", "--alpha=", NULL };
 
 		scenario("long required empty", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--beta", NULL };
+		const char *av[] = { "p", "--beta", NULL };
 
 		scenario("long optional none", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--beta=foo", NULL };
+		const char *av[] = { "p", "--beta=foo", NULL };
 
 		scenario("long optional eq", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--beta", "foo", NULL };
+		const char *av[] = { "p", "--beta", "foo", NULL };
 
 		scenario("long optional space", av, 3, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--bet", NULL };
+		const char *av[] = { "p", "--bet", NULL };
 
 		scenario("long unambiguous", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--beta", NULL };
+		const char *av[] = { "p", "--beta", NULL };
 
 		scenario("long exact", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--be", NULL };
+		const char *av[] = { "p", "--be", NULL };
 
 		scenario("long ambiguous", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--nope", NULL };
+		const char *av[] = { "p", "--nope", NULL };
 
 		scenario("long unknown", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--alpha", NULL };
+		const char *av[] = { "p", "--alpha", NULL };
 
 		scenario("long missing", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--flag", NULL };
+		const char *av[] = { "p", "--flag", NULL };
 
 		scenario("long flag", av, 2, "", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--delta", "7", "-c", NULL };
+		const char *av[] = { "p", "--delta", "7", "-c", NULL };
 
 		scenario("long val 1000", av, 4, "c", g_longopts, 0, 0);
 	}
 	{
-		char *av[] = { "p", "--alpha=foo", NULL };
+		const char *av[] = { "p", "--alpha=foo", NULL };
 
 		scenario("long only eq", av, 2, "a:", g_longopts, 1, 0);
 	}
 	{
-		char *av[] = { "p", "-alpha=foo", NULL };
+		const char *av[] = { "p", "-alpha=foo", NULL };
 
 		scenario("long only shortish", av, 2, "a:", g_longopts, 1, 0);
 	}
 	{
-		char *av[] = { "p", "-a", "foo", NULL };
+		const char *av[] = { "p", "-a", "foo", NULL };
 
 		scenario("long only short", av, 3, "a:", g_longopts, 1, 0);
 	}
 	{
-		char *av[] = { "p", "-c", "--beta=2", "x", NULL };
+		const char *av[] = { "p", "-c", "--beta=2", "x", NULL };
 
 		scenario("long mixed", av, 4, "c", g_longopts, 0, 0);
 	}

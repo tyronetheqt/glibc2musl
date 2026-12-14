@@ -722,6 +722,8 @@ static void test_strto(void)
 		(f128 (*)(const wchar_t *, wchar_t **))need("wcstof128");
 	f128 (*strtof128_nan)(const char *, char **) =
 		(f128 (*)(const char *, char **))need("__strtof128_nan");
+	char sentinel[] = "unset";
+	wchar_t wsentinel[] = L"unset";
 	char *end;
 	wchar_t *wend;
 	f128 v;
@@ -729,7 +731,7 @@ static void test_strto(void)
 	if (!strtof128)
 		return;
 
-	end = (char *)"unset";
+	end = sentinel;
 	errno = 0;
 	v = strtof128("1.5", &end);
 	CHECK(v == (f128)1.5L && end && *end == '\0' && errno == 0,
@@ -762,12 +764,12 @@ static void test_strto(void)
 	v = strtof128("1e-5000", &end);
 	CHECK(v == 0 && errno == ERANGE, "strtof128 underflow ERANGE");
 
-	end = (char *)"unset";
+	end = sentinel;
 	v = strtof128("", &end);
 	CHECK(v == 0 && end && *end == '\0', "strtof128 empty");
 
 	if (strtof128_l) {
-		end = (char *)"unset";
+		end = sentinel;
 		errno = 0;
 		v = strtof128_l("2.25xyz", &end, (locale_t)0);
 		CHECK(v == (f128)2.25L && end && strcmp(end, "xyz") == 0 &&
@@ -775,7 +777,7 @@ static void test_strto(void)
 	}
 
 	if (wcstof128) {
-		wend = (wchar_t *)L"unset";
+		wend = wsentinel;
 		errno = 0;
 		v = wcstof128(L"3.5tail", &wend);
 		CHECK(v == (f128)3.5L && wend && wcscmp(wend, L"tail") == 0 &&
@@ -783,11 +785,11 @@ static void test_strto(void)
 	}
 
 	if (strtof128_nan) {
-		end = (char *)"unset";
+		end = sentinel;
 		v = strtof128_nan("(123)", &end);
 		CHECK(__builtin_isnan(v) && end && *end == '\0',
 		      "__strtof128_nan payload");
-		end = (char *)"unset";
+		end = sentinel;
 		v = strtof128_nan("nan(0x10)rest", &end);
 		CHECK(__builtin_isnan(v) && end && strcmp(end, "rest") == 0,
 		      "__strtof128_nan full token/endptr");

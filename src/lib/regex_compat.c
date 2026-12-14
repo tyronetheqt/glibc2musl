@@ -175,7 +175,6 @@ static size_t g2m_call_regerror(int errcode, const regex_t *preg,
 
 struct g2m_caller {
 	uintptr_t address;
-	int found;
 	int glibc;
 };
 
@@ -268,7 +267,6 @@ static int g2m_phdr_callback(struct dl_phdr_info *info, size_t size, void *data)
 	if (!inside)
 		return 0;
 
-	caller->found = 1;
 	caller->glibc = g2m_object_needs_glibc(info, dynph, lo, hi);
 	return 1;
 }
@@ -280,7 +278,7 @@ static int g2m_caller_is_glibc(uintptr_t address)
 	if (!address)
 		return 0;
 	dl_iterate_phdr(g2m_phdr_callback, &caller);
-	return caller.found ? caller.glibc : 0;
+	return caller.glibc;
 }
 
 /* ---- glibc-layout handles -------------------------------------------- */
@@ -338,7 +336,7 @@ static void g2m_clear_glibc_handle(regex_t *preg)
 }
 
 /*
- * Copy musl's 64-bit match offsets into glibc's 32-bit regmatch_t array.
+ * Copy musl's word-sized match offsets into glibc's 32-bit regmatch_t array.
  * DELTA maps a slice-relative match back to the full string.  All entries
  * are validated before any caller storage is written.
  */
@@ -355,7 +353,7 @@ static int g2m_copy_matches(size_t nmatch, const regmatch_t *src,
 			continue;
 		if (so < 0 || eo < so)
 			return REG_ESPACE;
-		if (so + delta > INT_MAX || eo + delta > INT_MAX)
+		if (eo > INT_MAX - delta)
 			return REG_ESPACE;
 	}
 	for (i = 0; i < nmatch; i++) {
@@ -436,7 +434,7 @@ static int g2m_glibc_regexec(struct g2m_regex_state *state, const char *string,
 	{
 		int so = pmatch[0].rm_so;
 		int eo = pmatch[0].rm_eo;
-		size_t len, i;
+		size_t i;
 
 		if (so < 0 || eo < so) {
 			rc = REG_BADPAT;
@@ -452,6 +450,55 @@ static int g2m_glibc_regexec(struct g2m_regex_state *state, const char *string,
 				rc = REG_BADPAT;
 				goto out;
 			}
+		}
+		if (so == eo) {
+			/*
+			 * glibc searches the zero-length range at SO inside
+			 * the [0, EO) subject: only an empty match at SO can
+			 * succeed.  Probing the empty slice directly avoids
+			 * the prefix search returning an earlier match.
+			 */
+			int flags = eflags & ~REG_STARTEND;
+			int bol = (so == 0 && !(flags & REG_NOTBOL)) ||
+				  ((state->cflags & REG_NEWLINE) && so > 0 &&
+				   string[so - 1] == '\n');
+			int eol = !(flags & REG_NOTEOL);
+			int probe = (bol ? 0 : REG_NOTBOL) |
+				    (eol ? 0 : REG_NOTEOL);
+
+			memset(matches, 0xff,
+			       alloc_nmatch * sizeof(*matches));
+			rc = g2m_call_regexec(priv, "", alloc_nmatch,
+					      matches, probe);
+			if (rc != 0 && !bol && eol) {
+				/*
+				 * musl drops empty alternatives after a
+				 * leading ^ when REG_NOTBOL is set.  Retry
+				 * with BOL allowed, but accept only when the
+				 * pattern can match empty without needing
+				 * end-of-string.
+				 */
+				regmatch_t m;
+
+				memset(matches, 0xff,
+				       alloc_nmatch * sizeof(*matches));
+				rc = g2m_call_regexec(priv, "", alloc_nmatch,
+						      matches,
+						      REG_NOTEOL);
+				if (rc == 0) {
+					int rc2 = g2m_call_regexec(priv, "x",
+								  1, &m,
+								  REG_NOTEOL);
+
+					if (rc2 != 0 || m.rm_so != 0 ||
+					    m.rm_eo != 0)
+						rc = REG_NOMATCH;
+				}
+			}
+			if (rc == 0 && !nosub)
+				rc = g2m_copy_matches(nmatch, matches,
+						      pmatch, so);
+			goto out;
 		}
 		buf = malloc((size_t)eo + 1);
 		if (!buf) {
@@ -469,30 +516,16 @@ static int g2m_glibc_regexec(struct g2m_regex_state *state, const char *string,
 						      0);
 			goto out;
 		}
-		if (rc != 0 && rc != REG_NOMATCH)
-			goto out;
-		if (rc == REG_NOMATCH)
+		if (rc != 0)
 			goto out;
 
-		len = (size_t)(eo - so);
 		if (so > 0) {
-			char *context = malloc(len + 2);
-
-			if (!context) {
-				rc = REG_ESPACE;
-				goto out;
-			}
-			context[0] = string[so - 1];
-			memcpy(context + 1, string + so, len);
-			context[len + 1] = '\0';
 			memset(matches, 0xff,
 			       alloc_nmatch * sizeof(*matches));
-			rc = g2m_call_regexec(priv, context, alloc_nmatch,
+			rc = g2m_call_regexec(priv, buf + so - 1, alloc_nmatch,
 					      matches,
-					      (eflags & ~(REG_STARTEND |
-							  REG_NOTBOL)) |
+					      (eflags & ~REG_STARTEND) |
 						      REG_NOTBOL);
-			free(context);
 			if (rc == 0 && matches[0].rm_so >= 1) {
 				if (!nosub)
 					rc = g2m_copy_matches(nmatch, matches,
@@ -500,9 +533,7 @@ static int g2m_glibc_regexec(struct g2m_regex_state *state, const char *string,
 							      (long)so - 1);
 				goto out;
 			}
-			if (rc != 0 && rc != REG_NOMATCH)
-				goto out;
-			if (rc == REG_NOMATCH)
+			if (rc != 0)
 				goto out;
 		}
 

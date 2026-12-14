@@ -1364,9 +1364,14 @@ G2M_EXPORT int
 __libc_res_nameinquery(const char *name, int type, int class,
 		       const unsigned char *buf, const unsigned char *eom)
 {
-	const unsigned char *cp = buf + HFIXEDSZ;
-	int qdcount = ntohs(((const HEADER *)buf)->qdcount);
+	const unsigned char *cp;
+	int qdcount;
 
+	if (eom - buf < HFIXEDSZ)
+		return -1;
+	cp = buf + 4; /* QDCOUNT */
+	NS_GET16(qdcount, cp);
+	cp = buf + HFIXEDSZ;
 	while (qdcount-- > 0) {
 		char tname[MAXDNAME + 1];
 		int n, ttype, tclass;
@@ -1375,7 +1380,7 @@ __libc_res_nameinquery(const char *name, int type, int class,
 		if (n < 0)
 			return -1;
 		cp += n;
-		if (cp + 2 * NS_INT16SZ > eom)
+		if (eom - cp < 2 * NS_INT16SZ)
 			return -1;
 		NS_GET16(ttype, cp);
 		NS_GET16(tclass, cp);
@@ -1390,7 +1395,7 @@ G2M_EXPORT int
 __libc_res_queriesmatch(const unsigned char *buf1, const unsigned char *eom1,
 			const unsigned char *buf2, const unsigned char *eom2)
 {
-	int qdcount;
+	int qdcount, qdcount2;
 	const unsigned char *cp;
 
 	if (eom1 - buf1 < HFIXEDSZ || eom2 - buf2 < HFIXEDSZ)
@@ -1398,23 +1403,22 @@ __libc_res_queriesmatch(const unsigned char *buf1, const unsigned char *eom1,
 
 	/* Only the header section is present in replies to dynamic
 	   update packets.  */
-	if (((const HEADER *)buf1)->opcode == ns_o_update
-	    && ((const HEADER *)buf2)->opcode == ns_o_update)
+	if (((buf1[2] >> 3) & 0x0f) == ns_o_update
+	    && ((buf2[2] >> 3) & 0x0f) == ns_o_update)
 		return 1;
 
-	/* Note that we initially do not convert QDCOUNT to host byte
-	   order.  We can compare it with the second buffer's QDCOUNT
-	   value without doing this.  */
-	qdcount = ((const HEADER *)buf1)->qdcount;
-	if (qdcount != ((const HEADER *)buf2)->qdcount)
+	cp = buf1 + 4;
+	NS_GET16(qdcount, cp);
+	cp = buf2 + 4;
+	NS_GET16(qdcount2, cp);
+	if (qdcount != qdcount2)
 		return 0;
 
-	qdcount = htons((unsigned short)qdcount);
 	cp = buf1 + HFIXEDSZ;
 
 	while (qdcount-- > 0) {
 		char tname[MAXDNAME + 1];
-		int n, ttype, tclass;
+		int n, ttype, tclass, match;
 
 		n = g2m_dn_expand(buf1, eom1, cp, tname, sizeof tname);
 		if (n < 0)
@@ -1424,8 +1428,9 @@ __libc_res_queriesmatch(const unsigned char *buf1, const unsigned char *eom1,
 			return -1;
 		NS_GET16(ttype, cp);
 		NS_GET16(tclass, cp);
-		if (!__libc_res_nameinquery(tname, ttype, tclass, buf2, eom2))
-			return 0;
+		match = __libc_res_nameinquery(tname, ttype, tclass, buf2, eom2);
+		if (match <= 0)
+			return match;
 	}
 	return 1;
 }

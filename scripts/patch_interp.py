@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Patch PT_INTERP of an ELF64 executable in place.
+"""Write an ELF64 executable with a replacement PT_INTERP.
 
 Usage: patch_interp.py INPUT OUTPUT NEW_INTERP
 
-The new interpreter path must not be longer than the existing one; the
-remainder is NUL padded, exactly like patchelf does it.
+INPUT and OUTPUT may be the same file. The new interpreter path must not
+be longer than the existing one; the remaining bytes are NUL padded.
 """
 import struct
 import sys

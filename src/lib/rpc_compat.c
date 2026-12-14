@@ -63,6 +63,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -1253,6 +1254,18 @@ static int64_t g2m_now_ms(void)
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static int g2m_timeout_ms(g2m_rpc_timeval timeout)
+{
+	int64_t ms;
+
+	if (__builtin_mul_overflow((int64_t)timeout.tv_sec, 1000, &ms) ||
+	    __builtin_add_overflow(ms, (int64_t)timeout.tv_usec / 1000, &ms))
+		return timeout.tv_sec < 0 ? 0 : INT_MAX;
+	if (ms > INT_MAX)
+		return INT_MAX;
+	return ms > 0 ? (int)ms : 0;
+}
+
 static int g2m_poll(int fd, short events, int timeout_ms)
 {
 	struct pollfd pfd;
@@ -1607,15 +1620,13 @@ static enum clnt_stat g2m_rpc_call(CLIENT *cl, unsigned long proc,
 		timeout.tv_sec = 60;
 		timeout.tv_usec = 0;
 	}
-	timeout_ms = (int64_t)timeout.tv_sec * 1000 + timeout.tv_usec / 1000;
-	if (timeout_ms <= 0)
+	timeout_ms = g2m_timeout_ms(timeout);
+	if (timeout_ms == 0)
 		timeout_ms = 1;
-	if (timeout_ms > 0x7fffffff)
-		timeout_ms = 0x7fffffff;
 	deadline = g2m_now_ms() + timeout_ms;
 
-	retry_ms = (int)(p->retry.tv_sec * 1000 + p->retry.tv_usec / 1000);
-	if (retry_ms <= 0)
+	retry_ms = g2m_timeout_ms(p->retry);
+	if (retry_ms == 0)
 		retry_ms = G2M_DEFAULT_RETRY_SEC * 1000;
 
 	callbuf = malloc(G2M_RPC_BUF_SIZE);
@@ -2338,12 +2349,14 @@ G2M_EXPORT int _rpc_dtablesize(void)
 
 G2M_EXPORT void xprt_register(SVCXPRT *xprt)
 {
-	int sock, i;
+	int sock, i, slot = -1;
 	struct pollfd *newp;
 
 	if (xprt == NULL)
 		return;
 	sock = xprt->xp_sock;
+	if (sock < 0)
+		return;
 	if (g2m_xports == NULL) {
 		g2m_xports_size = _rpc_dtablesize();
 		if (g2m_xports_size <= 0)
@@ -2353,27 +2366,29 @@ G2M_EXPORT void xprt_register(SVCXPRT *xprt)
 		if (g2m_xports == NULL)
 			return;
 	}
-	if (sock >= 0 && sock < g2m_xports_size)
-		g2m_xports[sock] = xprt;
-	if (sock >= 0 && sock < FD_SETSIZE)
-		FD_SET(sock, &svc_fdset);
+	if (sock >= g2m_xports_size)
+		return;
 
 	for (i = 0; i < svc_max_pollfd; i++) {
-		if (svc_pollfd[i].fd == -1) {
-			svc_pollfd[i].fd = sock;
-			svc_pollfd[i].events = POLLIN | POLLPRI;
-			return;
+		if (svc_pollfd[i].fd == sock) {
+			slot = i;
+			break;
 		}
+		if (svc_pollfd[i].fd == -1 && slot < 0)
+			slot = i;
 	}
-	newp = realloc(svc_pollfd,
-		       sizeof(*svc_pollfd) * (size_t)(svc_max_pollfd + 1));
-	if (newp == NULL)
-		return;
-	svc_pollfd = newp;
-	svc_pollfd[svc_max_pollfd].fd = sock;
-	svc_pollfd[svc_max_pollfd].events = POLLIN | POLLPRI;
-	svc_pollfd[svc_max_pollfd].revents = 0;
-	svc_max_pollfd++;
+	if (slot < 0) {
+		newp = realloc(svc_pollfd,
+			       ((size_t)svc_max_pollfd + 1) * sizeof(*svc_pollfd));
+		if (newp == NULL)
+			return;
+		svc_pollfd = newp;
+		slot = svc_max_pollfd++;
+	}
+	svc_pollfd[slot] = (struct pollfd){ .fd = sock, .events = POLLIN | POLLPRI };
+	g2m_xports[sock] = xprt;
+	if (sock < FD_SETSIZE)
+		FD_SET(sock, &svc_fdset);
 }
 
 G2M_EXPORT void xprt_unregister(SVCXPRT *xprt)
@@ -2383,10 +2398,11 @@ G2M_EXPORT void xprt_unregister(SVCXPRT *xprt)
 	if (xprt == NULL)
 		return;
 	sock = xprt->xp_sock;
-	if (g2m_xports != NULL && sock >= 0 && sock < g2m_xports_size &&
-	    g2m_xports[sock] == xprt)
-		g2m_xports[sock] = NULL;
-	if (sock >= 0 && sock < FD_SETSIZE)
+	if (g2m_xports == NULL || sock < 0 || sock >= g2m_xports_size ||
+	    g2m_xports[sock] != xprt)
+		return;
+	g2m_xports[sock] = NULL;
+	if (sock < FD_SETSIZE)
 		FD_CLR(sock, &svc_fdset);
 	for (i = 0; i < svc_max_pollfd; i++) {
 		if (svc_pollfd[i].fd == sock)
@@ -2615,6 +2631,10 @@ static SVCXPRT *g2m_svc_alloc(int fd, unsigned int bufsize)
 
 	if (bufsize < 1024)
 		bufsize = 1024;
+	if (bufsize > (unsigned int)INT_MAX - 3) {
+		errno = EOVERFLOW;
+		return NULL;
+	}
 	bufsize = (bufsize + 3u) & ~3u;
 	xprt = calloc(1, sizeof(*xprt));
 	p = calloc(1, sizeof(*p));
@@ -3123,6 +3143,9 @@ G2M_EXPORT void svc_getreq_common(const int fd)
 				svcerr_noprog(xprt);
 		}
 call_done:
+		/* Dispatch may destroy or replace its own transport. */
+		if (g2m_xports[fd] != xprt)
+			break;
 		stat = xprt->xp_ops->xp_stat(xprt);
 		if (stat == XPRT_DIED) {
 			xprt->xp_ops->xp_destroy(xprt);
@@ -3136,7 +3159,7 @@ G2M_EXPORT void svc_getreq(int rdfds)
 	int i;
 
 	for (i = 0; i < 32 && i < _rpc_dtablesize(); i++) {
-		if (rdfds & (1 << i))
+		if (rdfds & (1u << i))
 			svc_getreq_common(i);
 	}
 }
@@ -3156,27 +3179,38 @@ G2M_EXPORT void svc_getreqset(fd_set *readfds)
 	}
 }
 
-G2M_EXPORT void svc_getreq_poll(struct pollfd *pfdp, int pollretval)
+static void g2m_svc_getreq_poll(struct pollfd *pfdp, int count, int pollretval)
 {
 	int i, fds_found;
 
-	if (pfdp == NULL || pollretval == 0)
+	if (pfdp == NULL || pollretval <= 0)
 		return;
-	for (i = fds_found = 0; i < svc_max_pollfd; i++) {
-		struct pollfd *p = &pfdp[i];
+	for (i = fds_found = 0; i < count; i++) {
+		/* The exported poll vector itself may be reallocated by a
+		   dispatch callback; its existing indices remain valid. */
+		struct pollfd p = pfdp[i];
 
-		if (p->fd != -1 && p->revents) {
-			if (p->revents & POLLNVAL) {
+		if (p.fd >= 0 && p.revents) {
+			if (p.revents & POLLNVAL) {
 				if (g2m_xports != NULL &&
-				    p->fd < g2m_xports_size)
-					xprt_unregister(g2m_xports[p->fd]);
+				    p.fd < g2m_xports_size)
+					xprt_unregister(g2m_xports[p.fd]);
 			} else {
-				svc_getreq_common(p->fd);
+				int live = pfdp == svc_pollfd;
+
+				svc_getreq_common(p.fd);
+				if (live)
+					pfdp = svc_pollfd;
 			}
 			if (++fds_found >= pollretval)
 				break;
 		}
 	}
+}
+
+G2M_EXPORT void svc_getreq_poll(struct pollfd *pfdp, int pollretval)
+{
+	g2m_svc_getreq_poll(pfdp, svc_max_pollfd, pollretval);
 }
 
 G2M_EXPORT void svc_exit(void)
@@ -3208,7 +3242,7 @@ G2M_EXPORT void svc_run(void)
 			local[i].events = svc_pollfd[i].events;
 			local[i].revents = 0;
 		}
-		r = poll(local, (nfds_t)svc_max_pollfd, -1);
+		r = poll(local, (nfds_t)local_max, -1);
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
@@ -3216,7 +3250,7 @@ G2M_EXPORT void svc_run(void)
 		}
 		if (r == 0)
 			continue;
-		svc_getreq_poll(local, r);
+		g2m_svc_getreq_poll(local, local_max, r);
 	}
 	g2m_svc_exit_flag = 0;
 	free(local);

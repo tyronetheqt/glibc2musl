@@ -1042,9 +1042,9 @@ G2M_EXPORT size_t mbrtoc8(unsigned char *pc8, const char *s, size_t n,
 	if (g2m_pending_take(ps, pc8))
 		return (size_t)-3;
 	if (s == NULL) {
+		/* glibc treats this as pc8 == NULL, s == "", n == 1: the
+		 * state is reset but no output code unit is written. */
 		memset(ps, 0, sizeof *ps);
-		if (pc8)
-			*pc8 = 0;
 		return 0;
 	}
 	r = mbrtowc(&wc, s, n, ps);
@@ -1070,6 +1070,10 @@ G2M_EXPORT size_t c8rtomb(char *s, unsigned char c8, mbstate_t *ps)
 
 	if (!ps)
 		ps = &internal;
+	if (s == NULL)
+		/* glibc ignores the code unit and behaves as if u8'\0'
+		 * had been passed. */
+		c8 = 0;
 	p = (unsigned char *)ps;
 	if (c8 == 0) {
 		memset(ps, 0, sizeof *ps);

@@ -2,11 +2,9 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Architecture guard tests.
 #
-# Pins the supported target (x86-64 Linux, musl, LP64) and probes what
-# happens when the tree is pointed at something else: the Makefile gate must
-# reject it, and architecture-specific sources must fail loudly instead of
-# compiling into a shim with the wrong ABI.  Nothing outside a temporary
-# directory is modified and no packages are installed.
+# Checks the default x86-64 Linux/musl/LP64 target, the i386 compile guards
+# and rejection of unsupported architectures and data models. Nothing
+# outside a temporary directory is modified and no packages are installed.
 #
 # Cross-compiler and multilib probes are skipped when the toolchain for them
 # is absent.  Exits 77 when no check could run, 1 when a check failed.
@@ -55,32 +53,14 @@ if grep -Eq 'x86-64 Linux with musl' "$ROOT/README.md"; then
 else
 	no 'README no longer declares x86-64 Linux with musl as the platform'
 fi
-readme_flat=$(tr '\n' ' ' <"$ROOT/README.md")
-if printf '%s\n' "$readme_flat" |
-	grep -Eqi 'other architectures.*unverified|other platforms are untested'; then
-	ok 'README marks other architectures as unverified/untested'
+if grep -q 'TARGET=i386' "$ROOT/README.md"; then
+	ok 'README documents the i386 build target'
 else
-	no 'README does not mark other architectures as unverified/untested'
+	no 'README does not document the i386 build target'
 fi
-# Scan only documents that exist: a missing file must not make this pass.
-arch_name_guard() {
-	set -- "$ROOT/README.md"
-	for doc in "$ROOT"/docs/*.md; do
-		[ -f "$doc" ] || continue
-		set -- "$@" "$doc"
-	done
-	grep -Eiq 'aarch64|arm64|riscv|powerpc|ppc64|s390x?|i[3-6]86' "$@"
-}
-arch_status=0
-arch_name_guard || arch_status=$?
-case $arch_status in
-	0) no 'README/docs mention an architecture other than x86-64' ;;
-	1) ok 'README/docs claim no architecture other than x86-64' ;;
-	*) no 'could not scan README/docs for architecture names' ;;
-esac
 
 # The gate must test every property the tree relies on.
-guard=$(sed -n '/#if !defined(__linux__)/p' "$ROOT/Makefile")
+guard=$(sed -n '/#if !defined(__linux__).*__x86_64__/p' "$ROOT/Makefile")
 if [ -n "$guard" ]; then
 	for token in __linux__ __x86_64__ __LP64__ __GLIBC__ __BIONIC__ __UCLIBC__; do
 		case $guard in
@@ -104,7 +84,7 @@ fi
 
 if have make; then
 	if [ "$host_ok" = yes ]; then
-		if "$MAKE" -s -C "$ROOT" validate-toolchain >/dev/null 2>&1; then
+		if "$MAKE" -s -C "$ROOT" validate-toolchain TARGET=x86_64 >/dev/null 2>&1; then
 			ok 'validate-toolchain accepts the current x86-64 musl LP64 compiler'
 		else
 			no 'validate-toolchain rejects the current x86-64 musl LP64 compiler'
@@ -114,7 +94,7 @@ if have make; then
 	fi
 	if [ "$host_arch" = x86_64 ]; then
 		for flag in -U__x86_64__ -U__LP64__ -D__GLIBC__ -D__BIONIC__ -D__UCLIBC__ -U__linux__; do
-			if "$MAKE" -s -C "$ROOT" validate-toolchain CC="$CC $flag" >/dev/null 2>&1; then
+			if "$MAKE" -s -C "$ROOT" validate-toolchain TARGET=x86_64 CC="$CC $flag" >/dev/null 2>&1; then
 				no "validate-toolchain accepts CC='$CC $flag'"
 			else
 				ok "validate-toolchain rejects CC='$CC $flag'"
@@ -183,12 +163,12 @@ lib_m32() {
 
 if [ "$m32" = yes ]; then
 	if have make; then
-		if "$MAKE" -s -C "$ROOT" validate-toolchain CC="$CC -m32" >/dev/null 2>&1; then
-			no 'validate-toolchain accepts a 32-bit compiler'
+		if "$MAKE" -s -C "$ROOT" validate-toolchain TARGET=x86_64 CC="$CC -m32" >/dev/null 2>&1; then
+			no 'the x86-64 toolchain gate accepts a 32-bit compiler'
 		else
-			ok 'validate-toolchain rejects a 32-bit compiler'
+			ok 'the x86-64 toolchain gate rejects a 32-bit compiler'
 		fi
-		if "$MAKE" -s -C "$ROOT" all BUILD="$tmp/build32" CC="$CC -m32" \
+		if "$MAKE" -s -C "$ROOT" all TARGET=x86_64 BUILD="$tmp/build32" CC="$CC -m32" \
 			>/dev/null 2>&1; then
 			no 'make all accepts CC="-m32"'
 		elif [ -e "$tmp/build32/lib/libglibc2musl.so.1" ] ||
@@ -218,7 +198,7 @@ if [ "$m32" = yes ]; then
 
 	if printf 'int main(void){return 0;}\n' |
 		$CC -m32 -x c - -o "$tmp/m32probe" >/dev/null 2>&1; then
-		note 'a 32-bit runtime links on this host; the Makefile still rejects -m32'
+		note 'a 32-bit runtime links on this host; the x86-64 target rejects -m32'
 	else
 		sk 'no 32-bit link/runtime (multilib headers may exist, the runtime does not)'
 	fi

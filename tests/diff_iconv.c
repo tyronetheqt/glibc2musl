@@ -187,11 +187,14 @@ static void chk_conv(const char *to, const char *from, const char *in,
 		     size_t inlen, size_t outcap)
 {
 	iconv_t cd;
-	char out[64];
-	char *ip, *op;
+	char input[64], out[64];
+	char *ip = input, *op = out;
 	size_t il, ol, ret;
 	int err;
 
+	if (inlen > sizeof input)
+		abort();
+	memcpy(input, in, inlen);
 	errno = 0;
 	cd = iconv_open(to, from);
 	err = errno;
@@ -202,8 +205,6 @@ static void chk_conv(const char *to, const char *from, const char *in,
 	if (outcap > sizeof out)
 		outcap = sizeof out;
 	memset(out, '?', sizeof out);
-	ip = (char *)in;
-	op = out;
 	il = inlen;
 	ol = outcap;
 	errno = 0;

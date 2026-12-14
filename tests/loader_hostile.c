@@ -795,7 +795,7 @@ static int preload_count(const char *list, const char *name)
 
 static void check_preload_policy(void)
 {
-	char pdir[1024], alt[1024], conf[1024], prog[1024], err[8192];
+	char pdir[1024], alt[1024], spaced[1024], conf[1024], prog[1024], err[8192];
 	char list[8192], conftext[2048];
 	unsigned char b[4096];
 	static const char *const gl_egl[] = { "libGL.so.1", "libEGL.so.1" };
@@ -811,6 +811,7 @@ static void check_preload_policy(void)
 	}
 	snprintf(pdir, sizeof pdir, "%s/policy", tmpdir);
 	snprintf(alt, sizeof alt, "%s/alt", tmpdir);
+	snprintf(spaced, sizeof spaced, "%s/with space", tmpdir);
 	snprintf(conf, sizeof conf, "%s/preload.conf", tmpdir);
 	snprintf(prog, sizeof prog, "%s/needed-elf", tmpdir);
 	CHECK(mkdir(pdir, 0755) == 0);
@@ -932,6 +933,18 @@ static void check_preload_policy(void)
 	CHECK(rc == 0);
 	CHECK(get_preload_list(err, list, sizeof list));
 	CHECK(preload_count(list, "libcustom.so.1") == 1);
+	/* A library search directory may contain spaces, but a full path
+	   from it cannot be represented as one musl preload entry. */
+	if (rename(alt, spaced) == 0) {
+		run[2] = spaced;
+		rc = run_loader_capture(run, pdir, conf, NULL, err, sizeof err);
+		CHECK(rc == 0);
+		CHECK(get_preload_list(err, list, sizeof list));
+		CHECK(preload_count(list, "libcustom.so.1") == 0);
+		CHECK(rename(spaced, alt) == 0);
+	} else {
+		CHECK(0);
+	}
 	run[1] = prog;
 	run[2] = NULL;
 	rc = run_loader_capture(run, pdir, conf, NULL, err, sizeof err);

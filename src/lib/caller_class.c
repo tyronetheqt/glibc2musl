@@ -214,7 +214,7 @@ static int g2m_maps_snapshot_read(struct g2m_maps_snapshot *s)
 
 	s->data = NULL;
 	s->len = 0;
-	fd = open("/proc/self/maps", O_RDONLY);
+	fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return 0;
 	data = malloc(cap);

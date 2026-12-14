@@ -151,6 +151,146 @@ enum
 	FTS_BUILD_READ = 3	/* fts_read() descent */
 };
 
+
+/* ---- FTSENT slab pool ------------------------------------------------ */
+/*
+ * One entry is allocated and freed per file, and on musl's allocator that
+ * dominates small walks.  Entries never outlive their FTS handle, so carve
+ * them from chunks owned by the handle: a walk performs a couple of
+ * mallocs, and entries released early are reused through size-class free
+ * lists.  Each block has a 16-byte header naming its class and pool; the
+ * free-list link lives in the block's own data area while it is free.
+ */
+#define FTS_POOL_CLASSES 8
+#define FTS_POOL_MIN 64u
+#define FTS_POOL_CHUNK (64u * 1024u)
+#define FTS_POOL_DIRECT 0xffu
+
+struct fts_pool;
+
+struct fts_pool_hdr {
+	struct fts_pool *pool;
+	unsigned int cls;
+	unsigned int pad;
+};
+
+struct fts_pool_chunk {
+	struct fts_pool_chunk *next;
+	size_t used;
+	size_t size;
+	char data[];
+};
+
+struct fts_pool {
+	struct fts_pool_chunk *chunks;
+	void *freelist[FTS_POOL_CLASSES];
+};
+
+static struct fts_pool *fts_pool_of (FTS *sp)
+{
+	return (struct fts_pool *) (sp + 1);
+}
+
+static void *fts_palloc (FTS *sp, size_t len)
+{
+	struct fts_pool *pl = fts_pool_of (sp);
+	struct fts_pool_hdr *h;
+	size_t need;
+
+	if (__builtin_add_overflow (len, sizeof (*h), &need))
+		{
+			errno = ENOMEM;
+			return NULL;
+		}
+	if (need <= (size_t) FTS_POOL_MIN << (FTS_POOL_CLASSES - 1))
+		{
+			size_t sz = FTS_POOL_MIN;
+			unsigned int cls = 0;
+
+			while (sz < need)
+				{
+					sz <<= 1;
+					cls++;
+				}
+			if (pl->freelist[cls] != NULL)
+				{
+					void *d = pl->freelist[cls];
+
+					pl->freelist[cls] = *(void **) d;
+					h = (struct fts_pool_hdr *) d - 1;
+				}
+			else
+				{
+					struct fts_pool_chunk *c = pl->chunks;
+					size_t total = sizeof (*h) + sz;
+					uintptr_t base, at;
+
+					if (c == NULL || c->size - c->used
+					    < total + 16)
+						{
+							size_t csz = FTS_POOL_CHUNK;
+
+							if (csz < total)
+								csz = total;
+							c = malloc (sizeof (*c)
+								    + csz);
+							if (c == NULL)
+								return NULL;
+							c->next = pl->chunks;
+							c->used = 0;
+							c->size = csz;
+							pl->chunks = c;
+						}
+					base = (uintptr_t) c->data;
+					at = (base + c->used + 15)
+						& ~(uintptr_t) 15;
+					h = (struct fts_pool_hdr *) at;
+					c->used = (size_t) (at - base) + total;
+				}
+			h->pool = pl;
+			h->cls = cls;
+			return h + 1;
+		}
+	h = malloc (need);
+	if (h == NULL)
+		return NULL;
+	h->pool = NULL;
+	h->cls = FTS_POOL_DIRECT;
+	return h + 1;
+}
+
+static void fts_pfree (void *p)
+{
+	struct fts_pool_hdr *h;
+
+	if (p == NULL)
+		return;
+	h = (struct fts_pool_hdr *) p - 1;
+
+	if (h->pool == NULL || h->cls == FTS_POOL_DIRECT)
+		{
+			free (h);
+			return;
+		}
+	*(void **) p = h->pool->freelist[h->cls];
+	h->pool->freelist[h->cls] = p;
+}
+
+static void fts_pool_destroy (FTS *sp)
+{
+	struct fts_pool *pl = fts_pool_of (sp);
+	struct fts_pool_chunk *c = pl->chunks;
+
+	while (c != NULL)
+		{
+			struct fts_pool_chunk *n = c->next;
+
+			free (c);
+			c = n;
+		}
+	pl->chunks = NULL;
+}
+
 static FTSENT *fts_alloc (FTS *, const char *, size_t);
 static FTSENT *fts_build (FTS *, int);
 static void fts_lfree (FTSENT *);
@@ -178,7 +318,7 @@ fts_alloc (FTS *sp, const char *name, size_t namelen)
 			len += sizeof (struct stat) + align - 1;
 		}
 
-	p = malloc (len);
+	p = fts_palloc (sp, len);
 	if (p == NULL)
 		return NULL;
 
@@ -217,7 +357,7 @@ fts_lfree (FTSENT *head)
 	while (head != NULL)
 		{
 			FTSENT *next = head->fts_link;
-			free (head);
+			fts_pfree (head);
 			head = next;
 		}
 }
@@ -591,7 +731,7 @@ fts_build (FTS *sp, int type)
 					char *old = sp->fts_path;
 					if (fts_growpath (sp, namelen + len + 1) != 0)
 						{
-							free (p);
+							fts_pfree (p);
 							goto memfail;
 						}
 					if (old != sp->fts_path)
@@ -606,7 +746,7 @@ fts_build (FTS *sp, int type)
 
 			if (len + namelen >= USHRT_MAX)
 				{
-					free (p);
+					fts_pfree (p);
 					errno = ENAMETOOLONG;
 					goto memfail;
 				}
@@ -724,7 +864,7 @@ fts_open (char *const *argv, int options,
 			return NULL;
 		}
 
-	sp = calloc (1, sizeof (*sp));
+	sp = calloc (1, sizeof (*sp) + sizeof (struct fts_pool));
 	if (sp == NULL)
 		return NULL;
 	sp->fts_compar = compar;
@@ -818,8 +958,9 @@ fail:
 	{
 		int saved = errno;
 		fts_lfree (root);
-		free (parent);
+		fts_pfree (parent);
 		free (sp->fts_path);
+		fts_pool_destroy (sp);
 		free (sp);
 		errno = saved;
 		return NULL;
@@ -839,9 +980,9 @@ fts_close (FTS *sp)
 					freep = p;
 					p = p->fts_link != NULL
 						? p->fts_link : p->fts_parent;
-					free (freep);
+					fts_pfree (freep);
 				}
-			free (p);
+			fts_pfree (p);
 		}
 	if (sp->fts_child != NULL)
 		fts_lfree (sp->fts_child);
@@ -854,11 +995,13 @@ fts_close (FTS *sp)
 			close (sp->fts_rfd);
 			if (saved != 0)
 				{
+					fts_pool_destroy (sp);
 					free (sp);
 					errno = saved;
 					return -1;
 				}
 		}
+	fts_pool_destroy (sp);
 	free (sp);
 	return 0;
 }
@@ -964,7 +1107,7 @@ next:
 	if ((p = p->fts_link) != NULL)
 		{
 			sp->fts_cur = p;
-			free (tmp);
+			fts_pfree (tmp);
 
 			if (p->fts_level == FTS_ROOTLEVEL)
 				{
@@ -1008,7 +1151,7 @@ name:
 
 	/* Move up to the parent. */
 	p = tmp->fts_parent;
-	free (tmp);
+	fts_pfree (tmp);
 	sp->fts_cur = p;
 
 	/* An empty argv leaves the initial entry without a parent.  */
@@ -1020,7 +1163,7 @@ name:
 
 	if (p->fts_level == FTS_ROOTPARENTLEVEL)
 		{
-			free (p);
+			fts_pfree (p);
 			sp->fts_cur = NULL;
 			errno = 0;
 			return NULL;

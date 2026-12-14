@@ -499,9 +499,14 @@ static int g2m_caller_is_glibc(uintptr_t address)
  * answer (both threads classify different addresses hashing to the same
  * slot), and a wrong glibc/musl answer changes mutex dispatch.  Writers
  * that lose the seqlock simply skip caching; the answer is still returned.
+ *
+ * The cache is set-associative: lock and unlock call sites sit close
+ * together, and a direct-mapped slot made exactly those two evict each
+ * other on every call, turning every mutex operation into a full
+ * /proc/self/maps scan.
  */
-#define G2M_CLASS_CACHE 256
-#define G2M_CLASS_RETRIES 4
+#define G2M_CLASS_SETS 64
+#define G2M_CLASS_WAYS 4
 
 struct g2m_class_cache {
 	unsigned version;	/* even: stable, odd: writer active */
@@ -509,53 +514,106 @@ struct g2m_class_cache {
 	int glibc;
 };
 
-static struct g2m_class_cache g2m_class_cache[G2M_CLASS_CACHE];
+static struct g2m_class_cache g2m_class_cache[G2M_CLASS_SETS][G2M_CLASS_WAYS];
+static unsigned g2m_class_next[G2M_CLASS_SETS];
+
+static inline unsigned g2m_class_set(uintptr_t address)
+{
+	return (unsigned)((address >> 4) & (G2M_CLASS_SETS - 1));
+}
+
+/* A stable entry for ADDRESS, without modifying anything. */
+static inline int g2m_class_lookup(uintptr_t address, int *glibcp)
+{
+	struct g2m_class_cache *set = g2m_class_cache[g2m_class_set(address)];
+	int way;
+
+	for (way = 0; way < G2M_CLASS_WAYS; way++) {
+		struct g2m_class_cache *e = &set[way];
+		unsigned v1 = __atomic_load_n(&e->version, __ATOMIC_RELAXED);
+		uintptr_t cached_address;
+		int glibc;
+
+		if (v1 & 1)
+			continue;
+		cached_address = __atomic_load_n(&e->address,
+						 __ATOMIC_RELAXED);
+		if (cached_address != address)
+			continue;
+		glibc = __atomic_load_n(&e->glibc, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (v1 != __atomic_load_n(&e->version, __ATOMIC_RELAXED))
+			continue;
+		*glibcp = glibc;
+		return 1;
+	}
+	return 0;
+}
 
 /*
- * Slow path kept out of line so the repeated lookup below compiles to a
- * few loads without a stack canary.  It re-checks the slot, classifies on
- * a miss, and opportunistically fills the slot.
+ * Slow path kept out of line so the repeated lookup above compiles to a
+ * few loads without a stack canary.  It re-checks the set, classifies on
+ * a miss, and opportunistically fills a free or round-robin way.
  */
 static __attribute__((noinline)) int g2m_classify_caller(uintptr_t address)
 {
-	struct g2m_class_cache *slot =
-		&g2m_class_cache[(address >> 4) & (G2M_CLASS_CACHE - 1)];
+	unsigned index = g2m_class_set(address);
+	struct g2m_class_cache *set = g2m_class_cache[index];
+	unsigned hint = __atomic_load_n(&g2m_class_next[index],
+					__ATOMIC_RELAXED);
 	int glibc;
-	int tries;
+	int way;
 
-	for (tries = 0; tries < G2M_CLASS_RETRIES; tries++) {
-		uintptr_t cached_address;
-		unsigned v1, v2;
-
-		v1 = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
-		if (v1 & 1)
-			continue;
-		cached_address = __atomic_load_n(&slot->address,
-						 __ATOMIC_RELAXED);
-		glibc = __atomic_load_n(&slot->glibc, __ATOMIC_RELAXED);
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		v2 = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
-		if (v1 != v2)
-			continue;
-		if (cached_address == address)
-			return glibc;
-		break;	/* stable, but another address owns the slot */
-	}
+	if (g2m_class_lookup(address, &glibc))
+		return glibc;
 	glibc = g2m_caller_is_glibc(address);
 	{
-		unsigned v = __atomic_load_n(&slot->version,
-					     __ATOMIC_RELAXED);
+		int victim = -1;
 
-		if (!(v & 1)
-		    && __atomic_compare_exchange_n(&slot->version, &v, v + 1,
-						  0, __ATOMIC_ACQUIRE,
-						  __ATOMIC_RELAXED)) {
-			__atomic_store_n(&slot->address, address,
-					 __ATOMIC_RELAXED);
-			__atomic_store_n(&slot->glibc, glibc,
-					 __ATOMIC_RELAXED);
-			__atomic_store_n(&slot->version, v + 2,
-					 __ATOMIC_RELEASE);
+		for (way = 0; way < G2M_CLASS_WAYS; way++) {
+			struct g2m_class_cache *e =
+				&set[(hint + (unsigned)way)
+				     & (G2M_CLASS_WAYS - 1)];
+			unsigned v = __atomic_load_n(&e->version,
+						     __ATOMIC_RELAXED);
+
+			if (v & 1)
+				continue;
+			/* Another thread cached ADDRESS meanwhile. */
+			if (__atomic_load_n(&e->address, __ATOMIC_RELAXED)
+			    == address)
+				return glibc;
+			/* Prefer an empty way, else round-robin replace. */
+			if (__atomic_load_n(&e->address, __ATOMIC_RELAXED)
+			    == 0) {
+				victim = (int)((hint + (unsigned)way)
+					       & (G2M_CLASS_WAYS - 1));
+				break;
+			}
+		}
+		if (victim < 0)
+			victim = (int)hint;
+		{
+			struct g2m_class_cache *e = &set[victim];
+			unsigned v = __atomic_load_n(&e->version,
+						     __ATOMIC_RELAXED);
+
+			if (!(v & 1)
+			    && __atomic_compare_exchange_n(
+				       &e->version, &v, v + 1, 0,
+				       __ATOMIC_ACQUIRE,
+				       __ATOMIC_RELAXED)) {
+				__atomic_store_n(&e->address, address,
+						 __ATOMIC_RELAXED);
+				__atomic_store_n(&e->glibc, glibc,
+						 __ATOMIC_RELAXED);
+				__atomic_store_n(&e->version, v + 2,
+						 __ATOMIC_RELEASE);
+				__atomic_store_n(&g2m_class_next[index],
+						 ((unsigned)victim + 1)
+						 & (G2M_CLASS_WAYS - 1),
+						 __ATOMIC_RELAXED);
+			}
 		}
 	}
 	return glibc;
@@ -563,22 +621,11 @@ static __attribute__((noinline)) int g2m_classify_caller(uintptr_t address)
 
 static inline int g2m_caller_is_glibc_cached(uintptr_t address)
 {
-	struct g2m_class_cache *slot =
-		&g2m_class_cache[(address >> 4) & (G2M_CLASS_CACHE - 1)];
-	unsigned v1;
-	uintptr_t cached_address;
 	int glibc;
 
-	v1 = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
-	if (v1 & 1)
-		return g2m_classify_caller(address);
-	cached_address = __atomic_load_n(&slot->address, __ATOMIC_RELAXED);
-	glibc = __atomic_load_n(&slot->glibc, __ATOMIC_RELAXED);
-	__atomic_thread_fence(__ATOMIC_ACQUIRE);
-	if (v1 != __atomic_load_n(&slot->version, __ATOMIC_RELAXED)
-	    || cached_address != address)
-		return g2m_classify_caller(address);
-	return glibc;
+	if (g2m_class_lookup(address, &glibc))
+		return glibc;
+	return g2m_classify_caller(address);
 }
 
 #define G2M_CALLER_IS_GLIBC() \
@@ -1895,27 +1942,33 @@ static int g2m_mutex_lock_impl(pthread_mutex_t *m, int caller_glibc,
 	struct g2m_real_pthread *r = g2m_real();
 	struct g2m_mutex_slot *slot;
 	int err, forward;
+	int dbg = g2m_debug_enabled();
 
 	if (!caller_glibc) {
-		g2m_debug_stack_mutex(m, 0, NULL, ra);
+		if (dbg)
+			g2m_debug_stack_mutex(m, 0, NULL, ra);
 		return r->mutex_lock(m);
 	}
 	slot = g2m_slot_for(m, &err, &forward);
 	if (!slot) {
 		int ret = forward ? r->mutex_lock(m) : err;
 
-		g2m_debug_stack_mutex(m, 1, NULL, ra);
-		g2m_debug_recursive_lock(m, NULL, ret);
+		if (dbg)
+			g2m_debug_stack_mutex(m, 1, NULL, ra);
+		if (dbg)
+			g2m_debug_recursive_lock(m, NULL, ret);
 		return ret;
 	}
-	g2m_debug_stack_mutex(m, 1, slot, ra);
+	if (dbg)
+		g2m_debug_stack_mutex(m, 1, slot, ra);
 	{
 		int ret = slot->robust ? g2m_robust_lock(slot, m)
 				       : r->mutex_lock(&slot->shadow);
 
 		if (ret == 0 && !slot->robust)
 			g2m_mirror_owner(m, 1);
-		g2m_debug_recursive_lock(m, slot, ret);
+		if (dbg)
+			g2m_debug_recursive_lock(m, slot, ret);
 		return ret;
 	}
 }

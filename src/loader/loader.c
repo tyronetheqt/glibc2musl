@@ -257,6 +257,8 @@ static int map_musl_loader(const char *path, unsigned long *base_out,
 			   unsigned long *entry_out)
 {
 	int fd;
+	int entry_ok = 0;
+	struct stat st;
 	ElfW(Ehdr) eh;
 	ElfW(Phdr) ph[64];
 	size_t page = (size_t)getpagesize();
@@ -264,31 +266,52 @@ static int map_musl_loader(const char *path, unsigned long *base_out,
 	size_t span, want, bias, mapped_start, mapped_end, res_end;
 	unsigned char *res, *base;
 
-	fd = open(path, O_RDONLY);
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) return 0;
-	if (pread(fd, &eh, sizeof eh, 0) != sizeof eh ||
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_size < (off_t)sizeof eh ||
+	    pread(fd, &eh, sizeof eh, 0) != sizeof eh ||
 	    memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
 	    eh.e_ident[EI_CLASS] != (sizeof(void *) == 8 ? ELFCLASS64 :
 				     ELFCLASS32) || eh.e_type != ET_DYN ||
+	    eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+#if defined(__x86_64__)
+	    eh.e_machine != EM_X86_64 ||
+#else
+	    eh.e_machine != EM_386 ||
+#endif
 	    eh.e_phentsize != sizeof(ElfW(Phdr)) ||
 	    eh.e_phnum == 0 || eh.e_phnum > sizeof ph / sizeof ph[0] ||
+	    eh.e_phoff > (uint64_t)st.st_size ||
+	    eh.e_phnum * sizeof ph[0] > (uint64_t)st.st_size - eh.e_phoff ||
 	    pread(fd, ph, eh.e_phnum * sizeof ph[0], (off_t)eh.e_phoff) !=
 		    (ssize_t)(eh.e_phnum * sizeof ph[0])) {
 		close(fd);
 		return 0;
 	}
 	for (i = 0; i < eh.e_phnum; i++) {
+		uint64_t off = ph[i].p_offset;
+
 		if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
-		if (ph[i].p_vaddr > SIZE_MAX - ph[i].p_memsz) {
+		if (ph[i].p_vaddr > SIZE_MAX - ph[i].p_memsz ||
+		    ph[i].p_filesz > ph[i].p_memsz ||
+		    off > (uint64_t)st.st_size ||
+		    ph[i].p_filesz > (uint64_t)st.st_size - off ||
+		    (ph[i].p_filesz && ((ph[i].p_vaddr ^ off) & (page - 1))) ||
+		    (ph[i].p_align && (ph[i].p_align & (ph[i].p_align - 1)))) {
 			close(fd);
 			return 0;
 		}
+		if (eh.e_entry >= ph[i].p_vaddr &&
+		    eh.e_entry - ph[i].p_vaddr < ph[i].p_memsz)
+			entry_ok = (ph[i].p_flags & PF_X) &&
+				eh.e_entry - ph[i].p_vaddr < ph[i].p_filesz;
 		if (ph[i].p_align > align) align = ph[i].p_align;
 		if (ph[i].p_vaddr < min_vaddr) min_vaddr = ph[i].p_vaddr;
 		if (ph[i].p_vaddr + ph[i].p_memsz > max_vaddr)
 			max_vaddr = ph[i].p_vaddr + ph[i].p_memsz;
 	}
-	if (min_vaddr == ~(size_t)0 || max_vaddr <= min_vaddr ||
+	if (!entry_ok || min_vaddr == ~(size_t)0 || max_vaddr <= min_vaddr ||
 	    max_vaddr > SIZE_MAX - page || (align & (align - 1))) {
 		close(fd);
 		return 0;
@@ -329,7 +352,6 @@ static int map_musl_loader(const char *path, unsigned long *base_out,
 
 		if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) continue;
 		fsz = ph[i].p_filesz;
-		if (fsz > ph[i].p_memsz) fsz = ph[i].p_memsz;
 		start = bias + (ph[i].p_vaddr & ~(page - 1));
 		alloc_end = bias + ((ph[i].p_vaddr + ph[i].p_memsz +
 				     page - 1) & ~(page - 1));
@@ -358,8 +380,9 @@ static int map_musl_loader(const char *path, unsigned long *base_out,
 					     prot | PROT_WRITE))
 					goto fail;
 				memset((void *)zero, 0, zend - zero);
-				if (!(prot & PROT_WRITE))
-					mprotect((void *)zpage, page, prot);
+				if (!(prot & PROT_WRITE) &&
+				    mprotect((void *)zpage, page, prot))
+					goto fail;
 			}
 		}
 		if (alloc_end > file_end &&
@@ -373,6 +396,7 @@ static int map_musl_loader(const char *path, unsigned long *base_out,
 	*entry_out = (unsigned long)base + eh.e_entry;
 	return 1;
 fail:
+	munmap((void *)mapped_start, span);
 	close(fd);
 	return 0;
 }
@@ -694,14 +718,16 @@ static void read_program_needed(const char *path, struct needed_list *out)
 	ElfW(Phdr) *ph = 0;
 	ElfW(Dyn) *dyn = 0;
 	char *strtab = 0;
-	size_t i, nph, ndyn = 0, strsz = 0, straddr = 0, stroff = 0;
-	uint64_t filesz;
+	size_t i, nph, ndyn = 0, strsz = 0, straddr = 0;
+	uint64_t stroff = 0, filesz;
 
 	out->count = 0;
 	if (!path) return;
-	fd = open(path, O_RDONLY | O_CLOEXEC);
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) goto done;
-	if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof eh) goto done;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_size < (off_t)sizeof eh) goto done;
+	filesz = (uint64_t)st.st_size;
 	if (pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh) goto done;
 	if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
 	    eh.e_ident[EI_CLASS] != (sizeof(void *) == 8 ? ELFCLASS64 :
@@ -743,12 +769,16 @@ static void read_program_needed(const char *path, struct needed_list *out)
 	}
 	if (!straddr || !strsz || strsz > (1u << 20)) goto done;
 	for (i = 0; i < nph; i++) {
+		uint64_t off = ph[i].p_offset, len = ph[i].p_filesz, delta;
+
 		if (ph[i].p_type != PT_LOAD) continue;
 		if (straddr < ph[i].p_vaddr) continue;
-		if (straddr - ph[i].p_vaddr >= ph[i].p_filesz) continue;
-		filesz = ph[i].p_filesz - (straddr - ph[i].p_vaddr);
-		if (strsz > filesz) break;
-		stroff = ph[i].p_offset + (straddr - ph[i].p_vaddr);
+		delta = straddr - ph[i].p_vaddr;
+		if (delta >= len) continue;
+		if (strsz > len - delta || off > filesz ||
+		    delta > filesz - off || strsz > filesz - off - delta)
+			goto done;
+		stroff = off + delta;
 		have_strtab = 1;
 		break;
 	}
@@ -820,7 +850,9 @@ static char *resolve_on_path(const char *paths, const char *soname)
 			memcpy(cand, p, len);
 			cand[len] = '/';
 			memcpy(cand + len + 1, soname, sl + 1);
-			if (stat(cand, &st) == 0 && S_ISREG(st.st_mode))
+			/* musl cannot quote whitespace in a preload entry. */
+			if (!strpbrk(cand, " \t\n\r\v\f") &&
+			    stat(cand, &st) == 0 && S_ISREG(st.st_mode))
 				return cand;
 			free(cand);
 		}
@@ -911,14 +943,16 @@ static void policy_read_config(struct policy_rule *rules, size_t *nrules)
 {
 	const char *path = getenv("G2M_PRELOAD_CONF");
 	char line[POLICY_LINE_MAX];
+	struct stat st;
 	FILE *f;
 	int fd;
 
 	*nrules = 0;
 	if (path && !*path) return;		/* explicitly disabled */
 	if (!path) path = PRELOAD_CONF;
-	fd = open(path, O_RDONLY | O_CLOEXEC);
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) return;			/* absent: defaults only */
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
 	f = fdopen(fd, "r");
 	if (!f) { close(fd); return; }
 	while (read_conf_line(f, line, sizeof line)) {
@@ -1208,7 +1242,11 @@ int main(int argc, char **argv)
 		pid = fork();
 		if (pid == 0) {
 			int fd = open("/dev/null", O_WRONLY);
-			if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
+			if (fd >= 0) {
+				dup2(fd, 1);
+				dup2(fd, 2);
+				if (fd != 1 && fd != 2) close(fd);
+			}
 			execv(musl_loader, newargv);
 			_exit(127);
 		}

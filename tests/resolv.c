@@ -436,6 +436,7 @@ static void
 test_query_helpers(void)
 {
 	unsigned char q1[512], q2[512], q3[512];
+	_Alignas(unsigned short) unsigned char storage[513];
 	int n1 = make_query(q1, sizeof q1, "example.com", ns_t_a, ns_c_in);
 	int n2 = make_query(q2, sizeof q2, "example.com", ns_t_a, ns_c_in);
 	int n3 = make_query(q3, sizeof q3, "other.com", ns_t_a, ns_c_in);
@@ -450,6 +451,17 @@ test_query_helpers(void)
 				     q1, q1 + n1) == 0);
 	CHECK(__libc_res_queriesmatch(q1, q1 + n1, q2, q2 + n2) == 1);
 	CHECK(__libc_res_queriesmatch(q1, q1 + n1, q3, q3 + n3) == 0);
+	if (n2 > 0) {
+		unsigned char *unaligned = storage + 1;
+
+		memcpy(unaligned, q2, (size_t)n2);
+		CHECK(__libc_res_queriesmatch(q1, q1 + n1,
+					      unaligned, unaligned + n2) == 1);
+		CHECK(__libc_res_queriesmatch(q1, q1 + n1,
+					      unaligned, unaligned + n2 - 1) == -1);
+		CHECK(__libc_res_nameinquery("example.com", ns_t_a, ns_c_in,
+					     unaligned, unaligned + 4) == -1);
+	}
 
 	/* EDNS0 OPT record.  */
 	{

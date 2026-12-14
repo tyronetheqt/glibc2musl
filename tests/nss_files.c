@@ -327,6 +327,16 @@ test_netent(void)
 	check_ulong("netent full net", ne.n_net, inet_network("127.0.0.1"));
 	check_str("netent full alias", ne.n_aliases[0], "localhost");
 
+	{
+		char padded[1024];
+
+		snprintf(padded, sizeof padded, "loopback %0800d177 local\n", 0);
+		ret = _nss_files_parse_netent(padded, &ne, buf, sizeof buf, &err);
+		check_int("netent long octal status", ret, 1);
+		check_ulong("netent long octal net", ne.n_net, 127UL << 24);
+		check_str("netent long octal alias", ne.n_aliases[0], "local");
+	}
+
 	dup = strdup("loopback 127\n");
 	check_nonnull("netent strdup", dup);
 	memset(&ne, 0, sizeof ne);

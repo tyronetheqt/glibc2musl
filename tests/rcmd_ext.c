@@ -84,21 +84,6 @@ struct rexec_srv {
 	pthread_t thread;
 };
 
-static int read_exact(int fd, void *buf, size_t len)
-{
-	char *p = buf;
-	size_t done = 0;
-
-	while (done < len) {
-		ssize_t n = read(fd, p + done, len - done);
-
-		if (n <= 0)
-			return -1;
-		done += (size_t)n;
-	}
-	return 0;
-}
-
 static int read_cstr(int fd, char *buf, size_t len)
 {
 	size_t i;
@@ -351,7 +336,8 @@ static void test_rexec(void)
 	check_flag("rexec family mismatch errno",
 		   errno == EHOSTUNREACH || errno == EINVAL);
 
-	host = (char *)"256.256.256.256";
+	strcpy(hostbuf, "256.256.256.256");
+	host = hostbuf;
 	errno = 0;
 	fd = rexec(&host, htons(1), "u", "p", "c", NULL);
 	check_int("rexec bad host", fd, -1);
@@ -382,7 +368,8 @@ static void test_rcmd_errors(void)
 		  rcmd_af(&nullhost, 0, "u", "r", "c", NULL, AF_INET), -1);
 	check_int("rcmd_af null host errno", errno, EINVAL);
 
-	host = (char *)"256.256.256.256";
+	strcpy(hostbuf, "256.256.256.256");
+	host = hostbuf;
 	errno = 0;
 	check_int("rcmd_af bad host",
 		  rcmd_af(&host, 0, "u", "r", "c", NULL, AF_INET), -1);

@@ -256,6 +256,7 @@ static void test_record_inline(void)
 	XDR xe, xd;
 	int32_t *in;
 	char payload[16];
+	char big_payload[3000] = { 0 };
 	int v = 0;
 
 	rec_encode_stream(&xe, &w, 100);
@@ -263,6 +264,9 @@ static void test_record_inline(void)
 	CHECK(in != NULL);
 	CHECK(xe.x_ops->x_getpostn(&xe) == 4 + 8);
 	CHECK(xe.x_ops->x_inline(&xe, 4096) == NULL);
+	CHECK(xe.x_ops->x_putbytes(&xe, "x", 1));
+	CHECK(xe.x_ops->x_inline(&xe, 4) == NULL);
+	CHECK(xe.x_ops->x_getpostn(&xe) == 4 + 8 + 1);
 	xe.x_ops->x_destroy(&xe);
 	xe.x_ops->x_destroy(&xe); /* second destroy is a no-op */
 
@@ -293,7 +297,7 @@ static void test_record_inline(void)
 
 	/* Tiny buffer sizes are rounded up to the default 4000. */
 	rec_encode_stream(&xe, &w, 1);
-	CHECK(p_xdr_opaque(&xe, payload, 3000));
+	CHECK(p_xdr_opaque(&xe, big_payload, sizeof big_payload));
 	CHECK(p_xdrrec_endofrecord(&xe, TRUE));
 	CHECK(w.len == 3004);
 	(void)v;

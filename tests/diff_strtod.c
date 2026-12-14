@@ -147,36 +147,6 @@ static const struct waiver g_waivers[] = {
 /* END WAIVERS */
 };
 
-static const char *esc(const char *s)
-{
-	static char bufs[4][2048];
-	static unsigned n;
-	char *out = bufs[n++ & 3];
-	size_t o = 0;
-
-	for (; *s && o + 8 < sizeof bufs[0]; s++) {
-		unsigned char c = (unsigned char)*s;
-
-		if (c == '"' || c == '\\') {
-			out[o++] = '\\';
-			out[o++] = (char)c;
-		} else if (c == '\n') {
-			out[o++] = '\\';
-			out[o++] = 'n';
-		} else if (c == '\t') {
-			out[o++] = '\\';
-			out[o++] = 't';
-		} else if (c >= 32 && c < 127) {
-			out[o++] = (char)c;
-		} else {
-			o += (size_t)snprintf(out + o, sizeof bufs[0] - o,
-					     "\\x%02x", c);
-		}
-	}
-	out[o] = '\0';
-	return out;
-}
-
 static void emit(const char *fmt, ...)
 {
 	char line[4096];

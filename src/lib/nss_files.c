@@ -38,7 +38,6 @@
 
 #include "g2m.h"
 
-#include <alloca.h>
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -542,17 +541,27 @@ _nss_files_parse_netent(char *line, struct netent *result, char *buffer,
 		}
 	}
 	if (n < 4) {
-		char *newp = alloca(strlen(addr) + (size_t)(4 - n) * 2 + 1);
+		char small[64];
+		size_t len = strlen(addr) + (size_t)(4 - n) * 2 + 1;
+		char *padded = len <= sizeof(small) ? small : malloc(len);
 
-		cp = stpcpy(newp, addr);
+		if (padded == NULL) {
+			if (errnop)
+				*errnop = ENOMEM;
+			return -1;
+		}
+		cp = stpcpy(padded, addr);
 		do {
 			*cp++ = '.';
 			*cp++ = '0';
 		} while (++n < 4);
 		*cp = '\0';
-		addr = newp;
+		result->n_net = (uint32_t)inet_network(padded);
+		if (padded != small)
+			free(padded);
+	} else {
+		result->n_net = (uint32_t)inet_network(addr);
 	}
-	result->n_net = (uint32_t)inet_network(addr);
 	result->n_addrtype = AF_INET;
 
 	list = g2m_parse_list(&line, buf_start, buf_end, '\0', g2m_isspace,
@@ -930,7 +939,7 @@ getspnam_r(const char *name, struct spwd *result_buf, char *buffer,
 		errno = EINVAL;
 		return EINVAL;
 	}
-	fp = fopen("/etc/shadow", "r");
+	fp = fopen("/etc/shadow", "re");
 	if (fp == NULL)
 		return errno;
 
@@ -961,7 +970,7 @@ setsgent(void)
 
 	pthread_mutex_lock(&g2m_sgent_lock);
 	if (g2m_sgent_fp == NULL)
-		g2m_sgent_fp = fopen("/etc/gshadow", "r");
+		g2m_sgent_fp = fopen("/etc/gshadow", "re");
 	else
 		rewind(g2m_sgent_fp);
 	save = errno;
@@ -1005,7 +1014,7 @@ getsgent_r(struct sgrp *result_buf, char *buffer, size_t buflen,
 	*result = NULL;
 	pthread_mutex_lock(&g2m_sgent_lock);
 	if (g2m_sgent_fp == NULL)
-		g2m_sgent_fp = fopen("/etc/gshadow", "r");
+		g2m_sgent_fp = fopen("/etc/gshadow", "re");
 	if (g2m_sgent_fp == NULL) {
 		pthread_mutex_unlock(&g2m_sgent_lock);
 		return ENOENT;
@@ -1029,7 +1038,7 @@ getsgnam_r(const char *name, struct sgrp *result_buf, char *buffer,
 		errno = EINVAL;
 		return EINVAL;
 	}
-	fp = fopen("/etc/gshadow", "r");
+	fp = fopen("/etc/gshadow", "re");
 	if (fp == NULL)
 		return errno;
 
@@ -1250,7 +1259,7 @@ setaliasent(void)
 
 	pthread_mutex_lock(&g2m_alias_lock);
 	if (g2m_alias_fp == NULL)
-		g2m_alias_fp = fopen("/etc/aliases", "r");
+		g2m_alias_fp = fopen("/etc/aliases", "re");
 	else
 		rewind(g2m_alias_fp);
 	save = errno;
@@ -1285,6 +1294,13 @@ g2m_alias_next(FILE *fp, struct aliasent *result, char *buffer,
 	char **members = NULL;
 	size_t nmem = 0, memcap = 0;
 	int ret = ENOENT;
+	fpos_t start;
+	int have_start;
+
+	/* On ERANGE the entry just read must stay available: the caller
+	 * retries with a larger buffer and expects the same entry, as with
+	 * glibc's nss_files (the stream is required to be seekable). */
+	have_start = fgetpos(fp, &start) == 0;
 
 	for (;;) {
 		ssize_t n;
@@ -1373,18 +1389,14 @@ g2m_alias_next(FILE *fp, struct aliasent *result, char *buffer,
 
 	{
 		char **vec;
-		size_t avail;
+		size_t align = _Alignof(char *);
+		size_t pad = (align - (uintptr_t)out % align) % align;
 
-		out += _Alignof(char *) - 1;
-		out -= ((uintptr_t)out) % _Alignof(char *);
-		if ((uintptr_t)out >= (uintptr_t)(buffer + buflen))
+		if (pad > left || nmem >= (left - pad) / sizeof(*vec))
 			goto range;
-		avail = (size_t)((buffer + buflen) - out);
-		if (nmem >= SIZE_MAX / sizeof(char *)
-		    || (nmem + 1) * sizeof(char *) > avail)
-			goto range;
-		vec = (char **)out;
-		memcpy(vec, members, nmem * sizeof(char *));
+		vec = (char **)(out + pad);
+		if (nmem)
+			memcpy(vec, members, nmem * sizeof(*vec));
 		vec[nmem] = NULL;
 
 		result->alias_members_len = nmem;
@@ -1395,6 +1407,8 @@ g2m_alias_next(FILE *fp, struct aliasent *result, char *buffer,
 	goto out;
 
 range:
+	if (have_start)
+		fsetpos(fp, &start);
 	if (errnop)
 		*errnop = ERANGE;
 	ret = ERANGE;
@@ -1417,7 +1431,7 @@ getaliasent_r(struct aliasent *result_buf, char *buffer, size_t buflen,
 	*result = NULL;
 	pthread_mutex_lock(&g2m_alias_lock);
 	if (g2m_alias_fp == NULL)
-		g2m_alias_fp = fopen("/etc/aliases", "r");
+		g2m_alias_fp = fopen("/etc/aliases", "re");
 	if (g2m_alias_fp == NULL) {
 		pthread_mutex_unlock(&g2m_alias_lock);
 		return ENOENT;
@@ -1448,7 +1462,7 @@ getaliasbyname_r(const char *name, struct aliasent *result_buf, char *buffer,
 		errno = EINVAL;
 		return EINVAL;
 	}
-	fp = fopen("/etc/aliases", "r");
+	fp = fopen("/etc/aliases", "re");
 	if (fp == NULL)
 		return ENOENT;
 	while ((ret = g2m_alias_next(fp, result_buf, buffer, buflen,
@@ -1553,7 +1567,7 @@ setrpcent(int stayopen)
 	(void)stayopen;
 	pthread_mutex_lock(&g2m_rpc_lock);
 	if (g2m_rpc_fp == NULL)
-		g2m_rpc_fp = fopen("/etc/rpc", "r");
+		g2m_rpc_fp = fopen("/etc/rpc", "re");
 	else
 		rewind(g2m_rpc_fp);
 	save = errno;
@@ -1583,7 +1597,7 @@ getrpcent_r(struct rpcent *result_buf, char *buffer, size_t buflen,
 	*result = NULL;
 	pthread_mutex_lock(&g2m_rpc_lock);
 	if (g2m_rpc_fp == NULL)
-		g2m_rpc_fp = fopen("/etc/rpc", "r");
+		g2m_rpc_fp = fopen("/etc/rpc", "re");
 	if (g2m_rpc_fp == NULL) {
 		pthread_mutex_unlock(&g2m_rpc_lock);
 		return ENOENT;
@@ -1610,7 +1624,7 @@ getrpcbyname_r(const char *name, struct rpcent *result_buf, char *buffer,
 		errno = EINVAL;
 		return EINVAL;
 	}
-	fp = fopen("/etc/rpc", "r");
+	fp = fopen("/etc/rpc", "re");
 	if (fp == NULL)
 		return errno;
 	while ((ret = g2m_fgetent_r(fp, result_buf, buffer, buflen,
@@ -1922,7 +1936,7 @@ setttyent(void)
 		rewind(g2m_tty_fp);
 		return 1;
 	}
-	g2m_tty_fp = fopen(G2M_TTYS_PATH, "r");
+	g2m_tty_fp = fopen(G2M_TTYS_PATH, "re");
 	if (g2m_tty_fp != NULL)
 		return 1;
 	return 0;

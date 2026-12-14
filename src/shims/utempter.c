@@ -41,18 +41,6 @@ static int added_find(int fd)
 	return 0;
 }
 
-static int added_insert(int fd)
-{
-	if (added_find(fd))
-		return 0;
-	if (added_count == G2M_MAX_ADDED) {
-		errno = ENOSPC;
-		return -1;
-	}
-	added_fds[added_count++] = fd;
-	return 0;
-}
-
 static void added_delete(int fd)
 {
 	size_t i;
@@ -68,10 +56,8 @@ static void added_delete(int fd)
 /* Copy SRC into the fixed-size utmpx field DST, always NUL-terminating. */
 static void copy_field(char *dst, size_t dstsize, const char *src)
 {
-	size_t n = strlen(src);
+	size_t n = strnlen(src, dstsize - 1);
 
-	if (n >= dstsize)
-		n = dstsize - 1;
 	memcpy(dst, src, n);
 	dst[n] = '\0';
 }
@@ -95,11 +81,13 @@ static int line_for_fd(int fd, char *line, size_t size)
 static void set_id(struct utmpx *u, const char *line)
 {
 	size_t len = strlen(line);
-	const char *tail = len > sizeof u->ut_id ? line + len - sizeof u->ut_id : line;
 
+	if (len > sizeof u->ut_id) {
+		line += len - sizeof u->ut_id;
+		len = sizeof u->ut_id;
+	}
 	memset(u->ut_id, 0, sizeof u->ut_id);
-	memcpy(u->ut_id, tail, strlen(tail) > sizeof u->ut_id
-	       ? sizeof u->ut_id : strlen(tail));
+	memcpy(u->ut_id, line, len);
 }
 
 static void fill_record(struct utmpx *u, const char *line, const char *user,
@@ -110,9 +98,9 @@ static void fill_record(struct utmpx *u, const char *line, const char *user,
 	u->ut_pid = getpid();
 	copy_field(u->ut_line, sizeof u->ut_line, line);
 	set_id(u, line);
-	strncpy(u->ut_user, user, sizeof u->ut_user - 1);
+	copy_field(u->ut_user, sizeof u->ut_user, user);
 	if (host)
-		strncpy(u->ut_host, host, sizeof u->ut_host - 1);
+		copy_field(u->ut_host, sizeof u->ut_host, host);
 	gettimeofday(&u->ut_tv, NULL);
 }
 
@@ -141,6 +129,7 @@ G2M_EXPORT int utempter_add_record(int fd, const char *host)
 	struct utmpx u;
 	char line[sizeof u.ut_line];
 	const char *user;
+	int already_added;
 
 	if (line_for_fd(fd, line, sizeof line) < 0)
 		return -1;
@@ -149,7 +138,8 @@ G2M_EXPORT int utempter_add_record(int fd, const char *host)
 		errno = ENOENT;
 		return -1;
 	}
-	if (!added_find(fd) && added_count == G2M_MAX_ADDED) {
+	already_added = added_find(fd);
+	if (!already_added && added_count == G2M_MAX_ADDED) {
 		errno = ENOSPC;
 		return -1;
 	}
@@ -169,8 +159,8 @@ G2M_EXPORT int utempter_add_record(int fd, const char *host)
 	}
 	endutxent();
 	updwtmpx(G2M_WTMP_PATH, &u);
-	if (added_insert(fd) < 0)
-		return -1;
+	if (!already_added)
+		added_fds[added_count++] = fd;
 	return 0;
 }
 

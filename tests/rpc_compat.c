@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -258,6 +259,7 @@ extern int g2m_test_svc_register(void *, unsigned long, unsigned long,
 extern void g2m_test_svc_unregister(unsigned long, unsigned long);
 extern void g2m_test_svc_exit(void);
 extern void g2m_test_svc_run(void);
+extern void g2m_test_svc_getreq(int);
 extern void g2m_test_svcerr_decode(void *);
 extern void g2m_test_svcerr_noproc(void *);
 extern void g2m_test_svcerr_noprog(void *);
@@ -301,6 +303,7 @@ __asm__(".symver g2m_test_svc_register,svc_register@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svc_unregister,svc_unregister@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svc_exit,svc_exit@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svc_run,svc_run@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svc_getreq,svc_getreq@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svcerr_decode,svcerr_decode@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svcerr_noproc,svcerr_noproc@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svcerr_noprog,svcerr_noprog@GLIBC_2.2.5");
@@ -340,6 +343,7 @@ __asm__(".symver g2m_test_key_gendes_LOCAL,__key_gendes_LOCAL@GLIBC_2.2.5");
 #define svc_unregister g2m_test_svc_unregister
 #define svc_exit g2m_test_svc_exit
 #define svc_run g2m_test_svc_run
+#define svc_getreq g2m_test_svc_getreq
 #define svcerr_decode g2m_test_svcerr_decode
 #define svcerr_noproc g2m_test_svcerr_noproc
 #define svcerr_noprog g2m_test_svcerr_noprog
@@ -681,7 +685,7 @@ static void test_rpc(const char *proto, int proto_num)
 {
 	struct server s;
 	struct pmaplist *list = NULL;
-	struct timeval tv = { 5, 0 };
+	struct timeval tv = { LONG_MAX, 0 };
 	char portstr[16];
 	CLIENT *cl;
 	int stat;
@@ -699,9 +703,11 @@ static void test_rpc(const char *proto, int proto_num)
 		       proto, errno, strerror(errno));
 	CHECK(cl != NULL);
 	if (cl != NULL) {
+		alarm(5);
 		stat = cl->cl_ops->cl_call(cl, 4,
 					   (xdrproc_t)xdr_void, NULL,
 					   (xdrproc_t)xdr_pmaplist, &list, tv);
+		alarm(0);
 		CHECK(stat == 0);
 		CHECK(list != NULL);
 		if (list != NULL) {
@@ -1014,6 +1020,15 @@ static void dummy_dispatch(void *rqst, void *xprt)
 	dispatch_count++;
 }
 
+static void test_svc_getreq_mask(void)
+{
+	/* svc_getreq tests every bit of its descriptor mask, so bit 31 is
+	   always evaluated; it used to be a signed left shift (undefined
+	   behaviour).  A zero mask exercises the shifts without dispatching
+	   to any transport.  */
+	svc_getreq(0);
+}
+
 static void test_service(void)
 {
 	struct svcxprt_head *h;
@@ -1062,6 +1077,7 @@ int main(void)
 	test_authdes_and_keys();
 	test_svcudp_extra();
 	test_pmap_getport();
+	test_svc_getreq_mask();
 	test_service();
 
 	if (failures != 0) {

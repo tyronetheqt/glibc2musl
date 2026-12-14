@@ -209,7 +209,8 @@ static int32_t *g2m_mem_inline(XDR *xdrs, unsigned int len)
 {
 	int32_t *buf = NULL;
 
-	if (xdrs->x_handy >= len) {
+	if (xdrs->x_handy >= len &&
+	    (uintptr_t)xdrs->x_private % _Alignof(int32_t) == 0) {
 		xdrs->x_handy -= len;
 		buf = (int32_t *)xdrs->x_private;
 		xdrs->x_private += len;
@@ -352,7 +353,7 @@ typedef struct rec_strm {
 	caddr_t out_base;
 	caddr_t out_finger;
 	caddr_t out_boundry;
-	uint32_t *frag_header;
+	caddr_t frag_header;
 	bool_t frag_sent;
 	int (*readit)(char *, char *, int);
 	u_long in_size;
@@ -412,15 +413,16 @@ static bool_t g2m_rec_flush_out(RECSTREAM *rstrm, bool_t eor)
 {
 	u_long eormask = (eor == TRUE) ? LAST_FRAG : 0;
 	u_long len = (u_long)(rstrm->out_finger
-			     - (char *)rstrm->frag_header
+			     - rstrm->frag_header
 			     - BYTES_PER_XDR_UNIT);
+	uint32_t header = htonl((uint32_t)(len | eormask));
 
-	*rstrm->frag_header = htonl((uint32_t)(len | eormask));
+	memcpy(rstrm->frag_header, &header, sizeof header);
 	len = (u_long)(rstrm->out_finger - rstrm->out_base);
 	if ((*(rstrm->writeit))(rstrm->tcp_handle, rstrm->out_base,
 				(int)len) != (int)len)
 		return FALSE;
-	rstrm->frag_header = (uint32_t *)rstrm->out_base;
+	rstrm->frag_header = rstrm->out_base;
 	rstrm->out_finger = rstrm->out_base + BYTES_PER_XDR_UNIT;
 	return TRUE;
 }
@@ -429,12 +431,12 @@ static bool_t g2m_rec_fill_input_buf(RECSTREAM *rstrm)
 {
 	caddr_t where = rstrm->in_base;
 	size_t i = (size_t)rstrm->in_boundry % BYTES_PER_XDR_UNIT;
-	int len;
+	int len, capacity;
 
 	where += i;
-	len = (int)(rstrm->in_size - i);
-	len = (*(rstrm->readit))(rstrm->tcp_handle, where, len);
-	if (len <= 0)
+	capacity = (int)(rstrm->in_size - i);
+	len = (*(rstrm->readit))(rstrm->tcp_handle, where, capacity);
+	if (len <= 0 || len > capacity)
 		return FALSE;
 	rstrm->in_finger = where;
 	where += len;
@@ -505,7 +507,7 @@ static bool_t g2m_rec_putlong(XDR *xdrs, const long *lp)
 	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
 	uint32_t v = htonl((uint32_t)*lp);
 
-	if (rstrm->out_finger + BYTES_PER_XDR_UNIT > rstrm->out_boundry) {
+	if (rstrm->out_boundry - rstrm->out_finger < BYTES_PER_XDR_UNIT) {
 		rstrm->frag_sent = TRUE;
 		if (!g2m_rec_flush_out(rstrm, FALSE))
 			return FALSE;
@@ -590,14 +592,16 @@ static int32_t *g2m_rec_inline(XDR *xdrs, unsigned int len)
 
 	switch (xdrs->x_op) {
 	case XDR_ENCODE:
-		if (rstrm->out_finger + len <= rstrm->out_boundry) {
+		if (len <= (size_t)(rstrm->out_boundry - rstrm->out_finger)
+		    && (uintptr_t)rstrm->out_finger % _Alignof(int32_t) == 0) {
 			buf = (int32_t *)rstrm->out_finger;
 			rstrm->out_finger += len;
 		}
 		break;
 	case XDR_DECODE:
 		if (len <= (unsigned int)rstrm->fbtbc
-		    && rstrm->in_finger + len <= rstrm->in_boundry) {
+		    && len <= (size_t)(rstrm->in_boundry - rstrm->in_finger)
+		    && (uintptr_t)rstrm->in_finger % _Alignof(int32_t) == 0) {
 			buf = (int32_t *)rstrm->in_finger;
 			rstrm->fbtbc -= len;
 			rstrm->in_finger += len;
@@ -686,7 +690,7 @@ G2M_EXPORT void xdrrec_create(XDR *xdrs, u_int sendsize, u_int recvsize,
 	rstrm->readit = readit;
 	rstrm->writeit = writeit;
 	rstrm->out_finger = rstrm->out_boundry = rstrm->out_base;
-	rstrm->frag_header = (uint32_t *)rstrm->out_base;
+	rstrm->frag_header = rstrm->out_base;
 	rstrm->out_finger += BYTES_PER_XDR_UNIT;
 	rstrm->out_boundry += sendsize;
 	rstrm->frag_sent = FALSE;
@@ -732,16 +736,18 @@ G2M_EXPORT bool_t xdrrec_endofrecord(XDR *xdrs, bool_t sendnow)
 {
 	RECSTREAM *rstrm = (RECSTREAM *)xdrs->x_private;
 	u_long len;
+	uint32_t header;
 
 	if (sendnow || rstrm->frag_sent
-	    || rstrm->out_finger + BYTES_PER_XDR_UNIT >= rstrm->out_boundry) {
+	    || rstrm->out_boundry - rstrm->out_finger <= BYTES_PER_XDR_UNIT) {
 		rstrm->frag_sent = FALSE;
 		return g2m_rec_flush_out(rstrm, TRUE);
 	}
-	len = (u_long)(rstrm->out_finger - (char *)rstrm->frag_header
+	len = (u_long)(rstrm->out_finger - rstrm->frag_header
 		       - BYTES_PER_XDR_UNIT);
-	*rstrm->frag_header = htonl((uint32_t)(len | LAST_FRAG));
-	rstrm->frag_header = (uint32_t *)rstrm->out_finger;
+	header = htonl((uint32_t)(len | LAST_FRAG));
+	memcpy(rstrm->frag_header, &header, sizeof header);
+	rstrm->frag_header = rstrm->out_finger;
 	rstrm->out_finger += BYTES_PER_XDR_UNIT;
 	return TRUE;
 }
@@ -1097,12 +1103,11 @@ G2M_EXPORT bool_t xdr_array(XDR *xdrs, caddr_t *addrp, u_int *sizep,
 {
 	u_int i;
 	caddr_t target = *addrp;
-	u_int c;
+	u_int c = xdrs->x_op == XDR_DECODE ? 0 : *sizep;
 	bool_t stat = TRUE;
 
-	if (!xdr_u_int(xdrs, sizep))
+	if (!xdr_u_int(xdrs, &c))
 		return FALSE;
-	c = *sizep;
 	if ((c > maxsize || (elsize != 0 && c > UINT_MAX / elsize))
 	    && xdrs->x_op != XDR_FREE)
 		return FALSE;
@@ -1110,8 +1115,10 @@ G2M_EXPORT bool_t xdr_array(XDR *xdrs, caddr_t *addrp, u_int *sizep,
 	if (target == NULL) {
 		switch (xdrs->x_op) {
 		case XDR_DECODE:
-			if (c == 0)
+			if (c == 0) {
+				*sizep = 0;
 				return TRUE;
+			}
 			*addrp = target = calloc(c, elsize);
 			if (target == NULL)
 				return FALSE;
@@ -1127,6 +1134,8 @@ G2M_EXPORT bool_t xdr_array(XDR *xdrs, caddr_t *addrp, u_int *sizep,
 	if (target == NULL && c != 0 && xdrs->x_op == XDR_ENCODE)
 		return FALSE;
 
+	if (xdrs->x_op == XDR_DECODE)
+		*sizep = c;
 	for (i = 0; i < c && stat; i++) {
 		stat = (*elproc)(xdrs, target, LASTUNSIGNED);
 		target += elsize;

@@ -45,7 +45,8 @@ static int failures;
 static int test_vectored_io(void)
 {
 	char path[] = "/tmp/g2m-fd-compat.XXXXXX";
-	char wdata[12] = "aaaabbbbcccc";
+	char wdata[] = { 'a', 'a', 'a', 'a', 'b', 'b', 'b', 'b',
+			 'c', 'c', 'c', 'c' };
 	char expect[18];
 	char got[18];
 	char rdata[12];
@@ -150,12 +151,10 @@ static int test_vectored_io(void)
 	 * kernel/filesystem, but when accepted it must return the data. */
 	errno = 0;
 	n = preadv64v2(fd, riov, 1, 0, 0x40000000);
-	CHECK(n == -1 && (errno == EOPNOTSUPP || errno == ENOTSUP
-			  || errno == EINVAL));
+	CHECK(n == -1 && (errno == EOPNOTSUPP || errno == EINVAL));
 	errno = 0;
 	n = preadv64v2(fd, riov, 1, 0, RWF_NOWAIT);
-	if (n < 0 && (errno == EOPNOTSUPP || errno == ENOTSUP
-		      || errno == EAGAIN))
+	if (n < 0 && (errno == EOPNOTSUPP || errno == EAGAIN))
 		; /* not supported here: acceptable */
 	else
 		CHECK(n == 4 && memcmp(rdata, "aaaa", 4) == 0);

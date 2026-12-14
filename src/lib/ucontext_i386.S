@@ -426,6 +426,8 @@ __g2m_start_context:
 	hlt
 	.size	__g2m_start_context, .-__g2m_start_context
 
-	.section .note.GNU-stack,"",@progbits
-
 #endif /* __i386__ */
+
+/* Emitted on both targets: on x86-64 this file is empty, but the object
+ * must still mark the stack non-executable for the linker. */
+	.section .note.GNU-stack,"",@progbits

@@ -44,7 +44,7 @@ pass() {
 	echo "PASS: $*"
 }
 
-[ "$(uname -m)" = x86_64 ] || skip "the loader supports x86-64 only"
+[ "$(uname -m)" = x86_64 ] || skip "this scanner test requires x86-64"
 [ -x "$SCAN" ] || fail "scanner missing or not executable: $SCAN"
 [ -x "$BUILD/ld-linux-x86-64.so.2" ] &&
 	[ -f "$BUILD/lib/libglibc2musl.so.1" ] ||

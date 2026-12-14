@@ -52,19 +52,21 @@ if [ -z "$runtime" ]; then
 	runtime=$data_home/glibc2musl/runtime
 fi
 
+for tool in mktemp realpath; do
+	command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+done
+
 name=$(basename -- "$runtime")
 case $name in
 	/|.|..) die "runtime already exists or is not a new directory: $runtime" ;;
 esac
-parent=$(realpath -m -- "$(dirname -- "$runtime")")
+parent=$(realpath -m -- "$(dirname -- "$runtime")") ||
+	die "cannot resolve runtime parent: $runtime"
 runtime=${parent%/}/$name
 [ ! -e "$runtime" ] && [ ! -L "$runtime" ] || die "runtime already exists: $runtime"
 
 for tool in apt-get dpkg-deb; do
 	command -v "$tool" >/dev/null 2>&1 || die "$tool is required (run on Debian or in a Debian container)"
-done
-for tool in mktemp realpath; do
-	command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
 [ -r /usr/share/keyrings/debian-archive-keyring.gpg ] || die 'the debian-archive-keyring package is required'
 

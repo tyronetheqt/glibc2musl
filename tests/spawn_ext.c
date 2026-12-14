@@ -52,8 +52,8 @@ static int wait_pidfd(int pidfd, int *code)
 
 static void test_pidfd_spawn(void)
 {
-	char *argv[] = { (char *)"/bin/sh", (char *)"-c",
-			 (char *)"exit 7", NULL };
+	char *argv[] = { (char []){"/bin/sh"}, (char []){"-c"},
+			 (char []){"exit 7"}, NULL };
 	int pidfd = -1, code = -1;
 
 	CHECK(pidfd_spawn(&pidfd, "/bin/sh", NULL, NULL, argv, environ) == 0);
@@ -71,7 +71,7 @@ static void test_pidfd_spawnp(void)
 	char dir[] = "/tmp/g2m-spawn-ext.XXXXXX";
 	char prog[256];
 	char log[256];
-	char *argv[] = { (char *)"g2m-pidfd-probe", (char *)"5", NULL };
+	char *argv[] = { (char []){"g2m-pidfd-probe"}, (char []){"5"}, NULL };
 	char *oldpath = getenv("PATH");
 	char newpath[512];
 	int pidfd = -1, code = -1, fd;
@@ -118,8 +118,8 @@ static void test_pidfd_actions(void)
 {
 	char path[] = "/tmp/g2m-spawn-ext-log.XXXXXX";
 	char buf[64];
-	char *argv[] = { (char *)"/bin/sh", (char *)"-c",
-			 (char *)"echo pidfd-action", NULL };
+	char *argv[] = { (char []){"/bin/sh"}, (char []){"-c"},
+			 (char []){"echo pidfd-action"}, NULL };
 	posix_spawn_file_actions_t fa;
 	int pidfd = -1, code = -1, fd, n;
 
@@ -157,8 +157,8 @@ static void test_pidfd_actions(void)
 
 static void test_pidfd_errors(void)
 {
-	char *argv[] = { (char *)"/bin/sh", (char *)"-c",
-			 (char *)"exit 0", NULL };
+	char *argv[] = { (char []){"/bin/sh"}, (char []){"-c"},
+			 (char []){"exit 0"}, NULL };
 	posix_spawn_file_actions_t bad_fa;
 	posix_spawnattr_t attr;
 	char storage[sizeof(posix_spawnattr_t) + 1];

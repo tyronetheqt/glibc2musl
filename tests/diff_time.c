@@ -325,7 +325,7 @@ static void chk_strftime(const char *label, const char *fmt,
 
 	memset(buf, '?', sizeof buf);
 	errno = 0;
-	ret = strftime(size ? buf : NULL, size, fmt, tm);
+	ret = strftime(buf, size, fmt, tm);
 	if (size <= sizeof buf)
 		buf[size ? size - 1 : 0] = '\0';
 	if (ret)

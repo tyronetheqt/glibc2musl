@@ -115,11 +115,15 @@ static int write_all(const char *path, const char *data, mode_t mode)
 static int run_script(const char *script, posix_spawn_file_actions_t *fa,
 		      posix_spawnattr_t *attr, int *code)
 {
-	char *argv[] = { (char *)"/bin/sh", (char *)"-c", (char *)script, NULL };
+	char *command = strdup(script);
+	char *argv[] = { (char []){"/bin/sh"}, (char []){"-c"}, command, NULL };
 	pid_t pid;
 	int r, st;
 
+	if (!command)
+		return ENOMEM;
 	r = posix_spawn(&pid, "/bin/sh", fa, attr, argv, environ);
+	free(command);
 	if (r)
 		return r;
 	while (waitpid(pid, &st, 0) < 0)
@@ -335,7 +339,7 @@ static void test_closefrom_zero(void)
 	posix_spawn_file_actions_t fa;
 	pid_t pid;
 	int fd, code = -1, r;
-	char *argv[] = { (char *)"/nonexistent/g2m-spawn-probe", NULL };
+	char *argv[] = { (char []){"/nonexistent/g2m-spawn-probe"}, NULL };
 
 	CHECK_EQ(posix_spawn_file_actions_init(&fa), 0);
 	CHECK_EQ(posix_spawn_file_actions_addclosefrom_np(&fa, 0), 0);
@@ -447,8 +451,8 @@ static void test_preexec_death(void)
 {
 	char *dir = make_temp_dir();
 	char fifo[PATH_MAX];
-	char *argv[] = { (char *)"/bin/sh", (char *)"-c",
-			 (char *)"exit 127", NULL };
+	char *argv[] = { (char []){"/bin/sh"}, (char []){"-c"},
+			 (char []){"exit 127"}, NULL };
 	posix_spawn_file_actions_t fa;
 	struct kill_spawn_args ka;
 	pthread_t th;
@@ -495,7 +499,7 @@ static void test_spawnp(void)
 	char *dir = make_temp_dir();
 	char prog[PATH_MAX], newpath[PATH_MAX], *oldpath;
 	posix_spawn_file_actions_t fa;
-	char *argv[] = { (char *)"g2m-spawnp-probe", NULL };
+	char *argv[] = { (char []){"g2m-spawnp-probe"}, NULL };
 	pid_t pid;
 	int st;
 
@@ -552,8 +556,8 @@ static void test_spawnp(void)
 static void test_attr_pgroup(void)
 {
 	posix_spawnattr_t attr;
-	char *argv[] = { (char *)"/bin/sh", (char *)"-c",
-			 (char *)"sleep 1", NULL };
+	char *argv[] = { (char []){"/bin/sh"}, (char []){"-c"},
+			 (char []){"sleep 1"}, NULL };
 	pid_t pid;
 	int st;
 
@@ -571,8 +575,8 @@ static void test_attr_sigmask(void)
 {
 	sigset_t block, empty, old;
 	posix_spawnattr_t attr;
-	char *argv[] = { (char *)"/bin/sh", (char *)"-c",
-			 (char *)"kill -USR1 $$", NULL };
+	char *argv[] = { (char []){"/bin/sh"}, (char []){"-c"},
+			 (char []){"kill -USR1 $$"}, NULL };
 	pid_t pid;
 	int st;
 
@@ -609,8 +613,8 @@ static void test_attr_sched(void)
 	posix_spawnattr_t attr;
 	struct sched_param sp, got;
 	int policy = -1;
-	char *argv[] = { (char *)"/bin/sh", (char *)"-c",
-			 (char *)"exit 0", NULL };
+	char *argv[] = { (char []){"/bin/sh"}, (char []){"-c"},
+			 (char []){"exit 0"}, NULL };
 	pid_t pid;
 	int st;
 

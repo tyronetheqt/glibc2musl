@@ -235,7 +235,9 @@ static void check_argz(const char *what, const char *argz, size_t len,
 
 static void test_argz(void)
 {
-	char *argv_in[] = { (char *)"one", (char *)"two", (char *)"", NULL };
+	char one[] = "one", two[] = "two", empty[] = "";
+	char sentinel[] = "sentinel", invalid[] = "x";
+	char *argv_in[] = { one, two, empty, NULL };
 	const char *const want_create[] = { "one", "two", "", NULL };
 	const char *const want_sep[] = { "a", "b", "", NULL };
 	const char *const want_mixed[] = { "a", "b", "c", "d", NULL };
@@ -271,7 +273,7 @@ static void test_argz(void)
 	free(argz);
 
 	argv_in[0] = NULL;
-	argz = (char *)"sentinel";
+	argz = sentinel;
 	len = 1;
 	check_int("argz_create empty rc", argz_create(argv_in, &argz, &len), 0);
 	check_ptr("argz_create empty argz", argz, NULL);
@@ -372,7 +374,7 @@ static void test_argz(void)
 	argz_delete(NULL, NULL, NULL);
 	check_ptr("argz_delete NULL vector", argz, NULL);
 	check_int("argz_insert NULL vector",
-		  argz_insert(NULL, &len, (char *)"x", "y"), EINVAL);
+		  argz_insert(NULL, &len, invalid, "y"), EINVAL);
 }
 
 static void test_envz(void)

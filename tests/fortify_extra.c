@@ -221,7 +221,7 @@ static FILE *wide_tmpfile(const wchar_t *text)
 
 	if (!f)
 		return NULL;
-	if (fputws(text, f) == WEOF) {
+	if (fputws(text, f) < 0) {
 		fclose(f);
 		return NULL;
 	}

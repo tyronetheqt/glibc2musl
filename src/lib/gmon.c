@@ -5,9 +5,9 @@
  * gmon interface (monstartup/__monstartup, moncontrol, _mcleanup) written
  * from the documented gmon.out ABI.  The file format is the one gprof
  * reads: a 20-byte header ("gmon", version 1, three spare words), an
- * optional time histogram record (tag 0 followed by a 40-byte descriptor
- * and the unsigned-short counters), optional call-graph arc records
- * (tag 1), and optional basic-block records (tag 2, never written here).
+ * optional time histogram record (tag 0, a descriptor with two native-width
+ * addresses, and the unsigned-short counters), and
+ * optional call-graph and basic-block records, which we do not write.
  *
  * Sampling mechanism
  * ------------------
@@ -28,11 +28,9 @@
  * Call-graph arcs are NOT available.  Recording them requires an mcount
  * entry hook (assembly that preserves the caller's argument registers)
  * plus the tostruct/froms bookkeeping, and _dl_mcount/_dl_mcount_wrapper
- * for shared-object profiling.  This shim intentionally does not provide
- * mcount, _dl_mcount or _dl_mcount_wrapper: a -pg binary that needs them
- * will fail to resolve rather than silently lose its call graph, while
- * the flat PC histogram above is fully real.  _dl_mcount_wrapper_check
- * is provided elsewhere (gnu_misc2.c) and is not duplicated here.
+ * for shared-object profiling. The shim's mcount and _dl_mcount_wrapper
+ * compatibility hooks (remainder_misc.c) do not record calls.
+ * _dl_mcount_wrapper_check is provided by gnu_misc2.c.
  * Consequently gmon.out contains the histogram record only; gprof
  * prints flat-profile output and no call graph.
  *
@@ -42,6 +40,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <link.h>
 #include <signal.h>
 #include <stdint.h>
@@ -63,7 +62,6 @@
 #define GMON_MAGIC		"gmon"
 #define GMON_VERSION		1
 #define GMON_TAG_TIME_HIST	0
-#define GMON_TAG_CG_ARC		1
 
 /* Histogram geometry, matching the traditional gmon constants. */
 #define HISTCOUNTER		unsigned short
@@ -72,7 +70,6 @@
 
 /* Profiling states (values follow the traditional gmon headers). */
 #define GMON_PROF_ON		0
-#define GMON_PROF_BUSY		1
 #define GMON_PROF_ERROR		2
 #define GMON_PROF_OFF		3
 
@@ -385,7 +382,7 @@ static int gmon_open_out(void)
 	const char *prefix = getenv("GMON_OUT_PREFIX");
 
 	if (prefix != NULL && prefix[0] != '\0') {
-		char name[4096];
+		char name[PATH_MAX];
 		int n = snprintf(name, sizeof name, "%s.%u", prefix,
 				 (unsigned int)getpid());
 
@@ -414,10 +411,8 @@ static void gmon_write_out(void)
 	memcpy(header, GMON_MAGIC, 4);
 	gmon_put32(header + 4, GMON_VERSION);
 	/* header[8..19] stays zero: the three spare 32-bit words. */
-	if (gmon_fd_write(fd, header, sizeof header) < 0) {
-		close(fd);
-		return;
-	}
+	if (gmon_fd_write(fd, header, sizeof header) < 0)
+		goto out;
 
 	if (p->kcountsize > 0) {
 		size_t off = 1;
@@ -437,16 +432,11 @@ static void gmon_write_out(void)
 		memset(hist + off, 0, 16);
 		memcpy(hist + off, "seconds", 7);
 		hist[off + 15] = 's';
-		if (gmon_fd_write(fd, hist, off + 16) < 0) {
-			close(fd);
-			return;
-		}
-		if (gmon_fd_write(fd, p->kcount, p->kcountsize) < 0) {
-			close(fd);
-			return;
-		}
+		if (gmon_fd_write(fd, hist, off + 16) == 0)
+			gmon_fd_write(fd, p->kcount, p->kcountsize);
 	}
 
+out:
 	close(fd);
 }
 

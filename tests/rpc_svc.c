@@ -14,7 +14,9 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -78,12 +80,18 @@ struct SVCXPRT {
 /* Symbol bindings: the fixture's libc keeps the Sun RPC entry points as
  * non-default compat symbols, so each one is versioned explicitly. */
 extern void *g2m_test_svcudp_create(int);
+extern SVCXPRT *g2m_test_svcudp_bufcreate(int, unsigned int, unsigned int);
 extern int g2m_test_svcudp_enablecache(void *, unsigned long);
 extern int g2m_test_svc_register(void *, unsigned long, unsigned long,
 				void (*)(struct svc_req *, SVCXPRT *),
 				unsigned long);
 extern void g2m_test_svc_unregister(unsigned long, unsigned long);
+extern void g2m_test_xprt_register(SVCXPRT *);
+extern void g2m_test_xprt_unregister(SVCXPRT *);
 extern void g2m_test_svc_getreq_common(const int);
+extern void g2m_test_svc_getreq_poll(struct pollfd *, int);
+extern struct pollfd *g2m_test_svc_pollfd;
+extern int g2m_test_svc_max_pollfd;
 extern int g2m_test_svc_sendreply(SVCXPRT *, xdrproc_t, char *);
 extern void g2m_test_svcerr_decode(SVCXPRT *);
 extern void g2m_test_svcerr_noproc(SVCXPRT *);
@@ -95,10 +103,16 @@ extern int g2m_test__rpc_dtablesize(void);
 extern bool_t g2m_test_xdr_int(void *, int *, ...);
 
 __asm__(".symver g2m_test_svcudp_create,svcudp_create@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svcudp_bufcreate,svcudp_bufcreate@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svcudp_enablecache,svcudp_enablecache@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svc_register,svc_register@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svc_unregister,svc_unregister@GLIBC_2.2.5");
+__asm__(".symver g2m_test_xprt_register,xprt_register@GLIBC_2.2.5");
+__asm__(".symver g2m_test_xprt_unregister,xprt_unregister@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svc_getreq_common,svc_getreq_common@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svc_getreq_poll,svc_getreq_poll@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svc_pollfd,svc_pollfd@GLIBC_2.2.5");
+__asm__(".symver g2m_test_svc_max_pollfd,svc_max_pollfd@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svc_sendreply,svc_sendreply@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svcerr_decode,svcerr_decode@GLIBC_2.2.5");
 __asm__(".symver g2m_test_svcerr_noproc,svcerr_noproc@GLIBC_2.2.5");
@@ -449,15 +463,59 @@ static void test_registration(void)
 	CHECK(r.accept_stat == 1); /* PROG_UNAVAIL after unregister */
 }
 
+static int transport_status_calls;
+
+static int count_transport_status(SVCXPRT *transp)
+{
+	(void)transp;
+	transport_status_calls++;
+	return 2; /* XPRT_IDLE */
+}
+
+static void detach_transport(struct svc_req *rq, SVCXPRT *transp)
+{
+	(void)rq;
+	g2m_test_xprt_unregister(transp);
+}
+
+static void test_poll_registration(void)
+{
+	const struct xp_ops *ops = xprt->xp_ops;
+	struct xp_ops observed = *ops;
+	int ready, slots = g2m_test_svc_max_pollfd;
+
+	g2m_test_xprt_register(xprt);
+	CHECK(g2m_test_svc_max_pollfd == slots);
+	observed.xp_stat = count_transport_status;
+	xprt->xp_ops = &observed;
+	CHECK(svc_register(xprt, PROG, VERS, detach_transport, 0) == 1);
+	send_call(0xbbbbbbbb, PROG, VERS, 1, 0, 0, 0);
+	ready = poll(g2m_test_svc_pollfd, (nfds_t)g2m_test_svc_max_pollfd, 1000);
+	CHECK(ready == 1);
+	if (ready > 0)
+		g2m_test_svc_getreq_poll(g2m_test_svc_pollfd, ready);
+	CHECK(transport_status_calls == 0);
+	xprt->xp_ops = ops;
+	svc_unregister(PROG, VERS);
+}
+
 int main(void)
 {
+	SVCXPRT *too_large;
+
 	setvbuf(stdout, NULL, _IONBF, 0);
+	errno = 0;
+	too_large = g2m_test_svcudp_bufcreate(-1, UINT_MAX, UINT_MAX);
+	CHECK(too_large == NULL && errno == EOVERFLOW);
+	if (too_large != NULL)
+		too_large->xp_ops->xp_destroy(too_large);
 	test_setup();
 	if (xprt != NULL) {
 		test_success();
 		test_errors();
 		test_malformed();
 		test_registration();
+		test_poll_registration();
 		xprt->xp_ops->xp_destroy(xprt);
 	}
 	if (client_fd >= 0)

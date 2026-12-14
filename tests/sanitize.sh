@@ -10,11 +10,10 @@
 #   address  native selftests, plus the glibc-linked suite when the ASan
 #            runtime can preload into the test process
 #
-# Only the shim is instrumented.  scripts/build-glibc-test.sh links the
-# glibc test programs with -nostdlib against the glibc sysroot, so the musl
-# sanitizer runtime cannot be linked into them; passing -fsanitize in
-# CFLAGS to tests/run.sh therefore breaks their link.  Sanitizer reports
-# come from the preloaded shim instead.
+# In the glibc-linked suite, only the shim is instrumented.
+# scripts/build-glibc-test.sh links the test programs with -nostdlib against
+# the glibc sysroot, so passing -fsanitize in CFLAGS to tests/run.sh breaks
+# their link. Sanitizer reports come from the preloaded shim instead.
 #
 # Exits 77 when no sanitizer runtime works on this host.  Set
 # G2M_REQUIRE_SANITIZER=1 to turn that skip into a failure.
@@ -29,6 +28,10 @@ case $BUILD in
 	*) BUILD=$PWD/$BUILD ;;
 esac
 SAN_ROOT=${G2M_SANITIZE_ROOT:-$BUILD/sanitize}
+case $SAN_ROOT in
+	/*) ;;
+	*) SAN_ROOT=$PWD/$SAN_ROOT ;;
+esac
 CC=${CC:-cc}
 MAKE=${MAKE:-make}
 REQUIRE=${G2M_REQUIRE_SANITIZER:-0}
@@ -42,15 +45,19 @@ ASAN_CFLAGS="$BASE_CFLAGS -fsanitize=address -fno-sanitize-recover=all"
 fail=0
 ran=0
 
-mkdir -p "$PROBE"
+mkdir -p "$PROBE" || exit 1
 
-# Never remove a directory this script did not create.
+# Only reuse a directory previously created by this script.
 prepare_dir() {
 	dir=$1
-	if [ -f "$dir/.g2m-sanitize-output" ]; then
-		rm -rf -- "$dir"
+	if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -f "$dir/.g2m-sanitize-output" ]; }; then
+		printf 'sanitize: refusing to use unmarked build directory: %s\n' "$dir" >&2
+		return 1
 	fi
-	mkdir -p "$dir"
+	if [ -d "$dir" ]; then
+		rm -rf -- "$dir" || return 1
+	fi
+	mkdir -- "$dir" || return 1
 	: >"$dir/.g2m-sanitize-output"
 }
 
@@ -119,7 +126,7 @@ build_sanitized() {
 	dir=$1
 	cflags=$2
 
-	prepare_dir "$dir"
+	prepare_dir "$dir" || return 1
 	# The loader stub is not under test; build it first without
 	# instrumentation.  -o below keeps `make all` from remaking it with the
 	# sanitizer flags, so the sanitizer runtime belongs to the shim.
@@ -257,7 +264,7 @@ run_ubsan() {
 
 	if ! build_sanitized "$udir" "$UBSAN_CFLAGS"; then
 		echo "FAIL ubsan: shim build"
-		sed -n '1,20p' "$udir/build.log"
+		[ ! -f "$udir/build.log" ] || sed -n '1,20p' "$udir/build.log"
 		fail=1
 		return
 	fi
@@ -271,7 +278,7 @@ run_asan() {
 
 	if ! build_sanitized "$adir" "$ASAN_CFLAGS"; then
 		echo "FAIL address: shim build"
-		sed -n '1,20p' "$adir/build.log"
+		[ ! -f "$adir/build.log" ] || sed -n '1,20p' "$adir/build.log"
 		fail=1
 		return
 	fi
@@ -280,10 +287,9 @@ run_asan() {
 	# the initial library list.  detect_leaks=0: LeakSanitizer is not
 	# reliable on musl and leak checking is not the goal here.
 	#
-	# The glibc-linked suite is attempted as well, but its cancellation
-	# bridge mixes instrumented and uninstrumented setjmp/longjmp pairs and
-	# currently trips ASan's longjmp interception in linux_compat.  That
-	# failure is reported like any other test failure, not hidden.
+	# The glibc-linked suite runs too: the shim is instrumented, the test
+	# programs are not.  A failure there is reported like any other test
+	# failure, not hidden.
 	run_suite "$adir" address env \
 		ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0
 	# detect_stack_use_after_return=0: ASan's fake stack breaks the

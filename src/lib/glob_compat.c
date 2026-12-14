@@ -541,21 +541,26 @@ static void g2m_globset_free(struct g2m_globset *set)
 
 	for (i = 0; i < set->n; i++)
 		g2m_musl_globfree(&set->v[i].g);
-	free(set->v);
-	memset(set, 0, sizeof(*set));
+	if (set->cap > 1)
+		free(set->v);
 }
 
-/* Count entries of E that pass the GLOB_ONLYDIR filter. */
+/* Keep directories at the front in match order.  Retain the other pointers
+ * at the end so musl's globfree still owns and frees every match. */
 static size_t g2m_count_entry(struct g2m_glob_ent *e, int flags)
 {
+	char **names = e->g.gl_pathv + e->g.gl_offs;
 	size_t j, found = 0;
 
+	if (!(flags & G2M_GLOB_ONLYDIR))
+		return e->nfound = e->g.gl_pathc;
 	for (j = 0; j < e->g.gl_pathc; j++) {
-		const char *name = e->g.gl_pathv[e->g.gl_offs + j];
+		char *name = names[j];
 
-		if ((flags & G2M_GLOB_ONLYDIR) && !g2m_is_dir(name))
+		if (!g2m_is_dir(name))
 			continue;
-		found++;
+		names[j] = names[found];
+		names[found++] = name;
 	}
 	e->nfound = found;
 	return found;
@@ -583,14 +588,20 @@ static int g2m_forward(struct g2m_globset *set, const char *pattern,
 		return rc;
 	}
 	if (set->n == set->cap) {
-		size_t cap = set->cap ? set->cap * 2 : 8;
+		size_t cap = set->cap > 1 ? set->cap * 2 : 8;
 		struct g2m_glob_ent *nv;
 
 		if (cap < set->cap || cap > SIZE_MAX / sizeof(*nv)) {
 			g2m_musl_globfree(&g);
 			return GLOB_NOSPACE;
 		}
-		nv = realloc(set->v, cap * sizeof(*nv));
+		if (set->cap == 1) {
+			nv = malloc(cap * sizeof(*nv));
+			if (nv)
+				nv[0] = set->v[0];
+		} else {
+			nv = realloc(set->v, cap * sizeof(*nv));
+		}
 		if (!nv) {
 			g2m_musl_globfree(&g);
 			return GLOB_NOSPACE;
@@ -614,10 +625,11 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 {
 	struct g2m_glob_t *pg = (struct g2m_glob_t *)pglob;
 	struct g2m_strvec patterns = { NULL, 0, 0 };
-	struct g2m_globset set = { NULL, 0, 0 };
+	struct g2m_glob_ent single;
+	struct g2m_globset set = { &single, 0, 1 };
 	char **old_pathv = NULL;
 	size_t old_pathc = 0, offs, i, j, total, nmatch = 0, bytes = 0;
-	size_t pattern_bytes = 0;
+	size_t pattern_bytes = 0, npatterns = 1;
 	const char *fallback = NULL;
 	int had_brace = 0, magic = 0, rc;
 
@@ -649,25 +661,19 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 		return GLOB_NOSYS;
 	}
 
-	if (flags & G2M_GLOB_BRACE) {
+	if ((flags & G2M_GLOB_BRACE) && strchr(pattern, '{')) {
 		rc = g2m_brace_expand(pattern, !!(flags & GLOB_NOESCAPE),
 				      &patterns, &pattern_bytes, 0,
 				      &had_brace);
 		if (rc)
 			goto fail;
-	} else {
-		char *copy = strdup(pattern);
-
-		if (!copy || g2m_vec_push(&patterns, copy)) {
-			free(copy);
-			rc = GLOB_NOSPACE;
-			goto fail;
-		}
+		npatterns = patterns.n;
 	}
 
-	for (i = 0; i < patterns.n; i++) {
-		rc = g2m_forward(&set, patterns.v[i], patterns.v[i],
-				 flags, errfunc);
+	for (i = 0; i < npatterns; i++) {
+		const char *p = patterns.n ? patterns.v[i] : pattern;
+
+		rc = g2m_forward(&set, p, p, flags, errfunc);
 		if (rc == GLOB_NOMATCH)
 			continue;
 		if (rc)
@@ -731,11 +737,8 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 		char **newv;
 		char *str;
 
-		/* Pessimistic byte count: filtered names only waste tail
-		 * space, which keeps the GLOB_ONLYDIR stat out of this
-		 * pass. */
 		for (si = 0; si < set.n; si++)
-			for (j = 0; j < set.v[si].g.gl_pathc; j++) {
+			for (j = 0; j < set.v[si].nfound; j++) {
 				size_t l = strlen(set.v[si].g.gl_pathv
 						 [set.v[si].g.gl_offs + j]) + 1;
 
@@ -784,18 +787,11 @@ G2M_EXPORT int glob(const char *pattern, int flags,
 			str += l;
 		}
 		for (si = 0; si < set.n; si++)
-			for (j = 0; j < set.v[si].g.gl_pathc; j++) {
+			for (j = 0; j < set.v[si].nfound; j++) {
 				const char *name =
 					set.v[si].g.gl_pathv
 						[set.v[si].g.gl_offs + j];
-				size_t l;
-
-				/* Strict directory filter; see the header
-				 * comment. */
-				if ((flags & G2M_GLOB_ONLYDIR)
-				    && !g2m_is_dir(name))
-					continue;
-				l = strlen(name) + 1;
+				size_t l = strlen(name) + 1;
 				memcpy(str, name, l);
 				newv[k++] = str;
 				str += l;

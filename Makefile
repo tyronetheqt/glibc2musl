@@ -104,7 +104,7 @@ shim_source = $(lastword $(subst :, ,$(filter $1:%,$(EXTRA_SHIM_MAP))))
 LIBM_SRC := src/libmvec/libmvec.c
 LIBM     := $(BUILD)/lib/libmvec.so.1
 
-# Installed with the docs when the licensing agent supplies one of these.
+# Install any existing third-party notices with the docs.
 THIRD_PARTY_NOTICES := $(wildcard NOTICE NOTICE.md NOTICE.txt \
 	THIRD_PARTY_NOTICES THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES.txt)
 

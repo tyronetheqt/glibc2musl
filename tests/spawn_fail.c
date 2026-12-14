@@ -46,7 +46,7 @@ static int failures;
 		}							\
 	} while (0)
 
-static char *argv_true[] = { (char *)"true", NULL };
+static char *argv_true[] = { (char []){"true"}, NULL };
 
 /* Spawn with one action and return posix_spawn's status.  The child must
    never be created on failure, so no waitpid is done for a nonzero result. */
@@ -133,7 +133,7 @@ static void test_slow_path_enoent(void)
 	posix_spawn_file_actions_t fa;
 	pid_t pid = -1;
 	int r, st;
-	char *missing[] = { (char *)"prog", NULL };
+	char *missing[] = { (char []){"prog"}, NULL };
 
 	CHECK_EQ("slow init", posix_spawn_file_actions_init(&fa), 0);
 	CHECK_EQ("slow closefrom",
@@ -151,7 +151,7 @@ static void test_pidfd_failure(void)
 {
 	int pidfd = -1;
 	int r;
-	char *missing[] = { (char *)"prog", NULL };
+	char *missing[] = { (char []){"prog"}, NULL };
 
 	r = pidfd_spawn(&pidfd, "/nonexistent/g2m/prog", NULL, NULL, missing,
 			environ);

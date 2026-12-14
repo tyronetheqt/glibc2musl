@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fourth audit sweep (GPT-6.2-Sol and SubQ Savant): fixed loader, RPC, XDR, NSS, resolver and exec-path security issues, corrected alias/regex/uchar ABI behavior, and optimized fts and mutex paths.
 - Second full audit: fixed further memory-safety, race and ABI issues, and optimized fnmatch, obstack, argp, regex and math hot paths.
 - Full security, quality and performance audit: fixed memory-safety, race and ABI bugs, corrected IDNA/getdate/spawn semantics, and sped up regex, glob, argp and obstack.
 - Hardened the in-memory IRELATIVE rewriter, matched glibc's dlsym(RTLD_NEXT) scope, and fixed ASan startup.

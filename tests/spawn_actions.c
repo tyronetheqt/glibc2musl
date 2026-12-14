@@ -76,8 +76,8 @@ static int spawn_wait(const char *file, posix_spawn_file_actions_t *fa,
 static void test_file_actions(void)
 {
 	posix_spawn_file_actions_t fa;
-	char *argv[] = { (char *)"sh", (char *)"-c", (char *)"echo hello",
-			 NULL };
+	char sh[] = "sh", command_option[] = "-c", hello[] = "echo hello";
+	char *argv[] = { sh, command_option, hello, NULL };
 	char buf[64];
 	const char *out = path_in("out.txt");
 	FILE *fp;
@@ -102,8 +102,8 @@ static void test_file_actions(void)
 	/* chdir runs before the exec and affects later actions. */
 	{
 		char sub[256];
-		char *test_argv[] = { (char *)"sh", (char *)"-c",
-				      (char *)"test -f marker", NULL };
+		char command[] = "test -f marker";
+		char *test_argv[] = { sh, command_option, command, NULL };
 		int marker;
 
 		snprintf(sub, sizeof sub, "%s/sub", dir);
@@ -134,11 +134,13 @@ static void test_file_actions(void)
 	/* closefrom takes the fork executor: fd 100 must be gone in the
 	   child, and the shell itself still works. */
 	{
-		char *check_argv[] = { (char *)"sh", (char *)"-c",
-				       (char *)"test ! -e /proc/self/fd/100",
-				       NULL };
-		int high = fcntl(open("/dev/null", O_RDONLY), F_DUPFD, 100);
+		char command[] = "test ! -e /proc/self/fd/100";
+		char *check_argv[] = { sh, command_option, command, NULL };
+		int null_fd = open("/dev/null", O_RDONLY);
+		int high = fcntl(null_fd, F_DUPFD, 100);
 
+		if (null_fd >= 0)
+			close(null_fd);
 		CHECK(high == 100);
 		CHECK(posix_spawn_file_actions_init(&fa) == 0);
 		CHECK(posix_spawn_file_actions_addclosefrom_np(&fa, 100) == 0);
@@ -149,8 +151,8 @@ static void test_file_actions(void)
 
 	/* stdin redirection from a file. */
 	{
-		char *cat_argv[] = { (char *)"sh", (char *)"-c",
-				     (char *)"cat > /dev/null", NULL };
+		char command[] = "cat > /dev/null";
+		char *cat_argv[] = { sh, command_option, command, NULL };
 		int in = open(path_in("out.txt"), O_RDONLY);
 
 		CHECK(in >= 0);
@@ -247,8 +249,8 @@ static void test_attrs(void)
 	   stays blocked across the exec. */
 	{
 		posix_spawnattr_t a;
-		char *argv[] = { (char *)"sh", (char *)"-c",
-				 (char *)"kill -USR1 $$; exit 0", NULL };
+		char *argv[] = { (char []){"sh"}, (char []){"-c"},
+				 (char []){"kill -USR1 $$; exit 0"}, NULL };
 		sigset_t m;
 
 		sigemptyset(&m);
@@ -266,8 +268,9 @@ static void test_attrs(void)
 static void test_pidfd(void)
 {
 	char script[256];
-	char *argv[] = { (char *)"sh", (char *)"-c", (char *)"exit 5", NULL };
-	char *missing[] = { (char *)"g2m-definitely-missing", NULL };
+	char *argv[] = { (char []){"sh"}, (char []){"-c"},
+			 (char []){"exit 5"}, NULL };
+	char *missing[] = { (char []){"g2m-definitely-missing"}, NULL };
 	int pidfd = -1;
 	int r;
 	siginfo_t si;

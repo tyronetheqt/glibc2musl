@@ -24,6 +24,7 @@
 #include <aliases.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <gshadow.h>
 #include <netdb.h>
 #include <netinet/ether.h>
@@ -761,6 +762,9 @@ static void test_netgroup(void)
 	status = _nss_files_getnetgrent_r(&ng, buffer, sizeof buffer, &err);
 	check_status("getnetgrent tail", status, NSS_STATUS_SUCCESS);
 	check_str("getnetgrent tail host", ng.val.triple.host, "t");
+	check_status("getnetgrent tail end",
+		     _nss_files_getnetgrent_r(&ng, buffer, sizeof buffer, &err),
+		     NSS_STATUS_RETURN);
 	_nss_files_endnetgrent(&ng);
 
 	/* Prefix without a following space is not a group match. */
@@ -1066,6 +1070,13 @@ static void test_files_stream_helpers(void)
 		check_int("stream write", write(fd, "a b\nc d\n", 8), 8);
 		close(fd);
 		snprintf(path, sizeof path, "%s", template);
+		fp = __nss_files_fopen(path);
+		check_int("fopen stream", fp != NULL, 1);
+		if (fp != NULL) {
+			check_int("fopen close-on-exec",
+				  fcntl(fileno(fp), F_GETFD), FD_CLOEXEC);
+			fclose(fp);
+		}
 		check_status("data_setent",
 			     __nss_files_data_setent(nss_file_etherent, path),
 			     NSS_STATUS_SUCCESS);

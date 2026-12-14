@@ -16,16 +16,24 @@ glibc runtime instead; the shim is opt-in.
 
 ## Requirements
 
-x86-64 Linux with musl, a musl-targeting C compiler, GNU Make and a shell.
-The real-glibc launcher also needs Bubblewrap (`bwrap`), working mount
-namespaces and an existing `/lib64`. Other architectures are unverified and
-untested.
+The default build needs x86-64 Linux with musl, a musl-targeting C compiler,
+GNU Make and a shell. The real-glibc launcher also needs Bubblewrap (`bwrap`),
+working mount namespaces and an existing `/lib64`.
 
 ## Build
 
 ```sh
 make -j
 ```
+
+For the i386 loader and shim, use an i386 musl toolchain and a separate build
+directory:
+
+```sh
+make -j TARGET=i386 CC=i386-musl-gcc BUILD=build-i386
+```
+
+The launcher scripts and the glibc-linked test suite still target x86-64.
 
 ## Usage
 

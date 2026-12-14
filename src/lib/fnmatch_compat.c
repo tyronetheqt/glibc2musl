@@ -148,8 +148,7 @@ static void *g2m_fn_alloc(struct g2m_fn_comp *c, size_t size)
 
 static int g2m_fn_in_arena(const struct g2m_fn_comp *c, const void *p)
 {
-	return c->arena && (const char *)p >= c->arena
-	       && (const char *)p < c->arena + c->arena_cap;
+	return c->arena && (uintptr_t)p - (uintptr_t)c->arena < c->arena_cap;
 }
 
 static void g2m_fn_release(struct g2m_fn_comp *c, void *p)
@@ -173,7 +172,7 @@ static char *g2m_fn_strndup(struct g2m_fn_comp *c, const char *s, size_t n)
 }
 
 /*
- * Heap-only growth, for parser temporaries outside the arena.  PTRP is the
+ * Heap-only growth for arrays outside the arena.  PTRP is the
  * address of a pointer of some element type; it is accessed through memcpy
  * so growing a `struct foo *` array does not type-pun it through `void **`.
  */
@@ -210,7 +209,7 @@ static int g2m_fn_grow(struct g2m_fn_comp *c, void *ptrp, size_t *cap,
 	void *ptr, *np;
 
 	memcpy(&ptr, ptrp, sizeof ptr);
-	if (!ptr || !g2m_fn_in_arena(c, ptr))
+	if (!c->arena || (ptr && !g2m_fn_in_arena(c, ptr)))
 		return g2m_fn_grow_raw(ptrp, cap, need, size);
 	while (ncap < need) {
 		if (ncap > ((size_t)-1) / 2)
@@ -222,7 +221,8 @@ static int g2m_fn_grow(struct g2m_fn_comp *c, void *ptrp, size_t *cap,
 	np = g2m_fn_alloc(c, ncap * size);
 	if (!np)
 		return -1;
-	memcpy(np, ptr, *cap * size);
+	if (ptr)
+		memcpy(np, ptr, *cap * size);
 	memcpy(ptrp, &np, sizeof np);
 	*cap = ncap;
 	return 0;
@@ -366,7 +366,7 @@ static int g2m_fn_build_pairs(struct g2m_fn_comp *c, const char *pat,
 		}
 		if (g2m_fn_is_opener(pat + q, pat + len)) {
 			if (nstack == capstack
-			    && g2m_fn_grow_raw(&stack, &capstack,
+			    && g2m_fn_grow(c, &stack, &capstack,
 					   nstack + 1, sizeof(*stack)))
 				goto out;
 			stack[nstack++] = q;
@@ -391,7 +391,7 @@ static int g2m_fn_build_pairs(struct g2m_fn_comp *c, const char *pat,
 		      g2m_fn_pair_cmp);
 	rc = 0;
 out:
-	free(stack);
+	g2m_fn_release(c, stack);
 	return rc;
 }
 
@@ -477,7 +477,7 @@ static size_t g2m_fn_parse_group(struct g2m_fn_comp *c, char op,
 			 * between, so keep ours aside until all segments
 			 * have been parsed. */
 			if (nmine == capmine &&
-			    g2m_fn_grow_raw(&mine, &capmine, nmine + 1,
+			    g2m_fn_grow(c, &mine, &capmine, nmine + 1,
 					sizeof(*mine)))
 				goto oom;
 			mine[nmine++] = seq;
@@ -492,7 +492,7 @@ static size_t g2m_fn_parse_group(struct g2m_fn_comp *c, char op,
 	for (i = 0; i < nmine; i++)
 		if (g2m_fn_add_alt(c, mine[i]))
 			goto oom;
-	free(mine);
+	g2m_fn_release(c, mine);
 	mine = NULL;
 
 	nid = g2m_fn_new_node(c);
@@ -506,7 +506,7 @@ static size_t g2m_fn_parse_group(struct g2m_fn_comp *c, char op,
 	return nid;
 
 oom:
-	free(mine);
+	g2m_fn_release(c, mine);
 	c->oom = 1;
 	return G2M_FN_NONE;
 }
@@ -1081,7 +1081,12 @@ static int g2m_fn_match_group(struct g2m_fn_match *m,
 		}
 		return 0;
 	case '!':
-		for (k = pos; k <= end; k++) {
+		/* Without a continuation or a leading-directory match, no
+		 * proper prefix can succeed.  Test only the whole span. */
+		k = node->next == G2M_FN_NONE
+		    && !(node->leading && (m->flags & FNM_LEADING_DIR))
+		    ? end : pos;
+		for (; k <= end; k++) {
 			int blocked = 0;
 
 			for (i = 0; i < node->alt_count; i++) {
@@ -1134,51 +1139,154 @@ static int g2m_fn_match_node(struct g2m_fn_match *m, size_t nid, size_t pos,
 	return value;
 }
 
-G2M_EXPORT int fnmatch(const char *pattern, const char *string, int flags)
-{
+/*
+ * Compiled-pattern cache.
+ *
+ * Parsing an extglob pattern costs far more than matching it, and callers
+ * commonly match one pattern against many strings (every directory entry of
+ * a glob, every word of a shell case).  Entries are immutable once published
+ * and are never evicted, so readers need no lock and can keep using an entry
+ * for as long as they like: the cache fills up to G2M_FN_CACHE_SLOTS distinct
+ * patterns and then stops caching.  Memory is bounded by the pattern-length
+ * cap and the fixed slot count; entries live until process exit, which keeps
+ * them reachable (not leaked) and avoids an exit-time free racing a thread.
+ */
+#define G2M_FN_CACHE_SLOTS	8
+#define G2M_FN_CACHE_MAX_PAT	512
+
+struct g2m_fn_cached {
+	size_t plen;
+	int flags;
+	size_t top;
 	struct g2m_fn_comp comp;
+	char pattern[];		/* comp.pat points here */
+};
+
+static struct g2m_fn_cached *g2m_fn_cache[G2M_FN_CACHE_SLOTS];
+
+static struct g2m_fn_cached *g2m_fn_cache_find(const char *pattern,
+					       size_t plen, int flags,
+					       struct g2m_fn_cached ***empty)
+{
+	int i;
+
+	for (i = 0; i < G2M_FN_CACHE_SLOTS; i++) {
+		struct g2m_fn_cached *e =
+			__atomic_load_n(&g2m_fn_cache[i], __ATOMIC_ACQUIRE);
+
+		if (!e) {
+			/* Writers only publish to the first empty slot. */
+			*empty = &g2m_fn_cache[i];
+			break;
+		}
+		if (e->plen == plen && e->flags == flags
+		    && memcmp(e->pattern, pattern, plen) == 0)
+			return e;
+	}
+	return NULL;
+}
+
+/* Take ownership of a heap-backed compilation on successful publication. */
+static int g2m_fn_cache_publish(struct g2m_fn_cached **slot,
+			       struct g2m_fn_comp *comp, size_t top,
+			       const char *pattern, size_t plen, int flags)
+{
+	struct g2m_fn_cached *e = malloc(sizeof(*e) + plen + 1);
+	struct g2m_fn_cached *expected = NULL;
+
+	if (!e)
+		return 0;
+	e->plen = plen;
+	e->flags = flags;
+	e->top = top;
+	e->comp = *comp;
+	memcpy(e->pattern, pattern, plen + 1);
+	e->comp.pat = e->pattern;
+	if (__atomic_compare_exchange_n(slot, &expected, e, 0,
+					__ATOMIC_RELEASE, __ATOMIC_RELAXED))
+		return 1;
+	free(e);
+	return 0;
+}
+
+static int g2m_fn_exec(const struct g2m_fn_comp *comp, size_t top,
+		       const char *string, int flags)
+{
 	struct g2m_fn_match match;
 	struct g2m_fn_memo memo_stack[G2M_FN_MEMO_INIT];
+	int rc;
+
+	memset(&match, 0, sizeof(match));
+	memset(memo_stack, 0, sizeof(memo_stack));
+	match.memo = memo_stack;
+	match.memo_cap = G2M_FN_MEMO_INIT;
+	match.comp = comp;
+	match.str = string;
+	match.len = strlen(string);
+	match.flags = flags;
+	rc = g2m_fn_match_seq(&match, top, 0, match.len) ? 0 : FNM_NOMATCH;
+	if (match.memo_heap)
+		free(match.memo);
+	return rc;
+}
+
+static __attribute__((noinline)) int
+g2m_fn_compile_exec(const char *pattern, size_t plen, const char *string,
+		    int flags, struct g2m_fn_cached **slot)
+{
+	struct g2m_fn_comp comp = {0};
 	_Alignas(16) char arena[G2M_FN_ARENA];
 	size_t top;
 	int rc;
 
-	size_t plen;
-
-	if (!(flags & G2M_FNM_EXTMATCH) || pattern == NULL || string == NULL)
-		return g2m_musl_fnmatch(pattern, string, flags);
-
-	plen = strlen(pattern);
-	memset(&comp, 0, sizeof(comp));
-	comp.arena = arena;
-	comp.arena_cap = sizeof(arena);
-	if (g2m_fn_build_pairs(&comp, pattern, plen, flags)) {
-		g2m_fn_free(&comp);
-		return FNM_NOMATCH;
+	/* Only compilations that can be cached need to outlive this call. */
+	if (!slot) {
+		comp.arena = arena;
+		comp.arena_cap = sizeof(arena);
 	}
+	if (g2m_fn_build_pairs(&comp, pattern, plen, flags))
+		goto compile_failed;
 	if (comp.npairs == 0) {
 		/* No complete extglob group: ordinary fnmatch. */
 		g2m_fn_free(&comp);
 		return g2m_musl_fnmatch(pattern, string, flags);
 	}
 	top = g2m_fn_parse_seq(&comp, pattern, pattern + plen, flags, 0);
-	if (comp.oom || top == G2M_FN_NONE) {
+	if (comp.oom || top == G2M_FN_NONE)
+		goto compile_failed;
+
+	rc = g2m_fn_exec(&comp, top, string, flags);
+	if (!slot || !g2m_fn_cache_publish(slot, &comp, top, pattern, plen, flags))
 		g2m_fn_free(&comp);
-		return FNM_NOMATCH;
-	}
-
-	memset(&match, 0, sizeof(match));
-	memset(memo_stack, 0, sizeof(memo_stack));
-	match.memo = memo_stack;
-	match.memo_cap = G2M_FN_MEMO_INIT;
-	match.comp = &comp;
-	match.str = string;
-	match.len = strlen(string);
-	match.flags = flags;
-	rc = g2m_fn_match_seq(&match, top, 0, match.len) ? 0 : FNM_NOMATCH;
-
-	if (match.memo_heap)
-		free(match.memo);
-	g2m_fn_free(&comp);
 	return rc;
+
+compile_failed:
+	g2m_fn_free(&comp);
+	/* A cache candidate may still compile with the stack arena. */
+	if (slot)
+		return g2m_fn_compile_exec(pattern, plen, string, flags, NULL);
+	return FNM_NOMATCH;
+}
+
+G2M_EXPORT int fnmatch(const char *pattern, const char *string, int flags)
+{
+	struct g2m_fn_cached **slot = NULL;
+	size_t plen;
+
+	if (!(flags & G2M_FNM_EXTMATCH) || pattern == NULL || string == NULL)
+		return g2m_musl_fnmatch(pattern, string, flags);
+
+	plen = strlen(pattern);
+	/* No '(' means there cannot be an extglob opener. */
+	if (!memchr(pattern, '(', plen))
+		return g2m_musl_fnmatch(pattern, string, flags);
+
+	if (plen <= G2M_FN_CACHE_MAX_PAT) {
+		struct g2m_fn_cached *e =
+			g2m_fn_cache_find(pattern, plen, flags, &slot);
+
+		if (e)
+			return g2m_fn_exec(&e->comp, e->top, string, flags);
+	}
+	return g2m_fn_compile_exec(pattern, plen, string, flags, slot);
 }

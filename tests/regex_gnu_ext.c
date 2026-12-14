@@ -24,6 +24,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 /* Documented handle words from src/lib/regex_gnu.c. */
 #define G2M_RE_MAGIC UINT64_C(0x67326d7265676578)
@@ -580,6 +582,32 @@ static void test_search_match_offsets(void)
 	}
 }
 
+static void test_search_slice(void)
+{
+	struct re_pattern_buffer b = {0};
+	long page = sysconf(_SC_PAGESIZE);
+	char *mem, *subject;
+
+	CHECK(page > 0);
+	if (page <= 0)
+		return;
+	mem = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(mem != MAP_FAILED);
+	if (mem == MAP_FAILED)
+		return;
+	subject = mem + page - 2;
+	memcpy(subject, "aa", 2);
+	CHECK_EQ(mprotect(mem + page, (size_t)page, PROT_NONE), 0);
+	re_set_syntax(RE_SYNTAX_POSIX_EXTENDED);
+	CHECK(compile(&b, "z") == NULL);
+	CHECK_EQ(re_search(&b, subject, 2, 0, 2, NULL), -1);
+	subject[1] = 'z';
+	CHECK_EQ(re_search(&b, subject, 2, 0, 1, NULL), 1);
+	buf_reset(&b);
+	CHECK_EQ(munmap(mem, (size_t)page * 2), 0);
+}
+
 static void test_argument_errors(void)
 {
 	struct re_pattern_buffer b;
@@ -773,6 +801,7 @@ int main(void)
 	test_handles_and_fastmap();
 	test_registers();
 	test_search_match_offsets();
+	test_search_slice();
 	test_argument_errors();
 	test_two_string();
 	test_re_comp_exec();
