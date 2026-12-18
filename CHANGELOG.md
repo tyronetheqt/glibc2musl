@@ -1,30 +1,41 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-18)
 
-- Fourth audit sweep (GPT-6.2-Sol and SubQ Savant): fixed loader, RPC, XDR, NSS, resolver and exec-path security issues, corrected alias/regex/uchar ABI behavior, and optimized fts and mutex paths.
-- Second full audit: fixed further memory-safety, race and ABI issues, and optimized fnmatch, obstack, argp, regex and math hot paths.
-- Full security, quality and performance audit: fixed memory-safety, race and ABI bugs, corrected IDNA/getdate/spawn semantics, and sped up regex, glob, argp and obstack.
-- Hardened the in-memory IRELATIVE rewriter, matched glibc's dlsym(RTLD_NEXT) scope, and fixed ASan startup.
-- Added opt-in glibc constructor arguments (G2M_INIT_ARRAY_ARGS), a glibc-shaped robust mutex list, true __libc_argv, and __res_search.
-- Added an in-memory IRELATIVE/IFUNC rewriter for dlopen'd glibc DSOs (G2M_IRELATIVE=0 disables it).
-- Added policy-driven auto-preload to the loader for libraries that need initial-exec TLS.
-- Composed the loader stub with preloader-style start-ups, hardened /proc/self/maps parsing, and fixed SSE stack alignment in __cpu_indicator_init.
-- Virtualized realpath of /proc/self/exe so Wine can locate its own directory under the shim.
-- Added the fenv family, i386 strtof128/strfromf128 without tf helpers, and AT_EXECFN virtualization.
-- Fixed i386 ucontext signal-mask and fpstate offsets and the makecontext trampoline; implemented nftw/ftw with glibc FTW_* semantics and exported __strndup.
-- Fixed i386 `mmap` ABI bridging: glibc callers pass a 32-bit `off_t` while
-  musl's `mmap` takes 64-bit, so the offset's high half was read from the
-  caller's stack and FreeType mapped fonts 4 GiB past EOF (SIGBUS in Steam's
-  UI). Added `tests/mmap_offset.c`.
-- Added i386 (32-bit) support: the loader and shim build for i386 musl with per-architecture glibc ABI layouts, 32-bit time bridging, and i386 clone/ucontext assembly. x86-64 remains the default and is unchanged.
-- Hardened build flags and launcher scripts; fixed a locale fork race, an
-  sgetspent overflow hang, pthread alias classification at -O0, and argp
-  help layout. Added coverage tests and optimized mutex and dl paths.
-- Added differential and coverage test suites; fixed netrc/default handling,
-  rwlock attribute layout, argp ARGP_PARSE_ARGV0 numbering and GLOB_MAGCHAR
-  bookkeeping; hardened secure-execution environment reads and argz/envz
-  length handling.
+- Added i386 (32-bit) support: the loader and shim build for i386 musl
+  with per-architecture glibc ABI layouts, 32-bit time bridging and i386
+  clone/ucontext assembly, plus a reproducible i386 toolchain bootstrap.
+  x86-64 remains the default and is unchanged. Fixed i386 ucontext
+  signal-mask and fpstate offsets and the makecontext trampoline.
+- Added an in-memory IRELATIVE/IFUNC rewriter for dlopen'd glibc DSOs
+  (G2M_IRELATIVE=0 disables it), hardened it, matched glibc's
+  dlsym(RTLD_NEXT) scope and fixed ASan startup.
+- Added policy-driven auto-preload to the loader for libraries that need
+  initial-exec TLS, composed the loader stub with preloader-style
+  start-ups, hardened /proc/self/maps parsing and fixed SSE stack
+  alignment in __cpu_indicator_init.
+- Extended the glibc compatibility surface: opt-in glibc constructor
+  arguments (G2M_INIT_ARRAY_ARGS), a glibc-shaped robust mutex list, true
+  __libc_argv and __res_search, the fenv family, i386
+  strtof128/strfromf128 without tf helpers, AT_EXECFN virtualization,
+  nftw/ftw with glibc FTW_* semantics and __strndup.
+- Security and ABI fixes from the audit sweeps: loader, RPC, XDR, NSS,
+  resolver and exec-path hardening; memory-safety, race and ABI bugs
+  including integer overflows, out-of-bounds accesses, leaks,
+  use-after-free, data races and fork deadlocks; corrected
+  IDNA/getdate/spawn behavior, alias/regex/uchar ABI and argp semantics.
+- Performance work from the audits: optimized regex, glob, argp,
+  obstack, fnmatch, math, fts, mutex and dl hot paths.
+- Hardened build flags and launcher scripts, fixed a locale fork race, a
+  sgetspent overflow hang, pthread alias classification at -O0 and argp
+  help layout, and fixed netrc/default handling, rwlock attribute layout,
+  argp ARGP_PARSE_ARGV0 numbering and GLOB_MAGCHAR bookkeeping.
+- Added differential and coverage test suites, hardened
+  secure-execution environment reads and argz/envz length handling, and
+  improved Steam and Wine: added Steam-needed glibc entry points, fixed
+  the i386 `mmap` offset ABI (FreeType mapped fonts 4 GiB past EOF,
+  SIGBUS in Steam's UI; added `tests/mmap_offset.c`) and virtualized
+  realpath of /proc/self/exe so Wine can locate its own directory.
 
 ## 0.2.0 (2026-12-10)
 

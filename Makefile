@@ -9,7 +9,7 @@
 # With TARGET=i386 the loader is build/ld-linux.so.2 instead; use a separate
 # BUILD directory per target (e.g. BUILD=build-i386).
 
-VERSION := 0.2.0
+VERSION := 0.3.0
 
 PREFIX  ?= /usr
 LIBDIR  ?= $(PREFIX)/lib/glibc2musl

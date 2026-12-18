@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 set -eu
 
-version=0.2.0
+version=0.3.0
 
 die() {
 	printf 'glibc2musl-run: %s\n' "$*" >&2
